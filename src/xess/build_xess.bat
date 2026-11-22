@@ -70,6 +70,9 @@ cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /Fo:"%OUT%\test_nr_xess.obj" /Fe:"%OUT
 if errorlevel 1 ( echo ERROR: test_nr_xess.exe failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /Fo:"%OUT%\replay_nr_xess.obj" /Fe:"%OUT%\replay_nr_xess.exe" "%HERE%replay_nr_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
 if errorlevel 1 ( echo ERROR: replay_nr_xess.exe failed & exit /b 1 )
+rem A prototype, offline: the deferred private-XeSS scheme on a recording (not in a release).
+cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /Fo:"%OUT%\proto_deferred_xess.obj" /Fe:"%OUT%\proto_deferred_xess.exe" "%HERE%proto_deferred_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
+if errorlevel 1 ( echo ERROR: proto_deferred_xess.exe failed & exit /b 1 )
 rem The panel over a swap chain of the test's own, through the probe and the hook, read back.
 cl /nologo /O2 /W4 /std:c11 /TC /Fo:"%OUT%\test_xess_panel.obj" /Fe:"%OUT%\test_xess_panel.exe" "%HERE%test_xess_panel.c" /link "%OUT%\nr_xess_split.obj" %PANEL% d3d12.lib dxgi.lib dxguid.lib user32.lib gdi32.lib
 if errorlevel 1 ( echo ERROR: test_xess_panel.exe failed & exit /b 1 )

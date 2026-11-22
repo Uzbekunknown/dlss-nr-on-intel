@@ -20,6 +20,8 @@
  *                       the frame before as the daemon was told it (two float32 a pixel), for
  *                       frames whose history followed it
  *     --every N         write every Nth frame (default 1)
+ *     --answers-every N --answers every Nth frame (default: --every's N)
+ *     --span A B        also write every frame from A up to B
  *     --env FILE        a release's nr-env.txt, as Install NR names it in nr-xess.txt (`env=`):
  *                       no daemon need be running, the proxy starts one, and the file's
  *                       NR_LAYER_TRIGGER turns NR on and off
@@ -153,13 +155,19 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	const char *recording = argv[1], *out = argv[2], *intel = argv[3], *inputs = NULL;
-	int interval = 28, every = 1, off = 0;
+	int interval = 28, every = 1, answers_every = 0, off = 0;
+	size_t span_from = 0, span_to = 0;
 	snprintf(config.pipe, sizeof config.pipe, "\\\\.\\pipe\\nr-xess-replay");
 	for (int i = 4; i < argc; i++) {
 		if (!strcmp(argv[i], "--pipe") && i + 1 < argc) snprintf(config.pipe, sizeof config.pipe, "%s", argv[++i]);
 		else if (!strcmp(argv[i], "--interval") && i + 1 < argc) interval = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--strength") && i + 1 < argc) config.strength = (float)atof(argv[++i]);
 		else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--answers-every") && i + 1 < argc) answers_every = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--span") && i + 2 < argc) {
+			span_from = (size_t)atoll(argv[++i]);
+			span_to = (size_t)atoll(argv[++i]);
+		}
 		else if (!strcmp(argv[i], "--off")) off = 1;
 		else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
 			const char *mode = argv[++i];
@@ -182,6 +190,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--cache-profile")) config.cache_profile = 1;
 	}
 	if (every < 1) every = 1;
+	if (answers_every < 1) answers_every = every;
 	CreateDirectoryA(out, NULL);
 	char path[MAX_PATH + 64];
 	snprintf(path, sizeof path, "%s\\replay.log", out);
@@ -358,7 +367,7 @@ int main(int argc, char **argv)
 		/* mode=after's and before's --answers: the frame NR was given and its answer, out of the
 		 * shared buffers, read after the continuation's COMPOSE; at the session's extent, which
 		 * after XeSS is its output's */
-		int cut_frame = config.cut != CARRY && answers_dir && cut_now && i % every == 0;
+		int cut_frame = config.cut != CARRY && answers_dir && cut_now && i % answers_every == 0;
 		uint32_t shared_width = cut.gpu.width, shared_height = cut.gpu.height;
 		UINT64 shared = (UINT64)shared_width * shared_height * 4;
 		UINT64 moved = cut.gpu.motion ? NR_GPU_MOTION_BYTES(shared_width, shared_height) : 0;
@@ -403,7 +412,7 @@ int main(int argc, char **argv)
 			}
 			ID3D12Resource_Unmap(answers_readback, 0, &none);
 		}
-		if (i % every == 0) {
+		if (i % every == 0 || (i >= span_from && i < span_to)) {
 			uint8_t *mapped;
 			D3D12_RANGE all = { 0, (SIZE_T)output_bytes }, none = { 0, 0 };
 			ID3D12Resource_Map(readback, 0, &all, (void **)&mapped);
