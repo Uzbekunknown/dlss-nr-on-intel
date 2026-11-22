@@ -33,6 +33,8 @@
  *                       change or grew in XeSS's own history
  *     --times FILE      each frame's milliseconds from the upscaler's call to its list done,
  *                       NR's wait included, and whether NR's answer reached it
+ *     --shrink          mode=after's `shrink=1`: NR given the output made smaller, to the render extent
+ *     --shrink-to W H   ... to W x H (`shrink_to=WxH`)
  *
  * Writes <out>\%04u.ppm: XeSS's output for each frame through the proxy's display encode,
  * so a change to the proxy can be seen, and compared with XeSS alone, without anyone
@@ -184,6 +186,12 @@ int main(int argc, char **argv)
 		}
 		else if (!strcmp(argv[i], "--inputs") && i + 1 < argc) inputs = argv[++i];
 		else if (!strcmp(argv[i], "--times") && i + 1 < argc) times_path = argv[++i];
+		else if (!strcmp(argv[i], "--shrink")) config.shrink = 1;
+		else if (!strcmp(argv[i], "--shrink-to") && i + 2 < argc) {
+			config.shrink = 1;
+			config.shrink_to[0] = (unsigned)atoi(argv[++i]);
+			config.shrink_to[1] = (unsigned)atoi(argv[++i]);
+		}
 		else if (!strcmp(argv[i], "--warp") && i + 1 < argc) config.warp = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--history") && i + 1 < argc) config.motion_history = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--match") && i + 2 < argc) {

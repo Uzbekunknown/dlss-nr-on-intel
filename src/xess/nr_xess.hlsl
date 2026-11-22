@@ -29,6 +29,10 @@
  *   CARRIER in the continuation, the edit as a log ratio at the colour's extent, carried in half
  *           floats about 0.5, for our XeSS to read;
  *   LAY     what our XeSS made of it laid on the game's output as APPLY lays a ratio.
+ * With mode=after and `shrink=1`, the daemon is given XeSS's output made smaller, at the render
+ * extent, and its change is laid on the whole output:
+ *   SHRINK  the output made smaller as the daemon makes a frame smaller, on its display levels;
+ *   SPREAD  in the continuation, that frame's change, read bilinearly, added as COMPOSE adds it.
  *
  * Everything arrives as buffers — copies of the game's textures laid out in their own
  * formats — because root descriptors reach buffers directly, where a texture would need a
@@ -65,7 +69,8 @@
  * edits of the Hogwarts recordings stay within 3.8 (2026-11-22). */
 #define CARRIER_RANGE 4.0
 
-#if defined(ENCODE) || defined(COMPOSE) || defined(MOTION) || defined(CAPTURE) || defined(CARRIER) || defined(LAY)
+#if defined(ENCODE) || defined(COMPOSE) || defined(MOTION) || defined(CAPTURE) || defined(CARRIER) || defined(LAY) \
+    || defined(SHRINK) || defined(SPREAD)
 
 /* nr_xess.c `struct cut_constants`, field for field. */
 cbuffer Constants : register(b0)
@@ -88,6 +93,11 @@ cbuffer Constants : register(b0)
     uint options;          /* OPTION_* */
     uint carried_pitch;    /* lay: bytes between rows of our XeSS's output */
     float neutral;         /* lay: what our XeSS returns for an unchanged carrier, less 0.5 */
+    uint align;            /* a uint2 may not cross 16 bytes: other_size starts the next four */
+    uint2 other_size;      /* shrink: the output's extent, which the frame NR is given is made from;
+                              spread: the frame NR was given's, whose change is laid on the output */
+    float2 other_scale;    /* ... over this pass's extent, divided on the CPU: the GPU's division is
+                              not exact, and 1:1 must read each pixel's own change */
 };
 
 #else
@@ -163,7 +173,8 @@ float spread(float2 m)
 
 #endif
 
-#if defined(MATCH) || defined(APPLY) || defined(ENCODE) || defined(COMPOSE) || defined(LAY)
+#if defined(MATCH) || defined(APPLY) || defined(ENCODE) || defined(COMPOSE) || defined(LAY) || defined(SHRINK) \
+    || defined(SPREAD)
 
 ByteAddressBuffer colour : register(t0);       /* the colour, in its own format */
 
@@ -215,7 +226,7 @@ float3 likeness(float3 c)
 
 #endif
 
-#if defined(APPLY) || defined(COMPOSE) || defined(LAY)
+#if defined(APPLY) || defined(COMPOSE) || defined(LAY) || defined(SPREAD)
 
 RWByteAddressBuffer result : register(u0);     /* the colour XeSS gets */
 
@@ -612,10 +623,10 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #endif
 
-#if defined(ENCODE) || defined(COMPOSE)
+#if defined(ENCODE) || defined(COMPOSE) || defined(SHRINK)
 
 /* nr_xess.c `srgb8`, packed four to a word: linear [0, 1] in 1/16384 steps to an sRGB byte */
-#ifdef ENCODE
+#if defined(ENCODE) || defined(SHRINK)
 ByteAddressBuffer srgb : register(t1);
 #else
 ByteAddressBuffer srgb : register(t4);
@@ -659,7 +670,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #endif
 
-#if defined(COMPOSE) || defined(CAPTURE) || defined(CARRIER)
+#if defined(COMPOSE) || defined(CAPTURE) || defined(CARRIER) || defined(SPREAD)
 
 ByteAddressBuffer given : register(t1);        /* the frame NR was given, R8G8B8A8 */
 ByteAddressBuffer answer : register(t2);       /* its answer, R8G8B8A8, and the daemon's stamp after it */
@@ -673,11 +684,17 @@ float3 linear_of(uint rgba)
                   asfloat(linear8.Load(((rgba >> 16) & 0xFF) * 4)));
 }
 
-/* Whether the stamp after the answer names this frame: the daemon answered it. */
+/* Whether the stamp after an answer of so many pixels names this frame: the daemon answered it. */
+bool answered_in(uint pixels)
+{
+    uint4 stamp = answer.Load4(pixels * 4);
+    return stamp.x == STAMP_MAGIC && stamp.y == frame.x && stamp.z == frame.y;
+}
+
+/* ... the answer being this pass's extent */
 bool answered()
 {
-    uint4 stamp = answer.Load4(width * height * 4);
-    return stamp.x == STAMP_MAGIC && stamp.y == frame.x && stamp.z == frame.y;
+    return answered_in(width * height);
 }
 
 #endif
@@ -875,6 +892,109 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 p = saturate(proxy_of(c.rgb));
     float3 delta = (p + RATIO_EPS) * exp2(ratio) - RATIO_EPS - p;
     c.rgb = max(c.rgb + white * strength * knee_gain(c.rgb) * delta, 0);
+    store_texel(at, c);
+}
+
+#endif
+
+#ifdef SHRINK
+
+RWByteAddressBuffer given : register(u0);      /* the frame NR is given, R8G8B8A8, at this pass's extent */
+
+/* An output pixel's display level, 0-255, as ENCODE gives it to NR: over white, the knee, the
+ * sRGB table */
+float3 level_at(uint2 q)
+{
+    float3 d = max(load_texel(q.y * pitch + q.x * (kind == 0 ? 8 : 4)).rgb, 0) / white;
+    float lit = dot(d, float3(0.2126, 0.7152, 0.0722));
+    if (lit > 0.75)
+        d *= (0.75 + 0.25 * (1 - exp(-(lit - 0.75) / 0.25))) / lit;
+    return float3(srgb_byte(d.r), srgb_byte(d.g), srgb_byte(d.b));
+}
+
+/* `shrink`: the frame NR is given, the upscaler's output (t0, `other_size`, in its own format) made
+ * smaller as the daemon makes a frame smaller for the network in mode=after (nr_daemon.py
+ * `resample`): on the display levels it would have been handed, the mean of each block where the
+ * output divides evenly, a bilinear sample at the pixel's centre otherwise. So NR sees what it sees
+ * after XeSS; a mean of the light instead made its change softer (2026-11-22). */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    uint2 size = uint2(width, height);
+    uint2 factor = other_size / size;
+    float3 v = 0;
+    if (all(factor * size == other_size) && all(factor > 1)) {
+        for (uint y = 0; y < factor.y; y++)
+            for (uint x = 0; x < factor.x; x++)
+                v += level_at(id.xy * factor + uint2(x, y));
+        v /= factor.x * factor.y;
+    } else {
+        float2 centre = (float2(id.xy) + 0.5) * other_scale - 0.5;
+        uint2 low = uint2(clamp(floor(centre), 0, float2(other_size - 1)));
+        uint2 high = min(low + 1, other_size - 1);
+        float2 w = saturate(centre - float2(low));
+        v = lerp(lerp(level_at(low), level_at(uint2(low.x, high.y)), w.y),
+                 lerp(level_at(uint2(high.x, low.y)), level_at(high), w.y), w.x);
+    }
+    uint3 b = uint3(min(round(v), 255));
+    given.Store((id.y * width + id.x) * 4, b.r | (b.g << 8) | (b.b << 16) | 0xFF000000);
+}
+
+#endif
+
+#ifdef SPREAD
+
+/* NR's answer less what it was given at a pixel of the smaller frame (`other_size`), in display
+ * levels over 255: the residual the daemon added to that frame, as it adds its head to a frame */
+float3 residual_at(uint2 q)
+{
+    uint p = (q.y * other_size.x + q.x) * 4;
+    uint a = answer.Load(p), g = given.Load(p);
+    return (float3(a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF)
+            - float3(g & 0xFF, (g >> 8) & 0xFF, (g >> 16) & 0xFF)) / 255;
+}
+
+/* linear [0, 1] to sRGB-encoded and back, the curves of nr_xess.c `srgb8` and `linear8` */
+float3 srgb_of(float3 v)
+{
+    return v < 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055;
+}
+
+float3 linear_from(float3 s)
+{
+    return s < 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+}
+
+/* `shrink`: the upscaler's output (t0, at this pass's extent) with NR's change laid on as mode=after
+ * makes it: the daemon adds its residual to the frame in display levels (nr_frame.py `compose`), and
+ * COMPOSE lays the difference that makes in linear light. Here the residual of the smaller frame is
+ * read bilinearly at each output pixel's place on it, as the daemon enlarges its head, and added to
+ * the pixel's own display level, so that each pixel's change follows its own level as it does after
+ * XeSS (added in linear light instead, the change lost half its fine detail: 2026-11-22). The output
+ * as it was where the daemon did not answer. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    uint at = id.y * pitch + id.x * (kind == 0 ? 8 : 4);
+    float4 c = load_texel(at);
+    if (answered_in(other_size.x * other_size.y) && strength > 0) {
+        float2 u = clamp((float2(id.xy) + 0.5) * other_scale - 0.5,
+                         0, float2(other_size - 1));
+        uint2 q = uint2(u);
+        uint2 r = min(q + 1, other_size - 1);
+        float2 t = u - float2(q);
+        float3 residual = lerp(lerp(residual_at(q), residual_at(uint2(r.x, q.y)), t.x),
+                               lerp(residual_at(uint2(q.x, r.y)), residual_at(r), t.x), t.y);
+        float3 shown = srgb_of(saturate(proxy_of(c.rgb)));
+        float3 delta = linear_from(saturate(shown + residual)) - linear_from(shown);
+        c.rgb = max(c.rgb + white * strength * knee_gain(c.rgb) * delta, 0);
+    }
     store_texel(at, c);
 }
 

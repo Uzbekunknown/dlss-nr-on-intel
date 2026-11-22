@@ -1680,6 +1680,163 @@ static int run_deferred(DXGI_FORMAT format, const char *name)
 	return failures != 0;
 }
 
+/* mode=after with `shrink=1` and an output twice the colour's extent each way: the stand-in is
+ * handed the output's 2x2 means, encoded as ENCODE encodes a pixel, at the colour's extent, and the
+ * output the game goes on with is XeSS's (as the test filled it) with the stand-in's residual, read
+ * bilinearly at each output pixel's place on that smaller frame, added to the pixel's own display
+ * level and the difference laid on in linear light. The CPU's answer is made from the GPU's own frame
+ * and answer. */
+static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
+{
+	UINT texel;
+	int kind = kind_of(format, &texel), failures = 0;
+	const UINT out_w = (UINT)factor * IN_W, out_h = (UINT)factor * IN_H;
+	struct colour_how how = { kind, 0, 0 };
+	ID3D12Resource *tex = texture(format, W, H, texel, fill_colour, &how);
+	ID3D12Resource *out = texture_as(format, out_w + 2 * BASE_X, out_h + 2 * BASE_Y, texel, fill_colour, &how,
+					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	if (!tex || !out) {
+		printf("FAIL %s: no texture\n", name);
+		return 1;
+	}
+	xess_d3d12_init_params_t init = { .outputResolution = { out_w, out_h } };
+	xessD3D12Init((xess_context_handle_t)1, &init);
+	nr.width = 0;
+	config.strength = 1;
+	config.shrink = 1;
+	stand.decline = 0;
+	/* the CPU's frame for NR: each pixel the mean of its 2x2 output pixels, through the proxy */
+	static uint8_t given[IN_W * IN_H * 4];
+	for (int y = 0; y < IN_H; y++)
+		for (int x = 0; x < IN_W; x++) {
+			/* the mean of the block's display levels, as SHRINK and the daemon's `resample` take it */
+			float sum[3] = { 0, 0, 0 };
+			for (int dy = 0; dy < factor; dy++)
+				for (int dx = 0; dx < factor; dx++) {
+					float rgba[4];
+					uint8_t packed[8], level[4];
+					scene(BASE_X + factor * x + dx, BASE_Y + factor * y + dy, rgba);
+					pack(kind, rgba, packed);
+					give_texel(packed, kind, 1 / config.white, level);
+					for (int c = 0; c < 3; c++) sum[c] += level[c];
+				}
+			uint8_t *g = given + ((size_t)y * IN_W + x) * 4;
+			for (int c = 0; c < 3; c++) g[c] = (uint8_t)lrintf(sum[c] / (float)(factor * factor));
+			g[3] = 255;
+		}
+	brighten(given, NULL, stand.answer, IN_W, IN_H);
+	xess_d3d12_execute_params_t params = params_for(tex, NULL, NULL);
+	params.pOutputTexture = out;
+	params.outputColorBase.x = BASE_X;
+	params.outputColorBase.y = BASE_Y;
+	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		Sleep(20);
+	}
+	if (cut.hello != 2) {
+		printf("FAIL %s: the session was not opened\n", name);
+		return 1;
+	}
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	uint64_t value = cut.last;
+	if (seen.pOutputTexture != out || !cut_now || shrunk.width != out_w || shrunk.height != out_h
+	    || nr.width != IN_W || nr.height != IN_H) {
+		printf("FAIL %s: NR was not given the output made smaller (%ux%u from %ux%u; %s)\n", name, nr.width,
+		       nr.height, shrunk.width, shrunk.height, cut.said);
+		return 1;
+	}
+	UINT64 region = (UINT64)shrunk.footprint.Footprint.RowPitch * (out_h - 1) + (UINT64)out_w * texel;
+	UINT64 shared = (UINT64)IN_W * IN_H * 4;
+	ID3D12Resource *readback = make_buffer(D3D12_HEAP_TYPE_READBACK, region + 2 * shared + 16,
+					       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+					      D3D12_RESOURCE_STATE_COPY_SOURCE);
+	ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+	D3D12_BOX box = { BASE_X, BASE_Y, 0, BASE_X + out_w, BASE_Y + out_h, 1 };
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = shrunk.footprint;
+	layout.Offset = 0;
+	D3D12_TEXTURE_COPY_LOCATION to = { .pResource = readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+					   .PlacedFootprint = layout };
+	D3D12_TEXTURE_COPY_LOCATION from = { .pResource = out, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	ID3D12GraphicsCommandList_CopyTextureRegion(gpu.list, &to, 0, 0, 0, &from, &box);
+	b = transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+	UINT64 shared_at = region;      /* buffer-to-buffer copies need no alignment */
+	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, shared_at, cut.gpu.input, 0, shared);
+	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, shared_at + shared, cut.gpu.output, 0, shared + 16);
+	if (submit()) return 1;
+	uint8_t *raw;
+	ID3D12Resource_Map(readback, 0, NULL, (void **)&raw);
+	const uint8_t *gpu_given = raw + shared_at, *answer = raw + shared_at + shared;
+	int off = 0;
+	for (size_t i = 0; i < shared; i++) {
+		if (i % 4 == 3) continue;
+		int d = abs((int)gpu_given[i] - (int)given[i]);
+		off += d != 0;
+		if (d > 1 && failures++ < 3)
+			printf("FAIL %s: SHRINK made byte %zu %u, the CPU %u\n", name, i, gpu_given[i], given[i]);
+	}
+	struct nr_gpu_stamp stamp;
+	memcpy(&stamp, answer + shared, sizeof stamp);
+	if (!nr_gpu_d3d12_answered(&stamp, value)) {
+		printf("FAIL %s: the stamp does not name frame %llu\n", name, (unsigned long long)value);
+		failures++;
+	}
+	double worst = 0, added = 0;
+	for (UINT y = 0; y < out_h; y++)
+		for (UINT x = 0; x < out_w; x++) {
+			float o[4], got[4], rgba[4];
+			uint8_t packed[8];
+			scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
+			pack(kind, rgba, packed);
+			load_texel(packed, kind, o);
+			load_texel(raw + (size_t)y * layout.Footprint.RowPitch + (size_t)x * texel, kind, got);
+			float u = clampf((x + 0.5f) / factor - 0.5f, 0, IN_W - 1), v = clampf((y + 0.5f) / factor - 0.5f, 0, IN_H - 1);
+			int qx = (int)u, qy = (int)v, rx = qx + 1 < IN_W ? qx + 1 : qx, ry = qy + 1 < IN_H ? qy + 1 : qy;
+			float tx = u - qx, ty = v - qy, white = config.white;
+			float lit = (0.2126f * (o[0] > 0 ? o[0] : 0) + 0.7152f * (o[1] > 0 ? o[1] : 0)
+				     + 0.0722f * (o[2] > 0 ? o[2] : 0)) / white;
+			float roll = lit > 0.75f ? (0.75f + 0.25f * (1 - expf(-(lit - 0.75f) / 0.25f))) / lit : 1;
+			float gain = 1 / roll;
+			for (int c = 0; c < 3; c++) {
+				size_t i00 = ((size_t)qy * IN_W + qx) * 4 + c, i10 = ((size_t)qy * IN_W + rx) * 4 + c;
+				size_t i01 = ((size_t)ry * IN_W + qx) * 4 + c, i11 = ((size_t)ry * IN_W + rx) * 4 + c;
+				float r00 = ((float)answer[i00] - gpu_given[i00]) / 255, r10 = ((float)answer[i10] - gpu_given[i10]) / 255;
+				float r01 = ((float)answer[i01] - gpu_given[i01]) / 255, r11 = ((float)answer[i11] - gpu_given[i11]) / 255;
+				float residual = (r00 * (1 - tx) + r10 * tx) * (1 - ty) + (r01 * (1 - tx) + r11 * tx) * ty;
+				/* the pixel's own display level, the residual added to it, the difference in light */
+				float p = clampf((o[c] > 0 ? o[c] / white : 0) * roll, 0, 1);
+				float shown = p < 0.0031308f ? p * 12.92f : 1.055f * powf(p, 1 / 2.4f) - 0.055f;
+				float level = clampf(shown + residual, 0, 1);
+				float delta = (level < 0.04045f ? level / 12.92f : powf((level + 0.055f) / 1.055f, 2.4f))
+					      - (shown < 0.04045f ? shown / 12.92f : powf((shown + 0.055f) / 1.055f, 2.4f));
+				float want = o[c] + white * gain * delta;
+				if (want < 0) want = 0;
+				if (want > 1 && kind == KIND_R10G10B10A2) want = 1;
+				double tolerance = kind == KIND_RGBA16F ? 2e-3 * (1 + fabs(want)) : 4e-2 * (1 + fabs(want));
+				double error = fabs(got[c] - want);
+				if (error > worst) worst = error;
+				added += fabs(got[c] - o[c]);
+				if (error > tolerance && failures++ < 3)
+					printf("FAIL %s: (%u, %u) channel %d is %.5f, expected %.5f\n", name, x, y, c, got[c], want);
+			}
+		}
+	ID3D12Resource_Unmap(readback, 0, NULL);
+	ID3D12Resource_Release(readback);
+	if (off) printf("     %s: %d of %zu channels SHRINK made a level away from the CPU\n", name, off, shared / 4 * 3);
+	printf("%s %s: the output moved by %.4f on average; worst error %.2g\n", failures ? "FAIL" : "ok  ", name,
+	       added / ((double)out_w * out_h * 3), worst);
+	config.shrink = 0;
+	init.outputResolution.x = IN_W;         /* the cases after this one take XeSS's output at the colour's extent */
+	init.outputResolution.y = IN_H;
+	xessD3D12Init((xess_context_handle_t)1, &init);
+	ID3D12Resource_Release(out);
+	ID3D12Resource_Release(tex);
+	return failures != 0;
+}
+
 /* ---- The edit cache (`cache=N`) after XeSS ---- */
 
 static void fill_constant(int x, int y, uint8_t *out, const void *how)
@@ -2759,6 +2916,15 @@ int main(int argc, char **argv)
 	/* an 8-bit output is a display picture, which LAY does not write: mode=after's answer */
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "deferred, R8G8B8A8_UNORM, taken as mode=after");
 	config.cut = AFTER;
+	/* `shrink=1`: at the colour's own extent SHRINK and SPREAD are ENCODE and COMPOSE, pixel for
+	 * pixel; an 8-bit output takes the plain cut; then an output twice the colour's extent */
+	config.shrink = 1;
+	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "after XeSS, shrink=1, R8G8B8A8_UNORM taken plain");
+	config.shrink = 0;
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink=1 at 1:1, R16G16B16A16_FLOAT", 1);
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink=1, output 2x, R16G16B16A16_FLOAT", 2);
+	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink=1, output 2x, R11G11B10_FLOAT", 2);
+	failed += run_shrink(DXGI_FORMAT_R10G10B10A2_UNORM, "after XeSS, shrink=1, output 2x, R10G10B10A2_UNORM", 2);
 	failed += run_reopen(moving);
 	failed += run_cache();
 	failed += run_cache_display();
