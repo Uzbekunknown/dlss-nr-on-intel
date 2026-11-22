@@ -431,7 +431,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 	build_tables();
 	nr_split_set_log(say_line);
 	read_settings(1);
-	if (config.cut != AFTER) say("mode=before and mode=carry are for XeSS; %s gets NR after it\n", upscaler);
+	if (config.cut != AFTER) say("mode=before, deferred and carry are for XeSS; %s gets NR after it\n", upscaler);
 	config.cut = AFTER;
 	say("NR in front of %s%s (%ls), process %lu\n", upscaler, whose, name, GetCurrentProcessId());
 	start_panel();

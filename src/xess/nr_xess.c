@@ -68,6 +68,8 @@
 #include "nr_xess_compose.h"
 #include "nr_xess_capture.h"
 #include "nr_xess_depth.h"
+#include "nr_xess_carrier.h"
+#include "nr_xess_lay.h"
 #ifndef NR_XESS_TEST
 #ifndef NR_PROXY_FFX            /* nr_ffx.c builds this file into a DLL of FidelityFX's exports */
 #include "nr_xess_exports.h"
@@ -125,12 +127,20 @@ typedef xess_result_t (*execute_fn)(xess_context_handle_t, ID3D12GraphicsCommand
 				    const xess_d3d12_execute_params_t *);
 typedef xess_result_t (*init_fn)(xess_context_handle_t, const xess_d3d12_init_params_t *);
 typedef xess_result_t (*scale_fn)(xess_context_handle_t, float, float);
+typedef xess_result_t (*create_context_fn)(ID3D12Device *, xess_context_handle_t *);
+typedef xess_result_t (*destroy_context_fn)(xess_context_handle_t);
 #define XESS_INIT_FLAG_HIGH_RES_MV 1u
 #define XESS_INIT_FLAG_INVERTED_DEPTH 2u
+#define XESS_INIT_FLAG_USE_NDC_VELOCITY 16u
+#define XESS_INIT_FLAG_JITTERED_MV 128u
 
 static execute_fn real_execute;
 static init_fn real_init;
 static scale_fn real_velocity_scale, real_jitter_scale;
+/* mode=deferred's own context: XeSS's, made beside the game's (NULL where there is no XeSS, as
+ * under FSR 3.1) */
+static create_context_fn real_create_context;
+static destroy_context_fn real_destroy_context;
 
 /* What the game told XeSS about its inputs; one context at a time is all a game uses. */
 static struct {
@@ -172,7 +182,7 @@ static void say(const char *fmt, ...)
 	CloseHandle(file);
 }
 
-enum { CARRY, BEFORE, AFTER };   /* `mode=`, below */
+enum { CARRY, BEFORE, AFTER, DEFERRED };   /* `mode=`, below */
 #define CACHE_LONGEST 8          /* `cache=`'s longest interval */
 
 static struct {
@@ -196,8 +206,10 @@ static struct {
 	char record_dir[MAX_PATH];
 	/* `mode=after` (AFTER, the default): the list cut after XeSS, NR's answer on XeSS's output
 	 * of the same frame, before the game's post-processing and interface. `mode=before`
-	 * (BEFORE; `cut` says the same): cut before it, NR on the colour XeSS upscales. `mode=carry`
-	 * (CARRY): the change to an earlier frame carried along motion. Read once, as the pipe is. */
+	 * (BEFORE; `cut` says the same): cut before it, NR on the colour XeSS upscales. `mode=deferred`
+	 * (DEFERRED): NR on the colour XeSS upscales, XeSS on the clean colour, and NR's edit
+	 * enlarged by an XeSS context of our own and laid on XeSS's output. `mode=carry` (CARRY):
+	 * the change to an earlier frame carried along motion. Read once, as the pipe is. */
 	int cut;
 	/* `env=`: the nr-env.txt Install NR wrote into the game's dlss-nr folder, from which this
 	 * starts the daemon when none answers, and whose trigger turns NR on and off. Read once. */
@@ -219,8 +231,12 @@ static struct {
 	/* `cache_profile=1`: GPU timestamps around a carried frame's steps, their means in the log
 	 * with the cache's own line. For measuring only: each step then waits for the one before. */
 	int cache_profile;
+	/* `deferred_neutral=`, mode=deferred: what our XeSS returns for an unchanged carrier, less 0.5.
+	 * Intel's XeSS 2.0.2.53 returns 0.5 + 0.000732 everywhere for a flat 0.5, in HDR and LDR mode
+	 * alike (2026-11-22): at CARRIER_RANGE's 4 stops, 0.4 % of brightness left unsubtracted. */
+	float deferred_neutral;
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0 };
+	     20.0f, 0, 0, 0.000732f };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -250,7 +266,8 @@ static void read_settings(int first)
 		if (!strcmp(line, "pipe") && first)
 			snprintf(config.pipe, sizeof config.pipe, "%s", value);
 		else if (!strcmp(line, "mode") && first)
-			config.cut = !strcmp(value, "carry") ? CARRY : !strcmp(value, "after") ? AFTER : BEFORE;
+			config.cut = !strcmp(value, "carry") ? CARRY : !strcmp(value, "after") ? AFTER
+				   : !strcmp(value, "deferred") ? DEFERRED : BEFORE;
 		else if (!strcmp(line, "white"))
 			config.white = (float)atof(value);
 		else if (!strcmp(line, "strength"))
@@ -285,6 +302,8 @@ static void read_settings(int first)
 			config.cache_fade = atoi(value);
 		else if (!strcmp(line, "cache_profile"))
 			config.cache_profile = atoi(value);
+		else if (!strcmp(line, "deferred_neutral"))
+			config.deferred_neutral = (float)atof(value);
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
@@ -297,9 +316,11 @@ static void read_settings(int first)
 	if (config.cache > CACHE_LONGEST) config.cache = CACHE_LONGEST;
 	if (!(config.cache_fast > 0)) config.cache_fast = 60;
 	if (!(config.cache_slow >= 0) || config.cache_slow > config.cache_fast) config.cache_slow = config.cache_fast;
+	if (!(config.deferred_neutral > -0.25f && config.deferred_neutral < 0.25f)) config.deferred_neutral = 0;
 	say("settings: mode %s, enabled %d, white %g, strength %g, warp %d, motion history %d, "
 	    "match %g-%g, sync %d, pipe %s, cache %d (fast %g, slow %g, fade %d)\n",
-	    config.cut == AFTER ? "after" : config.cut == BEFORE ? "before" : "carry", config.enabled, config.white,
+	    config.cut == AFTER ? "after" : config.cut == BEFORE ? "before" : config.cut == DEFERRED ? "deferred"
+	    : "carry", config.enabled, config.white,
 	    config.strength, config.warp, config.motion_history, config.match_from, config.match_to,
 	    config.sync, config.pipe, config.cache, config.cache_fast, config.cache_slow, config.cache_fade);
 }
@@ -869,6 +890,7 @@ static struct {
 	ID3D12PipelineState *track_pipeline, *match_pipeline, *reduce_pipeline;
 	ID3D12PipelineState *encode_pipeline, *motion_pipeline, *compose_pipeline;     /* mode=cut */
 	ID3D12PipelineState *capture_pipeline, *depth_pipeline;                         /* the edit cache */
+	ID3D12PipelineState *carrier_pipeline, *lay_pipeline;                           /* mode=deferred */
 	ID3D12Resource *srgb_table, *linear_table;   /* `srgb8` for ENCODE and `linear8` for COMPOSE */
 	ID3D12Resource *claims;      /* CLAIM's sixteen bytes a pixel, read by TRACK */
 	ID3D12Resource *matched;     /* MATCH's seven floats a pixel */
@@ -1254,11 +1276,12 @@ static void release_motion(void)
 
 static int build_device(ID3D12Device *device)
 {
-	ID3D12PipelineState **pipelines[11] = { &nr.clear_pipeline, &nr.claim_pipeline, &nr.track_pipeline,
+	ID3D12PipelineState **pipelines[13] = { &nr.clear_pipeline, &nr.claim_pipeline, &nr.track_pipeline,
 						 &nr.match_pipeline, &nr.reduce_pipeline, &nr.pipeline,
 						 &nr.encode_pipeline, &nr.motion_pipeline, &nr.compose_pipeline,
-						 &nr.capture_pipeline, &nr.depth_pipeline };
-	for (int i = 0; i < 11; i++)
+						 &nr.capture_pipeline, &nr.depth_pipeline, &nr.carrier_pipeline,
+						 &nr.lay_pipeline };
+	for (int i = 0; i < 13; i++)
 		if (*pipelines[i]) {
 			ID3D12PipelineState_Release(*pipelines[i]);
 			*pipelines[i] = NULL;
@@ -1279,14 +1302,15 @@ static int build_device(ID3D12Device *device)
 		say("the compute passes' root signature was refused\n");
 		return -1;
 	}
-	const void *code[11] = { nr_xess_clear, nr_xess_claim, nr_xess_track, nr_xess_match,
+	const void *code[13] = { nr_xess_clear, nr_xess_claim, nr_xess_track, nr_xess_match,
 				 nr_xess_reduce, nr_xess_apply, nr_xess_encode, nr_xess_motion, nr_xess_compose,
-				 nr_xess_capture, nr_xess_depth };
-	SIZE_T sizes[11] = { sizeof nr_xess_clear, sizeof nr_xess_claim, sizeof nr_xess_track,
+				 nr_xess_capture, nr_xess_depth, nr_xess_carrier, nr_xess_lay };
+	SIZE_T sizes[13] = { sizeof nr_xess_clear, sizeof nr_xess_claim, sizeof nr_xess_track,
 			     sizeof nr_xess_match, sizeof nr_xess_reduce, sizeof nr_xess_apply,
 			     sizeof nr_xess_encode, sizeof nr_xess_motion, sizeof nr_xess_compose,
-			     sizeof nr_xess_capture, sizeof nr_xess_depth };
-	for (int i = 0; i < 11; i++) {
+			     sizeof nr_xess_capture, sizeof nr_xess_depth, sizeof nr_xess_carrier,
+			     sizeof nr_xess_lay };
+	for (int i = 0; i < 13; i++) {
 		D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
 			.pRootSignature = nr.signature, .CS = { code[i], sizes[i] },
 		};
@@ -2151,7 +2175,9 @@ struct cut_constants {
 	float jitter[2];
 	float previous_jitter[2];
 	uint32_t options;                /* NR_OPTION_* */
-	uint32_t unused[19];
+	uint32_t carried_pitch;          /* LAY: bytes between rows of our XeSS's output */
+	float neutral;                   /* LAY: what our XeSS returns for an unchanged carrier, less 0.5 */
+	uint32_t unused[17];
 };
 
 _Static_assert(sizeof(struct cut_constants) == 40 * 4, "the root signature takes 40 constants");
@@ -3054,9 +3080,351 @@ static void cache_next(int refresh)
  * change's tracker to this frame and hands the daemon its offsets, and the continuation keeps NR's
  * edit as the newest change and, while the one before it fades out, lays the two on the frame
  * through MATCH, REDUCE and APPLY instead of COMPOSE. */
+/* ---- mode=deferred: NR's edit enlarged by an XeSS context of our own ----
+ *
+ * The daemon answers the colour XeSS upscales, as with mode=before: the frame at the render
+ * extent, its jitter, its history following the game's vectors. The game's XeSS upscales the clean
+ * colour, its work in the list first, as with mode=after. In the continuation CARRIER turns NR's
+ * edit into a carrier at the render extent, a second XeSS context, ours, enlarges it with the
+ * game's vectors, depth and jitter, and LAY puts it on the game's output, ahead of the game's
+ * post-processing and interface. wilsjo2's "generate before upscale, apply after" (GPL; the idea
+ * only). Offline on the Hogwarts recordings (proto_deferred_xess, 2026-11-22) it kept mode=before's
+ * picture without the glow XeSS made of NR's edit in the game's own history, at mode=after's cost.
+ * An execute it cannot take (an 8-bit output, no XeSS context of ours) takes mode=after.
+ *
+ * What our context was made with can change under it, as the game's can (its output, quality or
+ * flags): it is not made again in place, since the GPU may still be at its last frame, but a new
+ * one is made and the old one let go some executes later, as its buffers are. */
+#define OWN_RETIRED 16
+#define OWN_RETIRE_AFTER 8   /* executes a context or buffer of ours outlives the frame it was last used on */
+
+static struct {
+	xess_context_handle_t context;
+	ID3D12Device *device;
+	int broken;                  /* nothing of ours could be made: mode=after from then on */
+	xess_2d_t output;            /* what our context was made for: the game's output, quality and flags */
+	int quality;
+	uint32_t flags;
+	float velocity[2], jitter[2];/* the scales it was told */
+	uint64_t last_call;          /* the cut's execute our XeSS last ran on, 0 for none: its history */
+	UINT width, height;          /* the carrier's extent, the colour's */
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT carrier_footprint;
+	ID3D12Resource *carrier_buffer, *carrier;
+	UINT out_width, out_height;  /* the game's output: its region's extent, format and kind */
+	DXGI_FORMAT out_format;
+	int out_kind;
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT enlarged_footprint, out_footprint;
+	ID3D12Resource *enlarged, *enlarged_buffer, *out_buffer, *result_buffer;
+	struct { ID3D12Resource *resource; xess_context_handle_t context; uint64_t after; } retired[OWN_RETIRED];
+	char said[160];
+} own_xess;
+
+static void own_said(const char *why)
+{
+	if (!strcmp(why, own_xess.said)) return;
+	snprintf(own_xess.said, sizeof own_xess.said, "%s", why);
+	say("mode=deferred: %s\n", why);
+}
+
+static void own_let_go(int i)
+{
+	if (own_xess.retired[i].resource) ID3D12Resource_Release(own_xess.retired[i].resource);
+	if (own_xess.retired[i].context && real_destroy_context) real_destroy_context(own_xess.retired[i].context);
+	own_xess.retired[i].resource = NULL;
+	own_xess.retired[i].context = NULL;
+}
+
+/* Something of ours the GPU may still be at, let go OWN_RETIRE_AFTER executes from now; with no
+ * room, the oldest goes at once. */
+static void own_retire(ID3D12Resource *resource, xess_context_handle_t context)
+{
+	if (!resource && !context) return;
+	int slot = 0;
+	for (int i = 0; i < OWN_RETIRED; i++) {
+		if (!own_xess.retired[i].resource && !own_xess.retired[i].context) {
+			slot = i;
+			break;
+		}
+		if (own_xess.retired[i].after < own_xess.retired[slot].after) slot = i;
+	}
+	own_let_go(slot);
+	own_xess.retired[slot].resource = resource;
+	own_xess.retired[slot].context = context;
+	own_xess.retired[slot].after = upscales + OWN_RETIRE_AFTER;
+}
+
+static void own_collect(void)
+{
+	for (int i = 0; i < OWN_RETIRED; i++)
+		if ((own_xess.retired[i].resource || own_xess.retired[i].context) && upscales > own_xess.retired[i].after)
+			own_let_go(i);
+}
+
+/* The bytes and rows of a buffer laid out as a texture of this format and extent copies to and from. */
+static D3D12_RESOURCE_DESC own_layout(ID3D12Device *device, DXGI_FORMAT format, UINT width, UINT height,
+				      D3D12_RESOURCE_FLAGS flags, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *footprint,
+				      UINT64 *bytes)
+{
+	D3D12_RESOURCE_DESC desc = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
+		.DepthOrArraySize = 1, .MipLevels = 1, .Format = format, .SampleDesc = { 1, 0 },
+		.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN, .Flags = flags,
+	};
+	UINT rows;
+	UINT64 row_bytes;
+	ID3D12Device_GetCopyableFootprints(device, &desc, 0, 1, 0, footprint, &rows, &row_bytes, bytes);
+	return desc;
+}
+
+static ID3D12Resource *own_make(ID3D12Device *device, const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES state)
+{
+	D3D12_HEAP_PROPERTIES local = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+	ID3D12Resource *resource = NULL;
+	if (FAILED(ID3D12Device_CreateCommittedResource(device, &local, D3D12_HEAP_FLAG_NONE, desc, state, NULL,
+			&IID_ID3D12Resource, (void **)&resource)))
+		return NULL;
+	return resource;
+}
+
+static ID3D12Resource *own_buffer(ID3D12Device *device, UINT64 size, D3D12_RESOURCE_FLAGS flags)
+{
+	D3D12_RESOURCE_DESC desc = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+		.DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_UNKNOWN,
+		.SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = flags,
+	};
+	return own_make(device, &desc, D3D12_RESOURCE_STATE_COMMON);
+}
+
+/* Whether this execute can take mode=deferred: our context made as the game's was, told its
+ * scales, and our buffers sized to its colour and output. 0 says why, once, and the execute
+ * takes mode=after. */
+static int own_ready(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p)
+{
+	own_collect();
+	if (own_xess.broken || !real_create_context || !real_init || !real_execute) {
+		own_said("no XeSS context of our own can be made here; mode=after instead");
+		return 0;
+	}
+	D3D12_RESOURCE_DESC out_desc, colour_desc;
+	ID3D12Resource_GetDesc(p->pOutputTexture, &out_desc);
+	ID3D12Resource_GetDesc(p->pColorTexture, &colour_desc);
+	UINT texel;
+	int kind = kind_of(out_desc.Format, &texel);
+	if (kind < 0 || display_kind(kind)) {
+		char why[160];
+		snprintf(why, sizeof why, "%s's output format %d is not scene light LAY writes; mode=after for it",
+			 upscaler, out_desc.Format);
+		own_said(why);
+		return 0;
+	}
+	UINT width = p->inputWidth ? p->inputWidth : (UINT)colour_desc.Width;
+	UINT height = p->inputHeight ? p->inputHeight : colour_desc.Height;
+	UINT out_width = xess.output.x ? xess.output.x : (UINT)out_desc.Width - p->outputColorBase.x;
+	UINT out_height = xess.output.y ? xess.output.y : out_desc.Height - p->outputColorBase.y;
+	if (!width || !height || !out_width || !out_height
+	    || (UINT64)p->outputColorBase.x + out_width > out_desc.Width
+	    || (UINT64)p->outputColorBase.y + out_height > out_desc.Height) {
+		own_said("the output's region is not inside its texture; mode=after instead");
+		return 0;
+	}
+	ID3D12Device *device = NULL;
+	if (FAILED(ID3D12GraphicsCommandList_GetDevice(list, &IID_ID3D12Device, (void **)&device))) return 0;
+	ID3D12Device_Release(device);        /* the game's, alive while its list is */
+	/* the game's guides as the game describes them; not its exposure, mask, heap or colour range */
+	uint32_t flags = xess.flags & (XESS_INIT_FLAG_HIGH_RES_MV | XESS_INIT_FLAG_INVERTED_DEPTH
+				       | XESS_INIT_FLAG_USE_NDC_VELOCITY | XESS_INIT_FLAG_JITTERED_MV);
+	xess_2d_t output = { out_width, out_height };
+	if (own_xess.context && (device != own_xess.device || output.x != own_xess.output.x || output.y != own_xess.output.y
+			    || xess.quality != own_xess.quality || flags != own_xess.flags)) {
+		own_retire(NULL, own_xess.context);
+		own_xess.context = NULL;
+	}
+	if (!own_xess.context) {
+		xess_result_t made = real_create_context(device, &own_xess.context);
+		xess_d3d12_init_params_t init = { .outputResolution = output, .qualitySetting = xess.quality,
+						  .initFlags = flags };
+		xess_result_t ready = made == 0 ? real_init(own_xess.context, &init) : made;
+		say("mode=deferred: our XeSS context for %ux%u, quality %d, flags 0x%x -> %d\n", output.x, output.y,
+		    xess.quality, flags, ready);
+		if (ready != 0) {
+			if (made == 0 && real_destroy_context) real_destroy_context(own_xess.context);
+			own_xess.context = NULL;
+			own_xess.broken = 1;
+			own_said("our XeSS context could not be made; mode=after from here on");
+			return 0;
+		}
+		own_xess.device = device;
+		own_xess.output = output;
+		own_xess.quality = xess.quality;
+		own_xess.flags = flags;
+		own_xess.velocity[0] = own_xess.velocity[1] = own_xess.jitter[0] = own_xess.jitter[1] = 1;
+		own_xess.last_call = 0;
+	}
+	if (xess.velocity[0] != own_xess.velocity[0] || xess.velocity[1] != own_xess.velocity[1]) {
+		if (real_velocity_scale) real_velocity_scale(own_xess.context, xess.velocity[0], xess.velocity[1]);
+		own_xess.velocity[0] = xess.velocity[0];
+		own_xess.velocity[1] = xess.velocity[1];
+	}
+	if (xess.jitter[0] != own_xess.jitter[0] || xess.jitter[1] != own_xess.jitter[1]) {
+		if (real_jitter_scale) real_jitter_scale(own_xess.context, xess.jitter[0], xess.jitter[1]);
+		own_xess.jitter[0] = xess.jitter[0];
+		own_xess.jitter[1] = xess.jitter[1];
+	}
+	UINT64 bytes;
+	D3D12_RESOURCE_DESC desc;
+	if (width != own_xess.width || height != own_xess.height || !own_xess.carrier || !own_xess.carrier_buffer) {
+		own_retire(own_xess.carrier, NULL);
+		own_retire(own_xess.carrier_buffer, NULL);
+		desc = own_layout(device, DXGI_FORMAT_R16G16B16A16_FLOAT, width, height, D3D12_RESOURCE_FLAG_NONE,
+				  &own_xess.carrier_footprint, &bytes);
+		own_xess.carrier = own_make(device, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		own_xess.carrier_buffer = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		own_xess.width = width;
+		own_xess.height = height;
+		own_xess.last_call = 0;
+	}
+	if (out_width != own_xess.out_width || out_height != own_xess.out_height || out_desc.Format != own_xess.out_format
+	    || !own_xess.enlarged || !own_xess.enlarged_buffer || !own_xess.out_buffer || !own_xess.result_buffer) {
+		own_retire(own_xess.enlarged, NULL);
+		own_retire(own_xess.enlarged_buffer, NULL);
+		own_retire(own_xess.out_buffer, NULL);
+		own_retire(own_xess.result_buffer, NULL);
+		desc = own_layout(device, DXGI_FORMAT_R16G16B16A16_FLOAT, out_width, out_height,
+				  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &own_xess.enlarged_footprint, &bytes);
+		own_xess.enlarged = own_make(device, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		own_xess.enlarged_buffer = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_NONE);
+		own_layout(device, out_desc.Format, out_width, out_height, D3D12_RESOURCE_FLAG_NONE, &own_xess.out_footprint,
+			   &bytes);
+		own_xess.out_buffer = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_NONE);
+		own_xess.result_buffer = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+		own_xess.out_width = out_width;
+		own_xess.out_height = out_height;
+		own_xess.out_format = out_desc.Format;
+		own_xess.out_kind = kind;
+		own_xess.last_call = 0;
+	}
+	if (!own_xess.carrier || !own_xess.carrier_buffer || !own_xess.enlarged || !own_xess.enlarged_buffer || !own_xess.out_buffer
+	    || !own_xess.result_buffer) {
+		own_xess.broken = 1;
+		own_said("our XeSS's buffers could not be made; mode=after from here on");
+		return 0;
+	}
+	return 1;
+}
+
+/* A mode=deferred cut's continuation, once the queue has the daemon's V + 1: CARRIER at the
+ * colour's extent, our XeSS, LAY on the game's output. `k` is the cut's constants for the colour
+ * and this frame; `call`, the cut's count of executes. Every buffer of ours starts and ends in
+ * COMMON, the carrier in NON_PIXEL_SHADER_RESOURCE, our XeSS's output in UNORDERED_ACCESS, and
+ * the game's output in UNORDERED_ACCESS, where XeSS leaves it. */
+static void own_lay(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_params_t *p,
+		    const struct cut_constants *k, uint64_t call)
+{
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
+		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		source = D3D12_RESOURCE_STATE_COPY_SOURCE, dest = D3D12_RESOURCE_STATE_COPY_DEST,
+		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	struct batch b = { .count = 0 };
+	/* the edit as a carrier, through a buffer into the texture our XeSS reads */
+	add(&b, cut.gpu.input, common, read);
+	add(&b, cut.gpu.output, common, read);
+	add(&b, own_xess.carrier_buffer, common, write);
+	flush(l, &b);
+	struct cut_constants kc = *k;
+	kc.pitch = own_xess.carrier_footprint.Footprint.RowPitch;
+	ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);
+	ID3D12GraphicsCommandList_SetPipelineState(l, nr.carrier_pipeline);
+	ID3D12Resource *carrying[5] = { cut.gpu.input, cut.gpu.input, cut.gpu.output, nr.linear_table, nr.linear_table };
+	bind_cut(l, &kc, carrying, own_xess.carrier_buffer);
+	add(&b, own_xess.carrier_buffer, write, source);
+	add(&b, own_xess.carrier, read, dest);
+	add(&b, cut.gpu.input, read, common);
+	add(&b, cut.gpu.output, read, common);
+	flush(l, &b);
+	D3D12_TEXTURE_COPY_LOCATION carrier = { .pResource = own_xess.carrier,
+		.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+	D3D12_TEXTURE_COPY_LOCATION carried = { .pResource = own_xess.carrier_buffer,
+		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = own_xess.carrier_footprint };
+	ID3D12GraphicsCommandList_CopyTextureRegion(l, &carrier, 0, 0, 0, &carried, NULL);
+	add(&b, own_xess.carrier, dest, read);
+	add(&b, own_xess.carrier_buffer, source, common);
+	flush(l, &b);
+	/* Our XeSS on it with the game's guides and jitter, at unit exposure. Its history goes on from
+	 * the execute it last ran on, and starts over where the game's does, or a frame went without. */
+	xess_d3d12_execute_params_t mine = *p;
+	mine.pColorTexture = own_xess.carrier;
+	mine.inputColorBase.x = mine.inputColorBase.y = 0;
+	mine.pOutputTexture = own_xess.enlarged;
+	mine.outputColorBase.x = mine.outputColorBase.y = 0;
+	mine.pExposureScaleTexture = NULL;
+	mine.pResponsivePixelMaskTexture = NULL;
+	mine.exposureScale = 1;
+	mine.pDescriptorHeap = NULL;
+	mine.descriptorHeapOffset = 0;
+	mine.inputWidth = own_xess.width;
+	mine.inputHeight = own_xess.height;
+	mine.resetHistory = p->resetHistory || !own_xess.last_call || own_xess.last_call + 1 != call;
+	xess_result_t result = real_execute(own_xess.context, l, &mine);
+	own_xess.last_call = result == 0 ? call : 0;
+	if (result != 0) {
+		char why[96];
+		snprintf(why, sizeof why, "our XeSS said %d; such frames keep %s's output", result, upscaler);
+		own_said(why);
+		return;
+	}
+	/* the game's output and ours as buffers, LAY, and the result back where XeSS wrote */
+	ID3D12Resource *frame = p->pOutputTexture;
+	add(&b, own_xess.enlarged, write, source);
+	add(&b, own_xess.enlarged_buffer, common, dest);
+	add(&b, frame, write, source);
+	add(&b, own_xess.out_buffer, common, dest);
+	flush(l, &b);
+	D3D12_TEXTURE_COPY_LOCATION enlarged = { .pResource = own_xess.enlarged,
+		.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+	D3D12_TEXTURE_COPY_LOCATION enlarged_copy = { .pResource = own_xess.enlarged_buffer,
+		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = own_xess.enlarged_footprint };
+	ID3D12GraphicsCommandList_CopyTextureRegion(l, &enlarged_copy, 0, 0, 0, &enlarged, NULL);
+	D3D12_BOX box = { p->outputColorBase.x, p->outputColorBase.y, 0, p->outputColorBase.x + own_xess.out_width,
+			  p->outputColorBase.y + own_xess.out_height, 1 };
+	D3D12_TEXTURE_COPY_LOCATION output = { .pResource = frame,
+		.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+	D3D12_TEXTURE_COPY_LOCATION output_copy = { .pResource = own_xess.out_buffer,
+		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = own_xess.out_footprint };
+	ID3D12GraphicsCommandList_CopyTextureRegion(l, &output_copy, 0, 0, 0, &output, &box);
+	add(&b, own_xess.enlarged, source, write);
+	add(&b, own_xess.enlarged_buffer, dest, read);
+	add(&b, own_xess.out_buffer, dest, read);
+	add(&b, own_xess.result_buffer, common, write);
+	flush(l, &b);
+	struct cut_constants kl = {
+		.width = own_xess.out_width, .height = own_xess.out_height, .pitch = own_xess.out_footprint.Footprint.RowPitch,
+		.kind = (uint32_t)own_xess.out_kind, .white = k->white, .strength = k->strength,
+		.carried_pitch = own_xess.enlarged_footprint.Footprint.RowPitch, .neutral = config.deferred_neutral,
+	};
+	ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);   /* our XeSS set its own */
+	ID3D12GraphicsCommandList_SetPipelineState(l, nr.lay_pipeline);
+	ID3D12Resource *laying[7] = { own_xess.out_buffer, own_xess.enlarged_buffer, own_xess.out_buffer, own_xess.out_buffer,
+				      own_xess.out_buffer, own_xess.out_buffer, own_xess.out_buffer };
+	ID3D12Resource *laid[2] = { own_xess.result_buffer, own_xess.result_buffer };
+	bind_all(l, &kl, sizeof kl / 4, laying, laid, own_xess.out_width, own_xess.out_height);
+	add(&b, own_xess.result_buffer, write, source);
+	add(&b, own_xess.enlarged_buffer, read, common);
+	add(&b, own_xess.out_buffer, read, common);
+	add(&b, frame, source, dest);
+	flush(l, &b);
+	D3D12_TEXTURE_COPY_LOCATION back = { .pResource = own_xess.result_buffer,
+		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = own_xess.out_footprint };
+	ID3D12GraphicsCommandList_CopyTextureRegion(l, &output, p->outputColorBase.x, p->outputColorBase.y, 0, &back, NULL);
+	add(&b, own_xess.result_buffer, source, common);
+	add(&b, frame, dest, write);
+	flush(l, &b);
+}
+
+/* `deferred`: mode=deferred's cut, `after` 0, whose continuation is own_lay's (own_ready said yes). */
 static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
 				  int after, D3D12_RESOURCE_STATES frame_at, D3D12_RESOURCE_STATES vectors_at,
-				  struct cache_frame *f)
+				  struct cache_frame *f, int deferred)
 {
 	uint64_t call = ++cut.calls;   /* offsets lead back only to the execute before this one */
 	ID3D12Resource *frame = after ? p->pOutputTexture : p->pColorTexture;
@@ -3285,6 +3653,10 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	cut.followed = follow;
 	cut.said[0] = '\0';
 	cut_now = 1;
+	if (deferred) {
+		own_lay(l, p, &k, call);
+		return p->pOutputTexture;
+	}
 
 	/* The continuation: once the queue has the daemon's V + 1, NR's answer into the frame. */
 	add(&b, nr.staging, common, read);
@@ -3521,13 +3893,13 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 			uint32_t since = cache.newest >= 0 ? (uint32_t)(upscales - cache.born[cache.newest]) : 0;
 			int refresh = cache.newest < 0 || since >= f.interval;
 			if (refresh || !record_carry(list, p, frame_at, &f))
-				record_cut(list, p, 1, frame_at, vectors_at, &f);
+				record_cut(list, p, 1, frame_at, vectors_at, &f, 0);
 			return;
 		}
 	}
 	/* NR on every frame: the cache off, or no vectors to carry it along */
 	cache.newest = cache.older = -1;
-	record_cut(list, p, 1, frame_at, vectors_at, NULL);
+	record_cut(list, p, 1, frame_at, vectors_at, NULL, 0);
 }
 
 /* The setup window's Enable NR, looked at once a second: a file's attributes, on the calling thread */
@@ -3556,15 +3928,21 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 		return real_execute(context, list, params);
 	/* XeSS takes its inputs in NON_PIXEL_SHADER_RESOURCE and its output in UNORDERED_ACCESS */
 	const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-	if (config.cut == AFTER) {
-		/* XeSS's work goes into the list first, and the cut after it */
+	if (config.cut == AFTER || config.cut == DEFERRED) {
+		/* XeSS's work goes into the list first, and the cut after it. mode=deferred's cut hands
+		 * the daemon the colour XeSS was given, and lays NR's edit on its output through our own
+		 * XeSS; an execute it cannot take gets mode=after. */
 		xess_result_t result = real_execute(context, list, params);
-		if (result == 0 && params->pOutputTexture)
-			after_upscale(list, params, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read, read,
-				      (xess.flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0);
+		if (result == 0 && params->pOutputTexture) {
+			if (config.cut == DEFERRED && own_ready(list, params))
+				record_cut(list, params, 0, read, read, NULL, 1);
+			else
+				after_upscale(list, params, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read, read,
+					      (xess.flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0);
+		}
 		return result;
 	}
-	ID3D12Resource *mixed = config.cut == BEFORE ? record_cut(list, params, 0, read, read, NULL) : record(list, params);
+	ID3D12Resource *mixed = config.cut == BEFORE ? record_cut(list, params, 0, read, read, NULL, 0) : record(list, params);
 	if (!mixed) return real_execute(context, list, params);
 	handed = mixed;
 	xess_d3d12_execute_params_t changed = *params;
@@ -3688,6 +4066,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 	real_init = (init_fn)(void *)GetProcAddress(module, "xessD3D12Init");
 	real_velocity_scale = (scale_fn)(void *)GetProcAddress(module, "xessSetVelocityScale");
 	real_jitter_scale = (scale_fn)(void *)GetProcAddress(module, "xessSetJitterScale");
+	real_create_context = (create_context_fn)(void *)GetProcAddress(module, "xessD3D12CreateContext");
+	real_destroy_context = (destroy_context_fn)(void *)GetProcAddress(module, "xessDestroyContext");
 	if (another_proxy()) {
 		passive = 1;
 		say("NR in front of XeSS, process %lu: another of NR's proxies is in this process already, so "

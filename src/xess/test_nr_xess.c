@@ -20,12 +20,49 @@
 
 static xess_d3d12_execute_params_t seen;
 
+/* mode=deferred's own context as the stand-in makes it. Its output is the colour's extent in
+ * these cases, so its "upscale" is the carrier copied as it is. */
+#define OWN_CONTEXT ((xess_context_handle_t)2)
+static xess_d3d12_execute_params_t seen_own;
+static int own_made, own_runs;
+
 static xess_result_t stub_execute(xess_context_handle_t context, ID3D12GraphicsCommandList *list,
 				  const xess_d3d12_execute_params_t *params)
 {
-	(void)context;
+	if (context == OWN_CONTEXT) {
+		seen_own = *params;
+		own_runs++;
+		D3D12_RESOURCE_BARRIER b[2] = {
+			transition(params->pColorTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+				   D3D12_RESOURCE_STATE_COPY_SOURCE),
+			transition(params->pOutputTexture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+				   D3D12_RESOURCE_STATE_COPY_DEST),
+		};
+		ID3D12GraphicsCommandList_ResourceBarrier(list, 2, b);
+		ID3D12GraphicsCommandList_CopyResource(list, params->pOutputTexture, params->pColorTexture);
+		b[0] = transition(params->pColorTexture, D3D12_RESOURCE_STATE_COPY_SOURCE,
+				  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		b[1] = transition(params->pOutputTexture, D3D12_RESOURCE_STATE_COPY_DEST,
+				  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		ID3D12GraphicsCommandList_ResourceBarrier(list, 2, b);
+		return 0;
+	}
 	(void)list;
 	seen = *params;
+	return 0;
+}
+
+static xess_result_t stub_create(ID3D12Device *device, xess_context_handle_t *context)
+{
+	(void)device;
+	own_made++;
+	*context = OWN_CONTEXT;
+	return 0;
+}
+
+static xess_result_t stub_destroy(xess_context_handle_t context)
+{
+	(void)context;
 	return 0;
 }
 
@@ -1485,6 +1522,164 @@ static int run_after(DXGI_FORMAT format, const char *name)
 	return failures != 0;
 }
 
+/* mode=deferred: XeSS is handed the game's own colour, and so is the stand-in daemon; our own
+ * context (the stand-in, which copies its input) is handed NR's edit as a carrier, with the game's
+ * jitter at unit exposure, its history going on from the frame before; and the output the game goes
+ * on with is XeSS's (as the test filled it) with that edit laid on as a ratio. The CPU's answer:
+ * the carrier rounded to half as CARRIER writes it, decoded as LAY does, laid on as APPLY does. */
+static int run_deferred(DXGI_FORMAT format, const char *name)
+{
+	UINT texel;
+	int kind = kind_of(format, &texel), failures = 0;
+	struct colour_how how = { kind, 0, 0 };
+	ID3D12Resource *tex = texture(format, W, H, texel, fill_colour, &how);
+	ID3D12Resource *out = texture_as(format, W, H, texel, fill_colour, &how,
+					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	if (!tex || !out) {
+		printf("FAIL %s: no texture\n", name);
+		return 1;
+	}
+	xess_d3d12_init_params_t init = { .outputResolution = { IN_W, IN_H } };
+	xessD3D12Init((xess_context_handle_t)1, &init);
+	nr.width = 0;
+	config.strength = 1;
+	float neutral = config.deferred_neutral;
+	config.deferred_neutral = 0;            /* the stand-in hands its input back exactly */
+	stand.decline = 0;
+	static uint8_t given[IN_W * IN_H * 4];
+	for (int y = 0; y < IN_H; y++)
+		for (int x = 0; x < IN_W; x++)
+			given_at(kind, x, y, given + ((size_t)y * IN_W + x) * 4);
+	brighten(given, NULL, stand.answer, IN_W, IN_H);
+	const float jitter[2] = { 0.25f, -0.375f };
+	xess_d3d12_execute_params_t params = params_for(tex, NULL, jitter);
+	params.pOutputTexture = out;
+	params.outputColorBase.x = BASE_X;
+	params.outputColorBase.y = BASE_Y;
+	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		Sleep(20);
+	}
+	if (cut.hello != 2) {
+		printf("FAIL %s: the session was not opened\n", name);
+		return 1;
+	}
+	int before = stand.frames, runs = own_runs, made = own_made;
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	uint64_t value = cut.last;
+	if (seen.pColorTexture != tex || seen.pOutputTexture != out || !cut_now || own_runs != runs + 1) {
+		printf("FAIL %s: XeSS was not handed the game's own textures, our XeSS ran %d times, or the frame "
+		       "went on without NR (%s)\n", name, own_runs - runs, cut.said);
+		return 1;
+	}
+	if (seen_own.pColorTexture != own_xess.carrier || seen_own.pOutputTexture != own_xess.enlarged
+	    || seen_own.jitterOffsetX != jitter[0] || seen_own.jitterOffsetY != jitter[1]
+	    || seen_own.exposureScale != 1 || seen_own.inputWidth != IN_W || seen_own.inputHeight != IN_H
+	    || seen_own.inputColorBase.x || seen_own.inputColorBase.y || seen_own.outputColorBase.x
+	    || seen_own.pVelocityTexture != params.pVelocityTexture) {
+		printf("FAIL %s: our XeSS was not handed the carrier with the game's guides and jitter\n", name);
+		failures++;
+	}
+	UINT64 shared = (UINT64)IN_W * IN_H * 4;
+	UINT carrier_pitch = own_xess.carrier_footprint.Footprint.RowPitch;
+	UINT64 carried = (UINT64)carrier_pitch * (IN_H - 1) + IN_W * 8;
+	ID3D12Resource *readback = make_buffer(D3D12_HEAP_TYPE_READBACK, nr.bytes + 2 * shared + 16 + carried,
+					       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+					      D3D12_RESOURCE_STATE_COPY_SOURCE);
+	ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+	D3D12_BOX box = { BASE_X, BASE_Y, 0, BASE_X + IN_W, BASE_Y + IN_H, 1 };
+	D3D12_TEXTURE_COPY_LOCATION to = { .pResource = readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+					   .PlacedFootprint = nr.footprint };
+	D3D12_TEXTURE_COPY_LOCATION from = { .pResource = out, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+	ID3D12GraphicsCommandList_CopyTextureRegion(gpu.list, &to, 0, 0, 0, &from, &box);
+	b = transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, nr.bytes, cut.gpu.input, 0, shared);
+	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, nr.bytes + shared, cut.gpu.output, 0, shared + 16);
+	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, nr.bytes + 2 * shared + 16, own_xess.carrier_buffer,
+						   0, carried);
+	if (submit()) return 1;
+	if (stand.frames != before + 1) {
+		printf("FAIL %s: the stand-in was handed %d frames, not one\n", name, stand.frames - before);
+		failures++;
+	}
+	uint8_t *raw;
+	ID3D12Resource_Map(readback, 0, NULL, (void **)&raw);
+	const uint8_t *gpu_given = raw + nr.bytes, *answer = raw + nr.bytes + shared;
+	const uint8_t *gpu_carrier = raw + nr.bytes + 2 * shared + 16;
+	for (size_t i = 0; i < shared; i++)
+		if (i % 4 != 3 && abs((int)gpu_given[i] - (int)given[i]) > 1 && failures++ < 3)
+			printf("FAIL %s: the GPU encoded byte %zu as %u, the CPU as %u\n", name, i, gpu_given[i], given[i]);
+	struct nr_gpu_stamp stamp;
+	memcpy(&stamp, answer + shared, sizeof stamp);
+	if (!nr_gpu_d3d12_answered(&stamp, value)) {
+		printf("FAIL %s: the stamp does not name frame %llu\n", name, (unsigned long long)value);
+		failures++;
+	}
+	/* CARRIER against the CPU, a half-float step allowed (the GPU's log2 and division are not the
+	 * CPU's; and without CARRIER's own rounding to nearest, Intel's f32tof16 put a third of the
+	 * channels a step below, toward zero); then what LAY adds to each channel of XeSS's output,
+	 * in compare's terms, from the carrier the GPU wrote */
+	static float delta[IN_W * IN_H * 3];
+	const float eps = 1.0f / 512;
+	int stepped = 0, worst_steps = 0, below = 0;
+	for (int y = 0; y < IN_H; y++)
+		for (int x = 0; x < IN_W; x++) {
+			float o[4], d[3];
+			colour_at(kind, x, y, 0, 0, o);
+			float white = config.white;
+			for (int c = 0; c < 3; c++) d[c] = o[c] > 0 ? o[c] / white : 0;
+			float lit = 0.2126f * d[0] + 0.7152f * d[1] + 0.0722f * d[2];
+			float roll = lit > 0.75f ? (0.75f + 0.25f * (1 - expf(-(lit - 0.75f) / 0.25f))) / lit : 1;
+			size_t i = (size_t)y * IN_W + x;
+			const uint16_t *h = (const uint16_t *)(gpu_carrier + (size_t)y * carrier_pitch + (size_t)x * 8);
+			for (int c = 0; c < 3; c++) {
+				float g = linear8[gpu_given[4 * i + c]], a = linear8[answer[4 * i + c]];
+				float carrier = 0.5f + 0.5f * clampf(log2f((a + eps) / (g + eps)) / 4, -1, 1);
+				int steps = abs((int)to_half(carrier) - (int)h[c]);
+				below += (int)h[c] < (int)to_half(carrier);
+				stepped += steps != 0;
+				if (steps > worst_steps) worst_steps = steps;
+				float ratio = clampf(half_value[h[c]] - 0.5f, -0.5f, 0.5f) * 8;
+				float p = clampf(d[c] * roll, 0, 1);
+				delta[3 * i + c] = (p + eps) * exp2f(ratio) - eps - p;
+			}
+			if (h[3] != to_half(1) && failures++ < 3)
+				printf("FAIL %s: the carrier's alpha at (%d, %d) is 0x%04x\n", name, x, y, h[3]);
+		}
+	if (worst_steps > 1) {
+		printf("FAIL %s: CARRIER wrote a channel %d half-float steps from the CPU's\n", name, worst_steps);
+		failures++;
+	}
+	if (stepped) printf("     %s: %d of %d carrier channels a half-float step from the CPU's, %d of them below\n",
+			    name, stepped, IN_W * IN_H * 3, below);
+	uint8_t *mixed = malloc((size_t)nr.bytes);
+	memcpy(mixed, raw, (size_t)nr.bytes);
+	ID3D12Resource_Unmap(readback, 0, NULL);
+	ID3D12Resource_Release(readback);
+	failures += compare(name, kind, texel, mixed, 0, 0, 1, delta, 0);
+	free(mixed);
+	/* the frame after: our XeSS's history goes on, on the same context */
+	int reset_first = seen_own.resetHistory;
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	if (submit()) return 1;
+	if (own_runs != runs + 2 || own_made != made || seen_own.resetHistory) {
+		printf("FAIL %s: on the next frame our XeSS ran %d times, was made %d times more, history %s\n", name,
+		       own_runs - runs - 1, own_made - made, seen_own.resetHistory ? "started over" : "went on");
+		failures++;
+	} else if (!reset_first) {
+		printf("FAIL %s: our XeSS's history did not start over on the first frame it ran\n", name);
+		failures++;
+	}
+	config.deferred_neutral = neutral;
+	ID3D12Resource_Release(out);
+	ID3D12Resource_Release(tex);
+	return failures != 0;
+}
+
 /* ---- The edit cache (`cache=N`) after XeSS ---- */
 
 static void fill_constant(int x, int y, uint8_t *out, const void *how)
@@ -2445,6 +2640,8 @@ int main(int argc, char **argv)
 	config.cut = CARRY;                 /* mode=carry first, then before and after XeSS */
 	real_execute = stub_execute;
 	real_init = stub_init;
+	real_create_context = stub_create;
+	real_destroy_context = stub_destroy;
 	if (argc > 1) {
 		snprintf(config.pipe, sizeof config.pipe, "%s", argv[1]);
 		exchange = exchange_pipe;
@@ -2555,6 +2752,13 @@ int main(int argc, char **argv)
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "after XeSS, R8G8B8A8_UNORM");
 	failed += run_after(DXGI_FORMAT_B8G8R8A8_UNORM, "after XeSS, B8G8R8A8_UNORM");
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_TYPELESS, "after XeSS, R8G8B8A8_TYPELESS");
+	config.cut = DEFERRED;
+	failed += run_deferred(DXGI_FORMAT_R16G16B16A16_FLOAT, "deferred, R16G16B16A16_FLOAT");
+	failed += run_deferred(DXGI_FORMAT_R11G11B10_FLOAT, "deferred, R11G11B10_FLOAT");
+	failed += run_deferred(DXGI_FORMAT_R10G10B10A2_UNORM, "deferred, R10G10B10A2_UNORM");
+	/* an 8-bit output is a display picture, which LAY does not write: mode=after's answer */
+	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "deferred, R8G8B8A8_UNORM, taken as mode=after");
+	config.cut = AFTER;
 	failed += run_reopen(moving);
 	failed += run_cache();
 	failed += run_cache_display();

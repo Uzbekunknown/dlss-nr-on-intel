@@ -24,6 +24,11 @@
  * and CLEAR, CLAIM, TRACK, MATCH, REDUCE, APPLY as for mode=carry, MATCH also refusing a change
  * whose depth is another surface's, APPLY laying it on as a ratio (`flags`), and MOTION handing the
  * daemon the tracker's offsets to the last refresh instead of one frame's.
+ * With mode=deferred, NR answers the colour as with mode=cut (ENCODE, MOTION), the game's XeSS
+ * upscales the clean colour, and an XeSS context of the proxy's own enlarges NR's edit alone:
+ *   CARRIER in the continuation, the edit as a log ratio at the colour's extent, carried in half
+ *           floats about 0.5, for our XeSS to read;
+ *   LAY     what our XeSS made of it laid on the game's output as APPLY lays a ratio.
  *
  * Everything arrives as buffers — copies of the game's textures laid out in their own
  * formats — because root descriptors reach buffers directly, where a texture would need a
@@ -56,8 +61,11 @@
 #define OPTION_DEPTH   2u  /* CAPTURE: t5 holds the frame's depth */
 /* The ratio's floor, in the proxy's linear light, so black has a ratio too (DESIGN.md). */
 #define RATIO_EPS (1.0 / 512)
+/* mode=deferred: the stops either way the carrier holds, 0 and 1 its ends and 0.5 no change. NR's
+ * edits of the Hogwarts recordings stay within 3.8 (2026-11-22). */
+#define CARRIER_RANGE 4.0
 
-#if defined(ENCODE) || defined(COMPOSE) || defined(MOTION) || defined(CAPTURE)
+#if defined(ENCODE) || defined(COMPOSE) || defined(MOTION) || defined(CAPTURE) || defined(CARRIER) || defined(LAY)
 
 /* nr_xess.c `struct cut_constants`, field for field. */
 cbuffer Constants : register(b0)
@@ -78,6 +86,8 @@ cbuffer Constants : register(b0)
     float2 jitter;         /* ... this frame's */
     float2 previous_jitter;/* ... the frame's NR was given before */
     uint options;          /* OPTION_* */
+    uint carried_pitch;    /* lay: bytes between rows of our XeSS's output */
+    float neutral;         /* lay: what our XeSS returns for an unchanged carrier, less 0.5 */
 };
 
 #else
@@ -153,7 +163,7 @@ float spread(float2 m)
 
 #endif
 
-#if defined(MATCH) || defined(APPLY) || defined(ENCODE) || defined(COMPOSE)
+#if defined(MATCH) || defined(APPLY) || defined(ENCODE) || defined(COMPOSE) || defined(LAY)
 
 ByteAddressBuffer colour : register(t0);       /* the colour, in its own format */
 
@@ -205,7 +215,7 @@ float3 likeness(float3 c)
 
 #endif
 
-#if defined(APPLY) || defined(COMPOSE)
+#if defined(APPLY) || defined(COMPOSE) || defined(LAY)
 
 RWByteAddressBuffer result : register(u0);     /* the colour XeSS gets */
 
@@ -649,7 +659,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #endif
 
-#if defined(COMPOSE) || defined(CAPTURE)
+#if defined(COMPOSE) || defined(CAPTURE) || defined(CARRIER)
 
 ByteAddressBuffer given : register(t1);        /* the frame NR was given, R8G8B8A8 */
 ByteAddressBuffer answer : register(t2);       /* its answer, R8G8B8A8, and the daemon's stamp after it */
@@ -808,6 +818,64 @@ void main(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 grou
     }
     if (index == 0)
         moved.Store((group.y * ((width + 7) / 8) + group.x) * 4, asuint(lengths[0]));
+}
+
+#endif
+
+#ifdef CARRIER
+
+RWByteAddressBuffer carried : register(u0);    /* the carrier, R16G16B16A16_FLOAT rows `pitch` apart */
+
+/* mode=deferred: NR's edit of this frame at the colour's extent, for our XeSS to enlarge with the
+ * game's vectors and jitter: the log2 ratio of the answer to what NR was given, each in the proxy's
+ * linear light over RATIO_EPS as CAPTURE has it, carried as 0.5 + 0.5 r / CARRIER_RANGE. A ratio
+ * rather than a difference: offline it kept the hair's edges free of the specks a compressed
+ * difference left there (proto_deferred_xess, 2026-11-22). No edit where the daemon did not
+ * answer this frame. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    uint p = (id.y * width + id.x) * 4;
+    float3 r = 0;
+    if (answered())
+        r = log2((linear_of(answer.Load(p)) + RATIO_EPS) / (linear_of(given.Load(p)) + RATIO_EPS));
+    float3 c = 0.5 + 0.5 * clamp(r / CARRIER_RANGE, -1, 1);
+    /* To the nearest half: Intel's Windows driver rounds f32tof16 toward zero (a step below
+     * nr_xess.c `to_half` on a third of the channels, never above, 2026-11-22), which would take
+     * 0.1 % off every edit. */
+    uint3 h = f32tof16(c);
+    float3 down = f16tof32(h), up = f16tof32(h + 1);
+    h += c - down > up - c ? 1 : 0;
+    carried.Store2(id.y * pitch + id.x * 8, uint2(h.r | (h.g << 16), h.b | (f32tof16(1.0) << 16)));
+}
+
+#endif
+
+#ifdef LAY
+
+ByteAddressBuffer enlarged : register(t1);     /* our XeSS's output, R16G16B16A16_FLOAT rows `carried_pitch` apart */
+
+/* mode=deferred: the game's own output (t0, in its format, never a display picture) with NR's
+ * edit laid on as APPLY lays a ratio, on this pixel's proxy value: the carrier our XeSS made, less
+ * what it makes of an unchanged one (`neutral` over 0.5), back to stops. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    uint at = id.y * pitch + id.x * (kind == 0 ? 8 : 4);
+    float4 c = load_texel(at);
+    uint2 e = enlarged.Load2(id.y * carried_pitch + id.x * 8);
+    float3 carrier = float3(f16tof32(e.x), f16tof32(e.x >> 16), f16tof32(e.y)) - neutral;
+    float3 ratio = clamp(carrier - 0.5, -0.5, 0.5) * (2 * CARRIER_RANGE);
+    float3 p = saturate(proxy_of(c.rgb));
+    float3 delta = (p + RATIO_EPS) * exp2(ratio) - RATIO_EPS - p;
+    c.rgb = max(c.rgb + white * strength * knee_gain(c.rgb) * delta, 0);
+    store_texel(at, c);
 }
 
 #endif

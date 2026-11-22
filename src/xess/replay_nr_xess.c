@@ -2,12 +2,13 @@
  * again through the proxy, the daemon and Intel's own XeSS, without the game.
  *
  *   replay_nr_xess <recording> <out> <Intel's libxess.dll> [options]
- *     --pipe P          the daemon (default \\.\pipe\nr-xess-replay); for mode=after or before it
- *                       runs with NR_GPU_IMAGE=1 and NR_GPU_TRANSPORT=1
- *     --mode after|before|carry  the proxy's mode (default after: NR answers XeSS's output of
- *                       each frame between the halves of a list cut after XeSS; before, or cut:
- *                       the colour XeSS upscales, cut before it; carry: its change to an earlier
- *                       frame carried along motion)
+ *     --pipe P          the daemon (default \\.\pipe\nr-xess-replay); for mode=after, before or
+ *                       deferred it runs with NR_GPU_IMAGE=1 and NR_GPU_TRANSPORT=1
+ *     --mode after|before|deferred|carry  the proxy's mode (default after: NR answers XeSS's
+ *                       output of each frame between the halves of a list cut after XeSS; before,
+ *                       or cut: the colour XeSS upscales, cut before it; deferred: that colour,
+ *                       XeSS given the clean one and NR's edit enlarged by an XeSS context of the
+ *                       proxy's own; carry: its change to an earlier frame carried along motion)
  *     --interval MS     at least this long a frame, as the game ran (default 28)
  *     --strength S      NR's strength (default 1; 0 runs the whole path and adds nothing)
  *     --off             XeSS alone: the proxy hands every frame straight on
@@ -30,6 +31,8 @@
  *     --inputs DIR      also the colour XeSS was handed, the proxy's change in it, to
  *                       DIR\%04u.ppm: whether something in the output came in with the
  *                       change or grew in XeSS's own history
+ *     --times FILE      each frame's milliseconds from the upscaler's call to its list done,
+ *                       NR's wait included, and whether NR's answer reached it
  *
  * Writes <out>\%04u.ppm: XeSS's output for each frame through the proxy's display encode,
  * so a change to the proxy can be seen, and compared with XeSS alone, without anyone
@@ -154,7 +157,7 @@ int main(int argc, char **argv)
 		printf("usage: replay_nr_xess <recording> <out> <Intel's libxess.dll> [options]\n");
 		return 2;
 	}
-	const char *recording = argv[1], *out = argv[2], *intel = argv[3], *inputs = NULL;
+	const char *recording = argv[1], *out = argv[2], *intel = argv[3], *inputs = NULL, *times_path = NULL;
 	int interval = 28, every = 1, answers_every = 0, off = 0;
 	size_t span_from = 0, span_to = 0;
 	snprintf(config.pipe, sizeof config.pipe, "\\\\.\\pipe\\nr-xess-replay");
@@ -171,7 +174,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--off")) off = 1;
 		else if (!strcmp(argv[i], "--mode") && i + 1 < argc) {
 			const char *mode = argv[++i];
-			config.cut = !strcmp(mode, "carry") ? CARRY : !strcmp(mode, "after") ? AFTER : BEFORE;
+			config.cut = !strcmp(mode, "carry") ? CARRY : !strcmp(mode, "after") ? AFTER
+				   : !strcmp(mode, "deferred") ? DEFERRED : BEFORE;
 		}
 		else if (!strcmp(argv[i], "--sync")) config.sync = 1;
 		else if (!strcmp(argv[i], "--answers") && i + 1 < argc) {
@@ -179,6 +183,7 @@ int main(int argc, char **argv)
 			CreateDirectoryA(answers_dir, NULL);
 		}
 		else if (!strcmp(argv[i], "--inputs") && i + 1 < argc) inputs = argv[++i];
+		else if (!strcmp(argv[i], "--times") && i + 1 < argc) times_path = argv[++i];
 		else if (!strcmp(argv[i], "--warp") && i + 1 < argc) config.warp = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--history") && i + 1 < argc) config.motion_history = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--match") && i + 2 < argc) {
@@ -273,6 +278,8 @@ int main(int argc, char **argv)
 	real_execute = (execute_fn)(void *)GetProcAddress(xess_dll, "xessD3D12Execute");
 	real_velocity_scale = (scale_fn)(void *)GetProcAddress(xess_dll, "xessSetVelocityScale");
 	real_jitter_scale = (scale_fn)(void *)GetProcAddress(xess_dll, "xessSetJitterScale");
+	real_create_context = create;   /* mode=deferred makes its own context, as the proxy does */
+	real_destroy_context = (destroy_context_fn)(void *)GetProcAddress(xess_dll, "xessDestroyContext");
 	xess_context_handle_t context = NULL;
 	if (!create || !real_init || !real_execute || create(gpu.device, &context) != 0) {
 		printf("XeSS would not make a context on this device\n");
@@ -325,6 +332,7 @@ int main(int argc, char **argv)
 
 	LARGE_INTEGER frequency, start, now;
 	QueryPerformanceFrequency(&frequency);
+	FILE *times = times_path ? fopen(times_path, "w") : NULL;
 	for (size_t i = 0; i < count; i++) {
 		QueryPerformanceCounter(&start);
 		snprintf(path, sizeof path, "%s\\%04u.bin", recording, frames[i].index);
@@ -340,6 +348,8 @@ int main(int argc, char **argv)
 			.exposureScale = frames[i].exposure, .resetHistory = frames[i].reset,
 			.inputWidth = width, .inputHeight = height,
 		};
+		LARGE_INTEGER executed;
+		QueryPerformanceCounter(&executed);
 		result = xessD3D12Execute(context, gpu.list, &params);
 		if (result != 0) printf("frame %zu: XeSS said %d\n", i, result);
 		D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -385,6 +395,12 @@ int main(int argc, char **argv)
 		uint64_t cut_value = cut.last;
 		int followed = cut.followed;
 		if (submit()) return 1;
+		if (times) {
+			LARGE_INTEGER done;
+			QueryPerformanceCounter(&done);
+			fprintf(times, "%zu %.3f %d\n", i, (double)(done.QuadPart - executed.QuadPart) * 1000 / frequency.QuadPart,
+				cut_now);
+		}
 		if (cut_frame) {
 			uint8_t *mapped;
 			D3D12_RANGE all = { 0, (SIZE_T)(2 * shared + 16 + moved) }, none = { 0, 0 };
@@ -433,6 +449,7 @@ int main(int argc, char **argv)
 			QueryPerformanceCounter(&now);
 		} while ((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart < interval && (Sleep(1), 1));
 	}
+	if (times) fclose(times);
 	printf("replayed %zu frames into %s\n", count, out);
 	return 0;
 }
