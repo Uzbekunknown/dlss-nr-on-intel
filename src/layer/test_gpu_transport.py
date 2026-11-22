@@ -192,6 +192,7 @@ class Images:
             own.acquire_now()  # a frame the pipeline cannot join: the hand-over as before
         self.events.append(("process", raw.id))
         self.motions.append(motion)
+        self.scales = getattr(self, "scales", []) + [getattr(_args[3], "render_scale", None)]
         self.outputs = getattr(self, "outputs", []) + [output]
         self.words = getattr(self, "words", []) + [game_reset]
         if self.before_process:
@@ -808,8 +809,8 @@ class D3D12ProtocolTests(TransportCase):
             p = unpack(d3d12_packet(T.FRAME, 7, driver_uuid=word(byte)))
             self.assertEqual((T.tells_resets(p), T.reset_at(p)), (tells, reset))
         # A reset from a client that does not tell them, any other bit, or outside a FRAME: refused.
-        for action, value, byte in ((T.FRAME, 7, 1), (T.FRAME, 7, 4), (T.FRAME, 7, 6),
-                                    (T.HELLO, 0, 2), (T.RELEASE, 0, 3)):
+        for action, value, byte in ((T.FRAME, 7, 1), (T.FRAME, 7, 5), (T.FRAME, 7, 8), (T.FRAME, 7, 10),
+                                    (T.HELLO, 0, 2), (T.RELEASE, 0, 3), (T.HELLO, 0, 4)):
             with self.subTest(action=action, byte=byte), self.assertRaises(ValueError):
                 unpack(d3d12_packet(action, value, driver_uuid=word(byte)))
         self.request(d3d12_packet())
@@ -824,6 +825,29 @@ class D3D12ProtocolTests(TransportCase):
             _, result = self.request(d3d12_packet(T.FRAME, 11, driver_uuid=word(3)))
         self.assertTrue(result["game_reset"])
         self.assertIsNone(self.images.words[-1])
+
+    def test_a_shrunk_frame_runs_at_render_scale_one(self):
+        # The XeSS proxy's `shrink` hands the daemon its output already at the render scale's
+        # frame: that frame is not made smaller again, and the settings themselves stay as they are.
+        def word(byte):
+            return bytes(8) + bytes([byte]) + bytes(7)
+        unpack = lambda p: T.unpack_packet(encoded(p), 1280, 720, 44)
+        for byte, shrunk, reset in ((2, False, False), (4, True, False), (6, True, False), (7, True, True)):
+            p = unpack(d3d12_packet(T.FRAME, 7, driver_uuid=word(byte)))
+            self.assertEqual((T.shrunk(p), T.reset_at(p)), (shrunk, reset))
+        live = SimpleNamespace(render_scale=0.4, min_extent=320.0, temporal=0.8)
+
+        def send(p):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return self.transport.handle(Connection(p, self.events), p["width"], p["height"],
+                                             p["format"], lambda connection, length: connection.raw, live)
+        send(d3d12_packet())
+        self.assertTrue(send(d3d12_packet(T.FRAME, 3, driver_uuid=word(6)))["shrunk"])
+        self.assertFalse(send(d3d12_packet(T.FRAME, 5, driver_uuid=word(2)))["shrunk"])
+        self.assertEqual(self.images.scales, [1.0, 0.4])
+        self.assertEqual((live.render_scale, live.min_extent), (0.4, 320.0))
+        wrapped = T._AtScaleOne(live)
+        self.assertEqual((wrapped.render_scale, wrapped.min_extent, wrapped.temporal), (1.0, 320.0, 0.8))
 
     def test_motion_is_followed_back_to_the_frame_answered_last(self):
         self.request(d3d12_packet(input_alloc=self.MOTION_ALLOC))

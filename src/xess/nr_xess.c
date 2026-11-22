@@ -237,24 +237,23 @@ static struct {
 	 * Intel's XeSS 2.0.2.53 returns 0.5 + 0.000732 everywhere for a flat 0.5, in HDR and LDR mode
 	 * alike (2026-11-22): at CARRIER_RANGE's 4 stops, 0.4 % of brightness left unsubtracted. */
 	float deferred_neutral;
-	/* `shrink=1`, mode=after: the daemon is given XeSS's output made smaller, at the render extent
-	 * (SHRINK), and its change is laid on the whole output in the continuation (SPREAD): the daemon's
-	 * passes and the frames' way to it at the render extent rather than the output's, for 1440p and
-	 * 4K. render_scale then applies to that smaller frame. Not with the edit cache, nor an 8-bit
-	 * output. Read once, as the mode is. */
+	/* `shrink`, mode=after, on unless `shrink=0`: below render scale 1 the daemon is given XeSS's
+	 * output made smaller here (SHRINK), to the very frame it would make of it at its render scale
+	 * (render_frame, from its settings), and takes it at scale 1; its change is laid on the whole
+	 * output in the continuation (SPREAD), as the daemon lays its own. The picture is mode=after's,
+	 * and the daemon's passes and the frames' way to it run at that frame's extent instead of the
+	 * output's: 4.7-7 ms less a frame at 1440p and 12-15 at 4K on the Arc 140V (2026-11-22). Not
+	 * with the edit cache, nor an 8-bit output. Read once, as the mode is. */
 	int shrink;
-	/* `shrink_to=WxH`: the smaller frame's extent, where not the render extent: the frame the daemon
-	 * would hand the network after XeSS at the player's render scale (nr_frame.py `render_extent`),
-	 * the daemon then at render scale 1. Read once. */
-	unsigned shrink_to[2];
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 0, { 0, 0 } };
+	     20.0f, 0, 0, 0.000732f, 1 };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
 static FILETIME settings_time;
 
 static void read_env_file(void);
+static void read_daemon_scale(int first);
 
 /* key=value lines; re-read by the worker when the file changes, so strength and white
  * can be set while the game runs. The pipe is read once. */
@@ -318,13 +317,11 @@ static void read_settings(int first)
 			config.deferred_neutral = (float)atof(value);
 		else if (!strcmp(line, "shrink") && first)
 			config.shrink = atoi(value) != 0;
-		else if (!strcmp(line, "shrink_to") && first
-			 && sscanf(value, "%ux%u", &config.shrink_to[0], &config.shrink_to[1]) != 2)
-			config.shrink_to[0] = config.shrink_to[1] = 0;
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
 	if (first && config.env[0]) read_env_file();
+	if (first) read_daemon_scale(1);
 	if (!(config.white > 0)) config.white = 1;
 	if (!(config.strength >= 0)) config.strength = 0;
 	if (!(config.match_from >= 0)) config.match_from = 0;
@@ -393,6 +390,218 @@ static void read_env_file(void)
 	}
 	say("%d settings from %s; NR is %s\n", env_count, config.env, !trigger[0] ? "on"
 	    : trigger_on ? "on (the setup window's Enable NR)" : "off until the setup window's Enable NR");
+}
+
+/* ---- The daemon's render scale, for `shrink` ---- */
+
+/* The render scale and the network's minimum extent the daemon runs at, as nr_daemon.py's
+ * Settings.refresh makes them: its settings file (NR_SETTINGS in nr-env.txt) with the panel's
+ * preview (the same name and `.live`) over it while the menu that wrote it runs or a Save confirmed
+ * it; a value out of the daemon's range leaves the one before. `shrink` hands the daemon the frame it
+ * would make at this scale (render_frame), which it then takes at scale 1. Read once a second by the
+ * cut's worker; the daemon's own defaults, 1 and 320, until a file says otherwise. */
+static struct {
+	wchar_t path[MAX_PATH];        /* NR_SETTINGS; empty: none named */
+	ULONGLONG read_at;
+	int saved_scale, saved_minimum;   /* the saved file's keys: 1 a number, -1 not one, 0 none */
+	double saved_scale_value, saved_minimum_value;
+	uint64_t refused;              /* the preview last refused, by its bytes' hash, 0 for none */
+	volatile double scale, minimum;
+} daemon_scale = { .scale = 1.0, .minimum = 320.0 };
+
+/* A key's value in a flat JSON object, as the settings files hold them (numbers, short strings,
+ * true and false): 1 with a number (true is 1, false 0), -1 when the value is not one, 0 when the
+ * key is not there. */
+static int json_number(const char *text, const char *key, double *value)
+{
+	char quoted[64];
+	int length = snprintf(quoted, sizeof quoted, "\"%s\"", key);
+	for (const char *at = strstr(text, quoted); at; at = strstr(at + 1, quoted)) {
+		const char *p = at + length;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+		if (*p != ':') continue;   /* a string that says the key, not the key */
+		p++;
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+		if (!strncmp(p, "true", 4)) { *value = 1; return 1; }
+		if (!strncmp(p, "false", 5)) { *value = 0; return 1; }
+		char *end;
+		double v = strtod(p, &end);
+		if (end == p) return -1;
+		*value = v;
+		return 1;
+	}
+	return 0;
+}
+
+/* A small file's bytes, ended with a NUL, when they are a JSON object; NULL otherwise */
+static char *read_object(const wchar_t *path)
+{
+	FILE *file = _wfopen(path, L"rb");
+	if (!file) return NULL;
+	enum { LIMIT = 1 << 16 };
+	char *text = malloc(LIMIT + 1);
+	size_t n = text ? fread(text, 1, LIMIT, file) : 0;
+	int whole = text && !ferror(file) && n < LIMIT;
+	fclose(file);
+	if (!whole) {
+		free(text);
+		return NULL;
+	}
+	text[n] = '\0';
+	const char *first = text;
+	while (*first == ' ' || *first == '\t' || *first == '\r' || *first == '\n' || (unsigned char)*first == 0xEF
+	       || (unsigned char)*first == 0xBB || (unsigned char)*first == 0xBF)
+		first++;
+	size_t last = n;
+	while (last && (text[last - 1] == ' ' || text[last - 1] == '\t' || text[last - 1] == '\r' || text[last - 1] == '\n'))
+		last--;
+	if (*first != '{' || !last || text[last - 1] != '}') {
+		free(text);
+		return NULL;
+	}
+	return text;
+}
+
+/* nr_daemon.py `_owner_alive`: the process that wrote a preview runs (the panel in this game is ours) */
+static int owner_alive(double pid)
+{
+	if (!(pid >= 1 && pid <= 4294967295.0) || pid != floor(pid)) return 0;
+	DWORD id = (DWORD)pid;
+	if (id == GetCurrentProcessId()) return 1;
+	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+	if (!process) return 0;
+	DWORD code;
+	int alive = GetExitCodeProcess(process, &code) ? code == STILL_ACTIVE : 1;
+	CloseHandle(process);
+	return alive;
+}
+
+static uint64_t text_hash(const char *text)
+{
+	uint64_t h = 14695981039346656037ull;
+	for (; *text; text++) h = (h ^ (unsigned char)*text) * 1099511628211ull;
+	return h | 1;
+}
+
+static void read_daemon_scale(int first)
+{
+	ULONGLONG now = GetTickCount64();
+	if (!first && now - daemon_scale.read_at < 1000) return;
+	daemon_scale.read_at = now;
+	if (!daemon_scale.path[0]) {
+		const wchar_t *named = env_value(L"NR_SETTINGS");
+		if (!named || wcslen(named) + 6 >= MAX_PATH) return;
+		wcscpy(daemon_scale.path, named);
+	}
+	char *saved = read_object(daemon_scale.path);
+	if (saved) {   /* the last that reads stands, as the daemon keeps its last saved values */
+		daemon_scale.saved_scale = json_number(saved, "render_scale", &daemon_scale.saved_scale_value);
+		daemon_scale.saved_minimum = json_number(saved, "min_extent", &daemon_scale.saved_minimum_value);
+		free(saved);
+	}
+	wchar_t live[MAX_PATH];
+	_snwprintf(live, MAX_PATH, L"%ls.live", daemon_scale.path);
+	live[MAX_PATH - 1] = L'\0';
+	char *preview = read_object(live);
+	if (preview) {
+		/* a preview its menu no longer stands behind, nor a Save confirmed, is no preview; once
+		 * refused it stays so until it changes, as in the daemon */
+		uint64_t hash = text_hash(preview);
+		double pid = 0, confirmed = 0;
+		if (hash == daemon_scale.refused
+		    || !((json_number(preview, "menu_pid", &pid) == 1 && owner_alive(pid))
+			 || (json_number(preview, "menu_confirmed", &confirmed) == 1 && confirmed != 0))) {
+			daemon_scale.refused = hash;
+			free(preview);
+			preview = NULL;
+		}
+	}
+	double scale = daemon_scale.saved_scale_value, minimum = daemon_scale.saved_minimum_value, v;
+	int has_scale = daemon_scale.saved_scale, has_minimum = daemon_scale.saved_minimum, in;
+	if (preview && (in = json_number(preview, "render_scale", &v)) != 0) {
+		has_scale = in;
+		scale = v;
+	}
+	if (preview && (in = json_number(preview, "min_extent", &v)) != 0) {
+		has_minimum = in;
+		minimum = v;
+	}
+	free(preview);
+	double before_scale = daemon_scale.scale, before_minimum = daemon_scale.minimum;
+	if (has_scale == 1 && scale >= 0.05 && scale <= 1.0) daemon_scale.scale = scale;
+	if (has_minimum == 1 && minimum >= 128.0 && minimum <= 4096.0) daemon_scale.minimum = minimum;
+	if (first || daemon_scale.scale != before_scale || daemon_scale.minimum != before_minimum)
+		say("the daemon's render scale %g, minimum network extent %g (%ls)\n", daemon_scale.scale,
+		    daemon_scale.minimum, daemon_scale.path);
+}
+
+/* nr_frame.py `_field_alignment`: two to the number of times the graph reduces an axis of `extent` */
+static unsigned field_alignment(unsigned extent)
+{
+	unsigned reductions = 0, size = extent;
+	for (int level = 0; level < 6; level++) {
+		unsigned half = ((size + 1) / 2 + 3) / 4 * 4;
+		reductions += half < size;
+		reductions += level == 0 && half % 8 != 0;
+		size = half;
+	}
+	return 1u << reductions;
+}
+
+/* nr_frame.py `network_geometry`: the network's field for a `width` x `height` frame, its area */
+static uint64_t field_area(unsigned width, unsigned height, unsigned minimum, unsigned field[2])
+{
+	unsigned floor_extent = minimum > 128 ? minimum : 128;
+	unsigned align_width = field_alignment(width), align_height = field_alignment(height);
+	unsigned w = (width + align_width - 1) / align_width * align_width;
+	unsigned h = (height + align_height - 1) / align_height * align_height;
+	if (w < floor_extent) w = floor_extent;
+	if (h < floor_extent) h = floor_extent;
+	if (w % (4 * align_width) == 0 && h % (4 * align_height) == 0) w += align_width;
+	field[0] = (w + 63) / 64 * 64;
+	field[1] = (h + 63) / 64 * 64;
+	return (uint64_t)field[0] * field[1];
+}
+
+/* nr_frame.py `render_extent`, the frame the daemon hands the network for a `width` x `height`
+ * picture at render `scale`: of the frames at least the scale's own, aspect kept, the largest on the
+ * cheapest field. `minimum` is the daemon's int(min_extent). Python's round() is rint()'s, half to
+ * even, and its true division the double's. */
+static void render_frame(unsigned width, unsigned height, double scale, unsigned minimum, unsigned out[2])
+{
+	static unsigned key[3], best[2];
+	static double key_scale = -1;
+	if (key[0] == width && key[1] == height && key[2] == minimum && key_scale == scale) {
+		out[0] = best[0];
+		out[1] = best[1];
+		return;
+	}
+	unsigned field[2];
+	if (scale >= 1.0) {
+		best[0] = width;
+		best[1] = height;
+	} else {
+		double w0 = rint((double)width * scale), h0 = rint((double)height * scale);
+		best[0] = w0 > 64 ? (unsigned)w0 : 64;
+		best[1] = h0 > 64 ? (unsigned)h0 : 64;
+		uint64_t cheapest = field_area(best[0], best[1], minimum, field);
+		for (unsigned w = best[0] + 1; w <= width; w++) {
+			double h = rint((double)((uint64_t)height * w) / width);
+			unsigned candidate = h > 64 ? (unsigned)h : 64;
+			uint64_t price = field_area(w, candidate, minimum, field);
+			if (price <= cheapest) {
+				best[0] = w;
+				best[1] = candidate;
+				cheapest = price;
+			}
+		}
+	}
+	key[0] = width;
+	key[1] = height;
+	key[2] = minimum;
+	key_scale = scale;
+	out[0] = best[0];
+	out[1] = best[1];
 }
 
 static HANDLE daemon_process;    /* the daemon this started, until it is seen to have ended */
@@ -2214,6 +2423,7 @@ struct handover {
 	ID3D12Fence *fence;
 	uint64_t value, session, previous;
 	int reset;
+	int shrunk;                    /* `shrink` made the frame: the daemon takes it at scale 1 */
 	LARGE_INTEGER queued;
 };
 
@@ -2315,6 +2525,7 @@ static void hand_over(struct handover *h)
 		nr_gpu_d3d12_packet(&cut.gpu, NR_GPU_FRAME, h->value, &packet);
 		nr_gpu_d3d12_follow(&packet, h->previous);
 		nr_gpu_d3d12_tell_reset(&packet, h->reset);
+		nr_gpu_d3d12_tell_shrunk(&packet, h->shrunk);
 	}
 	ReleaseSRWLockShared(&cut.lock);
 	if (!current) {
@@ -2373,6 +2584,7 @@ static DWORD WINAPI cut_worker(LPVOID unused)
 	for (;;) {
 		WaitForSingleObject(cut.wake, 1000);
 		read_settings(0);
+		read_daemon_scale(0);
 		if (cut.releasing) {
 			struct nr_gpu_reply reply;
 			exchange_gpu(&cut.release, &reply);
@@ -2397,6 +2609,7 @@ static DWORD WINAPI cut_worker(LPVOID unused)
 			 * settings would be read again only when the game paused (Hogwarts, 10-28). */
 			if (GetTickCount64() - read_at >= 1000) {
 				read_settings(0);
+				read_daemon_scale(0);
 				read_at = GetTickCount64();
 			}
 		}
@@ -3445,16 +3658,18 @@ static void own_lay(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_param
 	flush(l, &b);
 }
 
-/* ---- `shrink=1`: mode=after with the daemon given a smaller frame ----
+/* ---- `shrink`: mode=after with the daemon given a smaller frame ----
  *
  * mode=after hands the daemon XeSS's whole output, and at 1440p and 4K its passes around the
  * network (the frame's way in, the features, the composition at the output's extent) cost more than
  * they need to, the network running at a smaller field either way. With `shrink`, SHRINK makes the
- * output smaller, to the render extent, before the cut, and the daemon answers that frame; in the
+ * output smaller before the cut, to the frame the daemon itself would make of it at its render scale
+ * (render_frame), and the daemon answers that frame at scale 1 (the FRAME says SHRUNK); in the
  * continuation SPREAD lays its change on the whole output, read bilinearly as the daemon enlarges
  * its head. NR still draws on XeSS's clean output: none of the halos the owner saw with
  * mode=before and mode=deferred, which come from NR drawing on the raw, jittered render frame
- * (the owner's halo scene, 2026-11-22). */
+ * (the owner's halo scene, 2026-11-22). A new render scale is a new frame, and so a new session,
+ * as a new output is. */
 #define CUT_PLAIN 0
 #define CUT_DEFERRED 1
 #define CUT_SHRINK 2
@@ -3557,12 +3772,19 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	/* SHRINK and SPREAD work in scene light: an 8-bit output gets the plain cut */
 	int shrink = variant == CUT_SHRINK && after && kind >= 0 && !display_kind(kind);
 	/* the frame NR is given, and the region of the texture it comes from */
-	UINT width = !after || shrink ? render_width : out_width;
-	UINT height = !after || shrink ? render_height : out_height;
-	if (shrink && config.shrink_to[0] && config.shrink_to[1] && config.shrink_to[0] <= out_width
-	    && config.shrink_to[1] <= out_height) {
-		width = config.shrink_to[0];
-		height = config.shrink_to[1];
+	UINT width = !after ? render_width : out_width;
+	UINT height = !after ? render_height : out_height;
+	double scale = daemon_scale.scale, minimum = daemon_scale.minimum;
+	if (shrink) {
+		/* the frame the daemon would make of the output; at scale 1 there is nothing to shrink */
+		unsigned frame_at_scale[2];
+		render_frame(out_width, out_height, scale, (unsigned)minimum, frame_at_scale);
+		shrink = frame_at_scale[0] <= out_width && frame_at_scale[1] <= out_height
+			 && (frame_at_scale[0] < out_width || frame_at_scale[1] < out_height);
+		if (shrink) {
+			width = frame_at_scale[0];
+			height = frame_at_scale[1];
+		}
 	}
 	UINT region_width = shrink ? out_width : width, region_height = shrink ? out_height : height;
 	if (kind < 0 || !width || !height || (UINT64)base.x + region_width > desc.Width
@@ -3584,8 +3806,9 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 			say("%s is 8 bits a channel, taken as a display picture: NR is given its bytes as they are, "
 			    "and its answer's bytes replace them\n", what);
 		if (shrink)
-			say("shrink=1: NR is given the %ux%u output made smaller to %ux%u, and its change is laid on "
-			    "the whole output\n", out_width, out_height, width, height);
+			say("shrink: NR is given the %ux%u output made smaller to %ux%u, the daemon's frame at render "
+			    "scale %g and minimum extent %g, and its change is laid on the whole output\n", out_width,
+			    out_height, width, height, scale, minimum);
 		if (cut_rebuild(device, width, height, desc.Format, kind, texel) != 0) {
 			say("setup failed; from here on %s gets every frame as it is\n", upscaler);
 			nr.broken = 1;
@@ -3593,7 +3816,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	}
 	if (shrink && !nr.broken && !shrink_ready(device, desc.Format, kind, out_width, out_height)) {
 		ID3D12Device_Release(device);
-		cut_said("the output's buffers for shrink=1 could not be made");
+		cut_said("the output's buffers for shrink could not be made");
 		return NULL;
 	}
 	ID3D12Device_Release(device);
@@ -3785,6 +4008,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	h->session = cut.session;
 	h->previous = follow ? cut.last : 0;
 	h->reset = p->resetHistory != 0;
+	h->shrunk = shrink;
 	if (!nr_split_cut(list, run_between, drop_handover, h, state, why, sizeof why)) {
 		ID3D12Fence_Release(h->fence);
 		free(h);
@@ -4046,7 +4270,7 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 			int refresh = cache.newest < 0 || since >= f.interval;
 			if (config.shrink) {
 				static int told;
-				if (!told++) say("shrink=1 is not taken with the edit cache: its passes work at the output\n");
+				if (!told++) say("shrink is not taken with the edit cache: its passes work at the output\n");
 			}
 			if (refresh || !record_carry(list, p, frame_at, &f))
 				record_cut(list, p, 1, frame_at, vectors_at, &f, CUT_PLAIN);

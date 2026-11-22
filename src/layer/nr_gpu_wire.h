@@ -58,7 +58,11 @@ struct nr_gpu_reply { uint32_t status, detail, session_low, session_high; };
  *   resetHistory, FSR's reset), and 0 from a client that says nothing. The daemon then takes
  *   the game's word for the frame's history instead of its cut test (NR_DX12_CUT_TEST=1 goes
  *   back to the test). A daemon from before then refuses such a FRAME without an answer, so its
- *   client's session ends for 5 s: the proxy and the daemon ship together. */
+ *   client's session ends for 5 s: the proxy and the daemon ship together.
+ * - Shrunk (since 2026-11-22): driver_uuid[8] has 4 added in a FRAME whose client made the
+ *   frame smaller itself, to the frame the daemon would hand the network at its render scale
+ *   (nr_frame.py `render_extent` of the client's output): the daemon takes it at render scale 1.
+ *   A daemon from before refuses it, as it refuses the resets above. */
 #define NR_GPU_MOTION_BYTES(width, height) ((uint64_t)(width) * (height) * 8u)
 struct nr_gpu_stamp { uint32_t magic, frame_low, frame_high, reserved; };
 #define NR_GPU_STAMP_MAGIC 0x5453524eu   /* "NRST" */

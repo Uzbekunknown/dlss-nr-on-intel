@@ -158,6 +158,13 @@ static inline void nr_gpu_d3d12_tell_reset(struct nr_gpu_packet *p, int reset)
     p->driver_uuid[8] = (uint8_t)(2u | (reset ? 1u : 0u));
 }
 
+/* After nr_gpu_d3d12_tell_reset: `shrunk` when the client made the frame smaller itself, to the
+ * frame the daemon would hand the network at its render scale (nr_gpu_wire.h). */
+static inline void nr_gpu_d3d12_tell_shrunk(struct nr_gpu_packet *p, int shrunk)
+{
+    if (shrunk) p->driver_uuid[8] |= 4u;
+}
+
 /* What the daemon left in a stamp the client copied out of the output: 1 when it names V. */
 static inline int nr_gpu_d3d12_answered(const struct nr_gpu_stamp *stamp, uint64_t value)
 {

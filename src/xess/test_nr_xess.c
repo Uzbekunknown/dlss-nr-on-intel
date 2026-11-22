@@ -1171,7 +1171,10 @@ static struct {
 	ID3D12CommandAllocator *allocator;
 	ID3D12GraphicsCommandList *list;
 	ID3D12Resource *upload;
-	uint8_t answer[IN_W * IN_H * 4];
+	/* the answer, at the colour's extent, or at `shrink`'s frame (run_shrink's, up to 192x128) */
+	uint8_t answer[192 * 128 * 4];
+	uint32_t shrunk_bytes;            /* run_shrink's frame, which a HELLO may name too */
+	uint32_t bytes;                   /* the session's frame */
 	int decline, down, dies, frames, hellos;
 	int reset;                        /* the last FRAME's reset (nr_gpu_wire.h) */
 	uint64_t input_alloc, previous;   /* the HELLO's input, the last FRAME's motion */
@@ -1189,8 +1192,12 @@ static int stand_in_gpu(const struct nr_gpu_packet *p, struct nr_gpu_reply *repl
 		stand.hellos++;
 		stand.input_alloc = p->input_alloc;
 		reply->detail = GetCurrentProcessId();
-		int taken = p->bytes == sizeof stand.answer && p->version == NR_GPU_D3D12_VERSION;
-		if (taken) stand.session = p->session;
+		int taken = (p->bytes == IN_W * IN_H * 4 || (stand.shrunk_bytes && p->bytes == stand.shrunk_bytes))
+			    && p->version == NR_GPU_D3D12_VERSION;
+		if (taken) {
+			stand.session = p->session;
+			stand.bytes = (uint32_t)p->bytes;
+		}
 		return taken;
 	}
 	if (p->action != NR_GPU_FRAME) {
@@ -1219,12 +1226,12 @@ static int stand_in_gpu(const struct nr_gpu_packet *p, struct nr_gpu_reply *repl
 	if (!stand.decline) {
 		uint8_t *mapped;
 		ID3D12Resource_Map(stand.upload, 0, NULL, (void **)&mapped);
-		memcpy(mapped, stand.answer, sizeof stand.answer);
+		memcpy(mapped, stand.answer, stand.bytes);
 		struct nr_gpu_stamp stamp = { NR_GPU_STAMP_MAGIC, (uint32_t)value, (uint32_t)(value >> 32), 0 };
-		memcpy(mapped + sizeof stand.answer, &stamp, sizeof stamp);
+		memcpy(mapped + stand.bytes, &stamp, sizeof stamp);
 		ID3D12Resource_Unmap(stand.upload, 0, NULL);
 		ID3D12GraphicsCommandList_CopyBufferRegion(stand.list, cut.gpu.output, 0, stand.upload, 0,
-							   sizeof stand.answer + sizeof stamp);
+							   stand.bytes + sizeof stamp);
 	}
 	ID3D12GraphicsCommandList_Close(stand.list);
 	ID3D12CommandQueue_Wait(stand.queue, cut.gpu.fence, value);
@@ -1680,17 +1687,176 @@ static int run_deferred(DXGI_FORMAT format, const char *name)
 	return failures != 0;
 }
 
-/* mode=after with `shrink=1` and an output twice the colour's extent each way: the stand-in is
- * handed the output's 2x2 means, encoded as ENCODE encodes a pixel, at the colour's extent, and the
- * output the game goes on with is XeSS's (as the test filled it) with the stand-in's residual, read
- * bilinearly at each output pixel's place on that smaller frame, added to the pixel's own display
- * level and the difference laid on in linear light. The CPU's answer is made from the GPU's own frame
- * and answer. */
-static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
+/* The daemon's settings file for the cases below, as NR_SETTINGS names it in a game, and the panel's
+ * preview beside it: each text the whole file, NULL for none. Read at once, as the cut's worker reads
+ * them once a second. */
+static wchar_t settings_file[MAX_PATH];
+
+static void put_file(const wchar_t *path, const char *text)
+{
+	if (!text) {
+		DeleteFileW(path);
+		return;
+	}
+	FILE *file = _wfopen(path, L"wb");
+	if (file) {
+		fputs(text, file);
+		fclose(file);
+	}
+}
+
+static void daemon_settings(const char *saved, const char *preview)
+{
+	if (!settings_file[0]) {
+		wchar_t dir[MAX_PATH];
+		GetTempPathW(MAX_PATH, dir);
+		_snwprintf(settings_file, MAX_PATH, L"%lsnr_xess_test_%lu.json", dir, GetCurrentProcessId());
+	}
+	wchar_t live[MAX_PATH];
+	_snwprintf(live, MAX_PATH, L"%ls.live", settings_file);
+	put_file(settings_file, saved);
+	put_file(live, preview);
+	wcscpy(daemon_scale.path, settings_file);
+	read_daemon_scale(1);
+}
+
+/* No settings, as a test script's game has none: the daemon's defaults, render scale 1, so no shrink */
+static void daemon_settings_gone(void)
+{
+	daemon_settings(NULL, NULL);
+	daemon_scale.path[0] = L'\0';
+	daemon_scale.saved_scale = daemon_scale.saved_minimum = 0;
+	daemon_scale.refused = 0;
+	daemon_scale.scale = 1.0;
+	daemon_scale.minimum = 320.0;
+}
+
+/* render_frame and field_area against nr_frame.py's render_extent and network_geometry, which made
+ * this table (2026-11-22): the frame the daemon hands the network for a picture at a render scale and
+ * minimum extent, and its field */
+static int run_render_frame(void)
+{
+	static const struct { unsigned width, height; double scale; unsigned minimum, w, h, fw, fh; } table[] = {
+		{ 1920, 1080, 0.4348, 320, 896, 504, 896, 512 },
+		{ 1920, 1200, 0.45, 320, 896, 560, 896, 576 },
+		{ 2560, 1440, 0.4348, 320, 1138, 640, 1152, 640 },
+		{ 3840, 2160, 0.4348, 320, 1707, 960, 1728, 960 },
+		{ 1280, 720, 0.4, 320, 512, 288, 512, 320 },
+		{ 1920, 1080, 0.5, 320, 960, 540, 960, 576 },
+		{ 2560, 1440, 0.25, 320, 640, 360, 640, 384 },
+		{ 3840, 2160, 0.1087, 320, 448, 252, 448, 320 },
+		{ 640, 360, 0.35, 320, 320, 180, 320, 320 },
+		{ 800, 450, 0.35, 320, 320, 180, 320, 320 },
+		{ 384, 256, 0.5, 128, 192, 128, 192, 128 },
+		{ 300, 200, 0.45, 128, 192, 128, 192, 128 },
+		{ 1366, 768, 0.6, 200, 832, 468, 832, 512 },
+		{ 3440, 1440, 0.33, 320, 1152, 482, 1152, 512 },
+		{ 1920, 1080, 0.95, 320, 1849, 1040, 1856, 1088 },
+		{ 1600, 900, 0.75, 256, 1216, 684, 1216, 704 },
+		{ 2560, 1080, 0.4, 320, 1024, 432, 1024, 448 },
+		{ 1280, 800, 0.05, 128, 120, 75, 128, 128 },
+		{ 1526, 2091, 0.1918, 128, 315, 432, 320, 448 },
+		{ 496, 1831, 0.5537, 256, 286, 1056, 320, 1088 },
+		{ 2587, 268, 0.9051, 200, 2368, 245, 2368, 256 },
+		{ 353, 326, 0.4576, 128, 191, 176, 192, 192 },
+		{ 1185, 335, 0.568, 128, 680, 192, 768, 192 },
+		{ 3586, 1308, 0.1664, 200, 640, 233, 640, 256 },
+		{ 2783, 1434, 0.598, 128, 1664, 858, 1664, 896 },
+		{ 2563, 1349, 0.4229, 200, 1088, 573, 1088, 576 },
+		{ 390, 1290, 0.857, 256, 348, 1151, 384, 1152 },
+		{ 1916, 445, 0.5582, 512, 1088, 253, 1088, 512 },
+		{ 1463, 1297, 0.8172, 200, 1209, 1072, 1216, 1088 },
+		{ 622, 1341, 0.5869, 200, 384, 828, 384, 832 },
+		{ 1725, 349, 0.5649, 128, 991, 200, 1024, 256 },
+		{ 2511, 272, 0.6319, 320, 1600, 173, 1600, 320 },
+	};
+	const size_t count = sizeof table / sizeof table[0];
+	int failures = 0;
+	for (size_t i = 0; i < count; i++) {
+		unsigned got[2], field[2];
+		render_frame(table[i].width, table[i].height, table[i].scale, table[i].minimum, got);
+		field_area(got[0], got[1], table[i].minimum, field);
+		if ((got[0] != table[i].w || got[1] != table[i].h || field[0] != table[i].fw || field[1] != table[i].fh)
+		    && failures++ < 5)
+			printf("FAIL the daemon's frame for %ux%u at %g, minimum %u: %ux%u on %ux%u, nr_frame.py's "
+			       "%ux%u on %ux%u\n", table[i].width, table[i].height, table[i].scale, table[i].minimum,
+			       got[0], got[1], field[0], field[1], table[i].w, table[i].h, table[i].fw, table[i].fh);
+	}
+	printf("%s the daemon's frame and field for %zu pictures, scales and minimums, as nr_frame.py's\n",
+	       failures ? "FAIL" : "ok  ", count);
+	return failures != 0;
+}
+
+/* read_daemon_scale as nr_daemon.py's Settings.refresh reads them: the saved file, the panel's preview
+ * over it while its menu runs or a Save confirmed it, a value out of the daemon's range leaving the
+ * one before, and the last saved values standing while the file does not read */
+static int run_daemon_scale(void)
+{
+	char ours[160], dead[160];
+	snprintf(ours, sizeof ours, "{\"render_scale\": 0.7, \"menu_pid\": %lu, \"menu_confirmed\": 0}",
+		 GetCurrentProcessId());
+	/* a process that has ended, held open so that its id is no other's */
+	STARTUPINFOW si = { .cb = sizeof si };
+	PROCESS_INFORMATION pi = { 0 };
+	wchar_t command[] = L"cmd.exe /c exit 0";
+	int ended = CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)
+		    && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0;
+	snprintf(dead, sizeof dead, "{\"render_scale\": 0.3, \"menu_pid\": %lu}", ended ? pi.dwProcessId : 0ul);
+	const char *saved = "{\n  \"render_scale\": 0.5,\n  \"min_extent\": 200\n}\n";
+	const struct { const char *saved, *preview; double scale, minimum; const char *what; } steps[] = {
+		{ saved, NULL, 0.5, 200, "the saved file" },
+		{ saved, ours, 0.7, 200, "this game's panel's preview over it" },
+		{ saved, "{\"render_scale\": 0.3}", 0.5, 200, "a preview no menu stands behind" },
+		{ saved, "{\"render_scale\": 0.3, \"menu_pid\": 0}", 0.5, 200, "a preview of no process" },
+		{ saved, dead, 0.5, 200, "a preview of a process that has ended" },
+		{ saved, "{\"render_scale\": 0.3, \"menu_pid\": 0, \"menu_confirmed\": 1}", 0.3, 200,
+		  "a preview a Save confirmed" },
+		{ "{\"render_scale\": 7}", NULL, 0.3, 200, "a scale out of range, which leaves the one before" },
+		{ "{\"render_scale\": 0.6, \"min_extent\": 50}", NULL, 0.6, 200,
+		  "a minimum out of range, which leaves the one before" },
+		{ "not an object", NULL, 0.6, 200, "a file that is not an object: the last saved values stand" },
+		{ "\xEF\xBB\xBF{\"render_scale\": 0.45}", NULL, 0.45, 200, "a byte-order mark, and no minimum" },
+		{ NULL, NULL, 0.45, 200, "no file: the last saved values stand" },
+	};
+	int failures = ended ? 0 : 1;
+	if (!ended) printf("FAIL the daemon's scale: no process to end\n");
+	for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+		daemon_settings(steps[i].saved, steps[i].preview);
+		if ((daemon_scale.scale != steps[i].scale || daemon_scale.minimum != steps[i].minimum) && failures++ < 5)
+			printf("FAIL the daemon's scale, %s: %g and %g, not %g and %g\n", steps[i].what, daemon_scale.scale,
+			       daemon_scale.minimum, steps[i].scale, steps[i].minimum);
+	}
+	if (pi.hProcess) CloseHandle(pi.hProcess);
+	if (pi.hThread) CloseHandle(pi.hThread);
+	daemon_settings_gone();
+	printf("%s the daemon's render scale and minimum read as the daemon reads them, in %zu steps\n",
+	       failures ? "FAIL" : "ok  ", sizeof steps / sizeof steps[0]);
+	return failures != 0;
+}
+
+/* An output pixel's display level, as ENCODE gives it to NR */
+static void output_level(int kind, UINT x, UINT y, uint8_t level[4])
+{
+	float rgba[4];
+	uint8_t packed[8];
+	scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
+	pack(kind, rgba, packed);
+	give_texel(packed, kind, 1 / config.white, level);
+}
+
+/* mode=after with `shrink`, the daemon's settings at render scale `scale` and minimum `minimum`, and an
+ * output of `out_w` x `out_h`: the stand-in is handed the output made smaller, to the daemon's own
+ * frame for it, `want_w` x `want_h` (nr_frame.py's), on the display levels ENCODE gives: each block's
+ * mean where the output divides evenly, a bilinear sample at the pixel's centre otherwise, as the
+ * daemon's `resample` makes them; and the FRAME says SHRUNK. The output the game goes on with is the
+ * upscaler's (as the test filled it) with the stand-in's residual, read bilinearly at each output
+ * pixel's place on the smaller frame, added to the pixel's own display level and the difference laid
+ * on in linear light. The CPU's answer is made from the GPU's own frame and answer. */
+static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out_h, double scale,
+		      unsigned minimum, UINT want_w, UINT want_h)
 {
 	UINT texel;
 	int kind = kind_of(format, &texel), failures = 0;
-	const UINT out_w = (UINT)factor * IN_W, out_h = (UINT)factor * IN_H;
 	struct colour_how how = { kind, 0, 0 };
 	ID3D12Resource *tex = texture(format, W, H, texel, fill_colour, &how);
 	ID3D12Resource *out = texture_as(format, out_w + 2 * BASE_X, out_h + 2 * BASE_Y, texel, fill_colour, &how,
@@ -1700,32 +1866,59 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 		printf("FAIL %s: no texture\n", name);
 		return 1;
 	}
+	char settings[128];
+	snprintf(settings, sizeof settings, "{\"render_scale\": %.6f, \"min_extent\": %u}", scale, minimum);
+	daemon_settings(settings, NULL);
+	unsigned frame_at_scale[2];
+	render_frame(out_w, out_h, daemon_scale.scale, (unsigned)daemon_scale.minimum, frame_at_scale);
+	if (frame_at_scale[0] != want_w || frame_at_scale[1] != want_h
+	    || (size_t)want_w * want_h * 4 > sizeof stand.answer) {
+		printf("FAIL %s: the daemon's frame is %ux%u, not %ux%u\n", name, frame_at_scale[0], frame_at_scale[1],
+		       want_w, want_h);
+		return 1;
+	}
 	xess_d3d12_init_params_t init = { .outputResolution = { out_w, out_h } };
 	xessD3D12Init((xess_context_handle_t)1, &init);
 	nr.width = 0;
 	config.strength = 1;
-	config.shrink = 1;
 	stand.decline = 0;
-	/* the CPU's frame for NR: each pixel the mean of its 2x2 output pixels, through the proxy */
-	static uint8_t given[IN_W * IN_H * 4];
-	for (int y = 0; y < IN_H; y++)
-		for (int x = 0; x < IN_W; x++) {
-			/* the mean of the block's display levels, as SHRINK and the daemon's `resample` take it */
-			float sum[3] = { 0, 0, 0 };
-			for (int dy = 0; dy < factor; dy++)
-				for (int dx = 0; dx < factor; dx++) {
-					float rgba[4];
-					uint8_t packed[8], level[4];
-					scene(BASE_X + factor * x + dx, BASE_Y + factor * y + dy, rgba);
-					pack(kind, rgba, packed);
-					give_texel(packed, kind, 1 / config.white, level);
-					for (int c = 0; c < 3; c++) sum[c] += level[c];
+	stand.shrunk_bytes = want_w * want_h * 4;
+	const UINT fx = out_w / want_w, fy = out_h / want_h;
+	const int whole = fx * want_w == out_w && fy * want_h == out_h && fx > 1 && fy > 1;
+	const float sx = (float)((double)out_w / want_w), sy = (float)((double)out_h / want_h);
+	static uint8_t given[sizeof stand.answer];
+	for (UINT y = 0; y < want_h; y++)
+		for (UINT x = 0; x < want_w; x++) {
+			float v[3] = { 0, 0, 0 };
+			uint8_t a[4], b[4], c[4], d[4];
+			if (whole) {
+				for (UINT dy = 0; dy < fy; dy++)
+					for (UINT dx = 0; dx < fx; dx++) {
+						output_level(kind, x * fx + dx, y * fy + dy, a);
+						for (int i = 0; i < 3; i++) v[i] += a[i];
+					}
+				for (int i = 0; i < 3; i++) v[i] /= (float)(fx * fy);
+			} else {
+				/* SHRINK's bilinear sample: down the columns, then across */
+				float cx = (x + 0.5f) * sx - 0.5f, cy = (y + 0.5f) * sy - 0.5f;
+				UINT lx = (UINT)clampf(floorf(cx), 0, (float)(out_w - 1));
+				UINT ly = (UINT)clampf(floorf(cy), 0, (float)(out_h - 1));
+				UINT hx = lx + 1 < out_w ? lx + 1 : out_w - 1, hy = ly + 1 < out_h ? ly + 1 : out_h - 1;
+				float wx = clampf(cx - (float)lx, 0, 1), wy = clampf(cy - (float)ly, 0, 1);
+				output_level(kind, lx, ly, a);
+				output_level(kind, lx, hy, b);
+				output_level(kind, hx, ly, c);
+				output_level(kind, hx, hy, d);
+				for (int i = 0; i < 3; i++) {
+					float left = a[i] + wy * ((float)b[i] - a[i]), right = c[i] + wy * ((float)d[i] - c[i]);
+					v[i] = left + wx * (right - left);
 				}
-			uint8_t *g = given + ((size_t)y * IN_W + x) * 4;
-			for (int c = 0; c < 3; c++) g[c] = (uint8_t)lrintf(sum[c] / (float)(factor * factor));
+			}
+			uint8_t *g = given + ((size_t)y * want_w + x) * 4;
+			for (int i = 0; i < 3; i++) g[i] = (uint8_t)(v[i] > 255 ? 255 : lrintf(v[i]));
 			g[3] = 255;
 		}
-	brighten(given, NULL, stand.answer, IN_W, IN_H);
+	brighten(given, NULL, stand.answer, want_w, want_h);
 	xess_d3d12_execute_params_t params = params_for(tex, NULL, NULL);
 	params.pOutputTexture = out;
 	params.outputColorBase.x = BASE_X;
@@ -1742,13 +1935,13 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 	uint64_t value = cut.last;
 	if (seen.pOutputTexture != out || !cut_now || shrunk.width != out_w || shrunk.height != out_h
-	    || nr.width != IN_W || nr.height != IN_H) {
+	    || nr.width != want_w || nr.height != want_h) {
 		printf("FAIL %s: NR was not given the output made smaller (%ux%u from %ux%u; %s)\n", name, nr.width,
 		       nr.height, shrunk.width, shrunk.height, cut.said);
 		return 1;
 	}
 	UINT64 region = (UINT64)shrunk.footprint.Footprint.RowPitch * (out_h - 1) + (UINT64)out_w * texel;
-	UINT64 shared = (UINT64)IN_W * IN_H * 4;
+	UINT64 shared = (UINT64)want_w * want_h * 4;
 	ID3D12Resource *readback = make_buffer(D3D12_HEAP_TYPE_READBACK, region + 2 * shared + 16,
 					       D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
 	D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1767,6 +1960,10 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, shared_at, cut.gpu.input, 0, shared);
 	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, shared_at + shared, cut.gpu.output, 0, shared + 16);
 	if (submit()) return 1;
+	if (!(stand.reset & 4)) {
+		printf("FAIL %s: the FRAME does not say SHRUNK (%d)\n", name, stand.reset);
+		failures++;
+	}
 	uint8_t *raw;
 	ID3D12Resource_Map(readback, 0, NULL, (void **)&raw);
 	const uint8_t *gpu_given = raw + shared_at, *answer = raw + shared_at + shared;
@@ -1784,6 +1981,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 		printf("FAIL %s: the stamp does not name frame %llu\n", name, (unsigned long long)value);
 		failures++;
 	}
+	const float su = (float)((double)want_w / out_w), sv = (float)((double)want_h / out_h);
 	double worst = 0, added = 0;
 	for (UINT y = 0; y < out_h; y++)
 		for (UINT x = 0; x < out_w; x++) {
@@ -1793,16 +1991,18 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 			pack(kind, rgba, packed);
 			load_texel(packed, kind, o);
 			load_texel(raw + (size_t)y * layout.Footprint.RowPitch + (size_t)x * texel, kind, got);
-			float u = clampf((x + 0.5f) / factor - 0.5f, 0, IN_W - 1), v = clampf((y + 0.5f) / factor - 0.5f, 0, IN_H - 1);
-			int qx = (int)u, qy = (int)v, rx = qx + 1 < IN_W ? qx + 1 : qx, ry = qy + 1 < IN_H ? qy + 1 : qy;
+			float u = clampf((x + 0.5f) * su - 0.5f, 0, (float)(want_w - 1));
+			float v = clampf((y + 0.5f) * sv - 0.5f, 0, (float)(want_h - 1));
+			int qx = (int)u, qy = (int)v;
+			int rx = qx + 1 < (int)want_w ? qx + 1 : qx, ry = qy + 1 < (int)want_h ? qy + 1 : qy;
 			float tx = u - qx, ty = v - qy, white = config.white;
 			float lit = (0.2126f * (o[0] > 0 ? o[0] : 0) + 0.7152f * (o[1] > 0 ? o[1] : 0)
 				     + 0.0722f * (o[2] > 0 ? o[2] : 0)) / white;
 			float roll = lit > 0.75f ? (0.75f + 0.25f * (1 - expf(-(lit - 0.75f) / 0.25f))) / lit : 1;
 			float gain = 1 / roll;
 			for (int c = 0; c < 3; c++) {
-				size_t i00 = ((size_t)qy * IN_W + qx) * 4 + c, i10 = ((size_t)qy * IN_W + rx) * 4 + c;
-				size_t i01 = ((size_t)ry * IN_W + qx) * 4 + c, i11 = ((size_t)ry * IN_W + rx) * 4 + c;
+				size_t i00 = ((size_t)qy * want_w + qx) * 4 + c, i10 = ((size_t)qy * want_w + rx) * 4 + c;
+				size_t i01 = ((size_t)ry * want_w + qx) * 4 + c, i11 = ((size_t)ry * want_w + rx) * 4 + c;
 				float r00 = ((float)answer[i00] - gpu_given[i00]) / 255, r10 = ((float)answer[i10] - gpu_given[i10]) / 255;
 				float r01 = ((float)answer[i01] - gpu_given[i01]) / 255, r11 = ((float)answer[i11] - gpu_given[i11]) / 255;
 				float residual = (r00 * (1 - tx) + r10 * tx) * (1 - ty) + (r01 * (1 - tx) + r11 * tx) * ty;
@@ -1826,9 +2026,11 @@ static int run_shrink(DXGI_FORMAT format, const char *name, int factor)
 	ID3D12Resource_Unmap(readback, 0, NULL);
 	ID3D12Resource_Release(readback);
 	if (off) printf("     %s: %d of %zu channels SHRINK made a level away from the CPU\n", name, off, shared / 4 * 3);
-	printf("%s %s: the output moved by %.4f on average; worst error %.2g\n", failures ? "FAIL" : "ok  ", name,
-	       added / ((double)out_w * out_h * 3), worst);
-	config.shrink = 0;
+	printf("%s %s: %ux%u made %ux%u; the output moved by %.4f on average; worst error %.2g\n",
+	       failures ? "FAIL" : "ok  ", name, out_w, out_h, want_w, want_h, added / ((double)out_w * out_h * 3),
+	       worst);
+	daemon_settings_gone();
+	stand.shrunk_bytes = 0;
 	init.outputResolution.x = IN_W;         /* the cases after this one take XeSS's output at the colour's extent */
 	init.outputResolution.y = IN_H;
 	xessD3D12Init((xess_context_handle_t)1, &init);
@@ -2916,15 +3118,27 @@ int main(int argc, char **argv)
 	/* an 8-bit output is a display picture, which LAY does not write: mode=after's answer */
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "deferred, R8G8B8A8_UNORM, taken as mode=after");
 	config.cut = AFTER;
-	/* `shrink=1`: at the colour's own extent SHRINK and SPREAD are ENCODE and COMPOSE, pixel for
-	 * pixel; an 8-bit output takes the plain cut; then an output twice the colour's extent */
-	config.shrink = 1;
-	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "after XeSS, shrink=1, R8G8B8A8_UNORM taken plain");
-	config.shrink = 0;
-	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink=1 at 1:1, R16G16B16A16_FLOAT", 1);
-	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink=1, output 2x, R16G16B16A16_FLOAT", 2);
-	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink=1, output 2x, R11G11B10_FLOAT", 2);
-	failed += run_shrink(DXGI_FORMAT_R10G10B10A2_UNORM, "after XeSS, shrink=1, output 2x, R10G10B10A2_UNORM", 2);
+	/* `shrink`, on by default, and the frame it makes, the daemon's own at its render scale: with no
+	 * settings (every case above) the scale is 1 and nothing is shrunk; an 8-bit output takes the
+	 * plain cut whatever the scale; then outputs the daemon's frame divides evenly, by 2, and not, by
+	 * 1.5625, as 1920x1080's 896x504 does not */
+	failed += run_render_frame();
+	failed += run_daemon_scale();
+	daemon_settings("{\"render_scale\": 0.5, \"min_extent\": 128}", NULL);
+	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "after XeSS, shrink, R8G8B8A8_UNORM taken plain");
+	if (stand.reset & 4) {
+		printf("FAIL after XeSS, shrink, R8G8B8A8_UNORM taken plain: its FRAME says SHRUNK\n");
+		failed++;
+	}
+	daemon_settings_gone();
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, R16G16B16A16_FLOAT",
+			     384, 256, 0.5, 128, 192, 128);
+	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT",
+			     384, 256, 0.5, 128, 192, 128);
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT",
+			     300, 200, 0.45, 128, 192, 128);
+	failed += run_shrink(DXGI_FORMAT_R10G10B10A2_UNORM, "after XeSS, shrink by 1.5625, R10G10B10A2_UNORM",
+			     300, 200, 0.45, 128, 192, 128);
 	failed += run_reopen(moving);
 	failed += run_cache();
 	failed += run_cache_display();

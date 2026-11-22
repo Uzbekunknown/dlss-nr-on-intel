@@ -29,8 +29,8 @@
  *   CARRIER in the continuation, the edit as a log ratio at the colour's extent, carried in half
  *           floats about 0.5, for our XeSS to read;
  *   LAY     what our XeSS made of it laid on the game's output as APPLY lays a ratio.
- * With mode=after and `shrink=1`, the daemon is given XeSS's output made smaller, at the render
- * extent, and its change is laid on the whole output:
+ * With mode=after and `shrink` (on unless shrink=0), the daemon is given XeSS's output made smaller,
+ * to the frame it would make of it at its render scale, and its change is laid on the whole output:
  *   SHRINK  the output made smaller as the daemon makes a frame smaller, on its display levels;
  *   SPREAD  in the continuation, that frame's change, read bilinearly, added as COMPOSE adds it.
  *

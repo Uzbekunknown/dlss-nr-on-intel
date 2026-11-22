@@ -129,7 +129,7 @@ def unpack_packet(raw, width, height, fmt):
         if (p["action"] == FRAME) != bool(p["done_sem"]) or p["done_sem"] >= 1 << 62:
             raise ValueError("a D3D12 FRAME carries its fence value, and nothing else does")
         if (any(p["device_uuid"][8:]) or any(p["driver_uuid"][9:])
-                or p["driver_uuid"][8] not in (0, RESETS_TOLD, RESETS_TOLD | RESET_HERE)):
+                or p["driver_uuid"][8] & ~SHRUNK not in (0, RESETS_TOLD, RESETS_TOLD | RESET_HERE)):
             raise ValueError("D3D12 protocol names its adapter by LUID alone")
         if p["driver_uuid"][8] and p["action"] != FRAME:
             raise ValueError("only a D3D12 FRAME tells its game's resets")
@@ -159,6 +159,31 @@ def tells_resets(p):
 def reset_at(p):
     """Protocol 3: whether the game started its upscaler's history over at this FRAME."""
     return bool(p["driver_uuid"][8] & RESET_HERE)
+
+
+# Protocol 3, driver_uuid[8] of a FRAME, added to the above (nr_gpu_wire.h): the client made the
+# frame smaller itself, to the frame `render_extent` gives its output at the render scale.
+SHRUNK = 4
+
+
+def shrunk(p):
+    """Protocol 3: whether the client handed this FRAME already at the render scale's frame."""
+    return bool(p["driver_uuid"][8] & SHRUNK)
+
+
+class _AtScaleOne:
+    """The live settings for a frame its client already made smaller (`SHRUNK`): every knob as
+    the settings have it, the render scale 1, so the frame is not made smaller twice. The XeSS
+    proxy's `shrink` makes it as `render_extent` and `resample` would here (nr_xess.c
+    `render_frame`), which saves the passes at the output's extent at 1440p and 4K."""
+
+    render_scale = 1.0
+
+    def __init__(self, live):
+        self._live = live
+
+    def __getattr__(self, name):
+        return getattr(self._live, name)
 
 
 def carries_motion(p):
@@ -361,6 +386,8 @@ class GPUSharedTransport:
 
     def handle(self, connection, width, height, fmt, read, live, *, diagnostic=False):
         p = unpack_packet(read(connection, PACKET.size), width, height, fmt)
+        if p["version"] == D3D12 and shrunk(p):
+            live = _AtScaleOne(live)
         key = (p["pid"], p["session"])
         if peer_pid(connection) != p["pid"]:
             self._reply(connection, p, 1)
@@ -558,7 +585,7 @@ class GPUSharedTransport:
             context.value = value + 1
             context.answered = value
             self.last = {**self.images.last, "total_seconds": time.perf_counter() - started,
-                         "sync": "d3d12", "game_reset": reset_at(p)}
+                         "sync": "d3d12", "game_reset": reset_at(p), "shrunk": shrunk(p)}
             self._reply(connection, p, 0, network_us(self.last))
             return self.last
         except Exception:
