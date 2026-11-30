@@ -244,6 +244,47 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## `shrink`, the steady frames in C and the register hand-offs on `newnr` together; shrunk frames run in C (2026-12-01, branch `newnr`)
+
+The three entries below landed on `newnr` on 12-01, in this order: `shrink` (to `ceb4f35`), the
+steady frames in C (`afd72fc`, `f8fe2ad`), and the hand-offs through registers (`287b955` to
+`210ea36`). Between the second and the third, `892fea0` lets the steady frames take shrunk frames.
+Arc 140V, Intel 101.9150, Windows 11.
+
+- **Shrunk frames in C.** With `shrink` on by default, every D3D12 frame below render scale 1
+  says SHRUNK (byte 136 gains 4), and `xmx_serve` took byte 136 only as the game's word (0, 2 or
+  3), so each such frame went back to Python. `serve_d3d12` now reads the word without SHRUNK, and
+  takes a frame only where SHRUNK is as the frame that armed the loop had it; its log line says
+  ` shrunk`, as Python's does. `serve_c` gives the table, and a frame handed back, the settings at
+  scale 1 (`_AtScaleOne`) when the armed frame was shrunk. `test_gpu_transport` has the case, and
+  it fails with the wrapper taken out.
+- **The same bytes, the stack against each piece.** The halo recording (200 frames through the
+  XeSS proxy, mode=after, B at 0.4, a warm-up pass first; the script is not in the tree):
+  - with shrink, the stack with the steady frames in C, the stack with every request in Python
+    (`NR_SERVE_C=0`) and `shrink` alone gave the same 793 of 793 files;
+  - without shrink, the stack and `shrink` alone gave the same 793;
+  - with shrink, `xmx_serve` answered 186 of the 198 frames, and all 198 ran the C frame;
+    `shrink` alone ran its motion frames in Python's joined frame. The proxy's copy to the answer
+    took 32 ms against 34.
+- **Checked at `210ea36`:**
+  - MinGW CMake (none of its warnings in `libxmx.c` or `src/xess`) and CTest 72/72; MSVC
+    `build_win.bat` and `build_xess.bat` with no warning;
+  - `test_nr_xess`, `test_xess_panel`, `test_gpu_transport` 71, `test_image_pipeline.py
+    --full-model`, `test_gpu_d3d12.py --network`;
+  - `frame_replay.py`'s heads as before (B 576x1024 `edcbf478`, 320x512 `df409ac4`, A 320x512
+    `3e37b87c`); `test_window_block` and `test_ffn_fused` with each switch on and off,
+    `test_glue` and `test_global_attention`, bit-exact; `gpu_frame_stages.py` exact at
+    1280x720@0.4 and 1762x992@0.5;
+  - `run_tests.py --only cpu,gpu` 66/71, the same five failing as before (Unix socket paths and
+    Linux-built fixtures);
+  - publish_check, claims_check, build_check, knob_doc.
+- **Not run:** a game on the whole stack; Linux.
+
+**Next on Linux:** fetch and fast-forward; `make test` in both memory modes and CTest at `newnr`'s
+head (all three pieces change `libxmx.c`, and `nr_daemon.py`, `nr_gpu_transport.py`,
+`gpu_image_pipeline.py` and `xmxres.py` changed); then the hand-offs on Mesa (the 11-30 entry
+below). **Next on Windows:** a test build for #53, then a release.
+
 ## mode=after hands the daemon a smaller frame (`shrink`, on by default); mode=deferred kept as an option (2026-12-01, branch `newnr`)
 
 Four commits of 11-22, rebased onto `newnr` on 11-30: `5934d44` (the deferred scheme's offline
