@@ -84,7 +84,8 @@ is deleted here, and its entry keeps the story.
   - the GPU path's frame in two submissions, run from C (`xmx_frame_run`);
   - NR in front of OptiScaler v10's custom upscalers, with setup's place for it (#53);
   - mode=after's `shrink`, the daemon handed a smaller frame, on by default; `mode=deferred` as
-    an option.
+    an option;
+  - a game's steady frames answered off the pipe in C (`xmx_serve`), Vulkan and D3D12.
 
   `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
@@ -130,9 +131,12 @@ under that date. A closed item is deleted; its entry keeps the story.
   release's file lists), one build system instead of three, and the Configure/Restore Steam
   buttons as a line under Windows (archive, 11-05). With it, the test rules: whether the second
   memory mode runs as `XMX_STAGING=1 make test-gpu`, and CTest on Linux only when CMake changes.
-- The steady frame's pipe path in C, so that no Python is left on a frame's path, and a pipe
-  connection kept across frames (0.15 ms a frame), which needs a daemon serving several
-  connections at once (below, 11-26).
+- The steady frame's pipe path in C runs for Vulkan and D3D12 clients, motion included (below,
+  11-28, night, and 11-29). Python is left for what is not a steady frame: a
+  session's start, a settings change, bars that move, a cut only its float64 sum decides, failures.
+  Left: a pipe connection kept across frames (0.15 ms a frame), which needs a daemon serving
+  several connections at once (below, 11-26); the daemon's start-up and capture in C, so that a
+  release needs no Python.
 - Judgements in a game, pending since September: whether render scale 0.9 still looks better than
   1.0 for screenshots (archive, 09-27), and whether Mortal Kombat 1 fits at render scale 1.0 now
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
@@ -334,6 +338,187 @@ alike, with "Cannot bind argument to parameter 'Path' because it is null" at its
 
 **Next on Linux:** nothing: the window is Windows-only. **Next on Windows:** nothing; the next
 release carries it.
+
+## The steady frames in C for D3D12 clients too, along their motion; no frame waits on Python for the daemon's clean-up (2026-11-29, branch `newnr` since 12-01)
+
+On the 11-28 entry below; committed on 12-01 with it, on `newnr` after `shrink` (above), whose
+frames the steady frames take since then. Arc 140V, Intel 101.9150, Windows 11.
+
+- **The one-second hand-back is gone.** `xmx_serve` gave the daemon the first request after each
+  second, already connected, so that `cleanup_stale` could run, and that frame went through Python
+  whole: 49-51 frames in 40 s of Mortal Kombat 11, 2 %. That clean-up, of a session whose process
+  ended, is the daemon's only work between requests. C now watches the other sessions' processes
+  itself (`xmx_serve_args.others`, a zero wait between frames, after the reply and before the next
+  connect) and gives the pipe back with nothing read only when one has ended (reason 4). The
+  transport cleans up and goes back into C with the same state (`serve_c`'s loop, `_watch_others`);
+  a handle that ends nothing is not watched again.
+- **The C frame along motion.** A D3D12 client's frames carry each pixel's offset to the frame
+  before, and the history follows it (`GPUImageFollower`); they ran in Python's joined frame until
+  now (`history=moved joined`).
+  - The first graph holds the history's resample, the follower's pass and its cut test's two
+    reductions; pre takes the follower's history; post composes along the motion
+    (FOLLOW_IN_COMPOSE). Graphs by parity, history and the motion's address.
+  - libxmx decides as `GPUImageFollower._cut` does (`xmx_frame_args.follow`, `share`): the share
+    of the network's pixels with known motion, then the cut over that share, the game's word on
+    resets as Python takes it. A share only its float64 sum can say, a share of none and an
+    uncertain cut go back as status 3, which Python's own test finishes (`_c_exact`).
+- **Protocol 3 in `xmx_serve`.** A D3D12 FRAME's own bytes are its fence value V, the frame its
+  motion leads back to and its game's word on resets; the rest is the session's and must match.
+  - C checks what `unpack_packet` and `_frame_d3d12` check: V rises, the word is one of the three,
+    the motion leads back to the frame answered last, and so the frame is the table's kind.
+  - It waits for V (`xmx_sem_wait`, 10 s), runs the frame with V's wait, V + 1's signal and V's
+    stamp, and keeps the fence and the frame answered last, which go back to the transport.
+  - A frame handed back after the wait is finished from its own packet with no second wait
+    (`_frame_d3d12(resume=)`). The log line has `history=moved`, ` game-reset` and ` cut-over`, as
+    Python's.
+- **The same bytes:**
+  - `test_image_pipeline.py --full-model`: the D3D12 motion frames (8, 5 along motion) through the
+    C frame and through Python's joined frame, byte for byte the CPU daemon's. Each of three
+    mutations (pre without the follower's history, post without the motion, the decision without
+    the follower's test) fails it.
+  - A Hogwarts recording (200 frames, XeSS Performance 835x470 -> 1920x1080, mode=after, B at
+    768x448) through the proxy and the daemon (`replay_nr_xess`), a warm-up pass first, in three
+    modes: the steady frames in C (196 of 198 answered there), every request in Python with the
+    frame in C, and the frame recorded by Python. 198 answers, 197 motion files and 200 outputs
+    the same: 793 of 793 files. Without the warm-up pass the first frame answered moves with the
+    daemon's warm-up (frame 8 to 12), and every history after it moves with it.
+- **Checked:**
+  - the same recording with the daemon's own Vulkan under Khronos validation with synchronization
+    checks (the loader's log shows the layer in its instance and device): 0 messages, and the
+    793 files the same as without it;
+  - the light client with `--sync-validation`, with `--exercise-controls`, with `--fenced`, and
+    with the daemon validated: ok, 0 validation messages; the Vulkan cases of 11-28 (seven, the
+    status 1 and 3 ones among them) the same bytes again; `test_gpu_d3d12.py --network`;
+  - `test_gpu_transport` 69 (5 new: the clean-up between frames, a handle not watched again, the
+    session's own end, a D3D12 frame arming C, one handed back finished without a second wait),
+    each failing on a mutated copy where it should; `test_image_pipeline.py --full-model` 18;
+  - MSVC `build_win.bat` and `build_xess.bat` with no warning; MinGW CMake with no warning in
+    `libxmx.c` and CTest 72/72; `run_tests.py --only cpu,gpu` 66/71, the five failing as on 11-28;
+  - publish_check, claims_check, build_check, knob_doc.
+- **Timed** on the same recording replayed with no pause, quiet before and after, six runs
+  alternating (C, Python, Python, C, C, Python). The replay reads each 9.9 MB frame from disk, so
+  the GPU idles between frames, as on the light client.
+  - The proxy's own figure, from its copy of a frame to the answer, by five-second windows: 33 ms
+    in all 18 of C's, 33-34 in Python's (6 of 19 at 34).
+  - The daemon's prep 2.29-2.32 ms in C against 2.43-2.46 in Python, 3 of 3 pairs.
+  - So about 0.15-0.3 ms a frame, as on the Vulkan light client; a GPU-bound game would not show
+    it (Mortal Kombat 11, below). All six runs gave the same 793 files.
+- **Hogwarts Legacy does not see it either** (11-30). A release root built from this branch,
+  through the FSR 3.1 proxy in front of the game's own FSR 3 Quality (1920x1080), B at 768x448
+  (scale 0.4), the GPU path with motion (`gpu-shared-d3d12`, `history=moved`); quiet and on AC,
+  Intel 101.9150. Three pairs alternating the order, each run its own game start into the same
+  save, a still scene, 60 s of the proxy's five-second windows (`nr-game\hogwarts-serve-ab.ps1`):
+
+  | pair (first run first) | C | Python |
+  | --- | --- | --- |
+  | 1 (C) | 22.60 | 22.73 |
+  | 2 (Python) | 22.83 | 22.77 |
+  | 3 (C) | 22.73 | 22.62 |
+
+  - Medians 22.73 frames a second either way. 43 ms from the proxy's copy to the answer in all 72
+    windows, 0 declined, no error.
+  - C answered 97 % of a run's frames (2427-2506 of 2509-2588). In the stretch that held the
+    measured minute it answered 2138 of 2139 and 2045 of 2046. It handed frames back at the game's
+    resets (`game-reset`), at cuts only the float64 sum decides, and at the start.
+  - The daemon's prep 2.13-2.15 ms in C against 2.28-2.30 in Python, 3 of 3 pairs; the network
+    24 ms either way. As in Mortal Kombat 11, the CPU time C takes off a frame does not show in a
+    GPU-bound game.
+  - Remove NR left the game's folders as before. The game wrote its saves and a crash reporter's
+    config at each start; it did not crash.
+  - A trap for such counts: C writes its frames' lines as the daemon's own and prints a stretch's
+    count only when the stretch ends. A game's exit stops the daemon inside C, so the last
+    stretch goes uncounted (the first pair's C run). Moving the settings file's stamp before the
+    game closes makes C hand the next request back and print it.
+- **Not run:** Linux, where no client sends motion (the transport is Windows-only).
+
+**Next on Windows:** nothing for this; the next release carries it. **Next on Linux:** `make test` in both
+memory modes and CTest. Changed: `libxmx.c`, `xmxres.py`, `gpu_image_pipeline.py`, `nr_daemon.py`,
+`nr_gpu_transport.py`, `test_image_pipeline.py`, `test_gpu_transport.py`.
+
+## The steady frames off the pipe in C: no Python left on a Vulkan game's frame (2026-11-28, night, branch `newnr` since 12-01)
+
+Phase 2 of moving the frame to C, after the frame itself (11-26, night, below). Arc 140V, Intel
+101.9150, Windows 11. Built on `newnr` `edf5179`; committed on 12-01 with the 11-29 entry above.
+
+- **What Python still did each frame** after the frame in C: take the request off the named pipe and
+  make the next instance, stat the two settings files, read and check the packet, the session's
+  checks, `_configure`, the graphs' lookup and `FrameArgs`, the history's state, the reply, the log
+  line, the close.
+- **`xmx_serve`** (libxmx). Once the daemon has answered a Vulkan client's FRAME through the frame in
+  C, every request of the same 144 bytes (the header and the packet: the same session, buffers and
+  extent) asks for that frame again. libxmx then takes the daemon's pipe as
+  `nr_pipe.NamedPipeServer.accept` uses it and answers such requests itself:
+  - the checks the daemon makes per frame: the pipe's client is the packet's process, that process
+    runs, the device is not lost, the two settings files keep the stamps the daemon read
+    (`os.stat`'s `st_mtime_ns`);
+  - the graphs by the history's parity and by a history behind the frame, from a table the daemon
+    fills once (`GPUImagePipeline.serve_table`, both parities captured);
+  - `xmx_frame_run`, the history's state kept in C, the reply with the network's time, the
+    daemon's own log line, the next pipe instance.
+- **Back to the daemon**, with the bytes read (`nr_pipe.HandedConnection`):
+  - any other request: HELLO, RELEASE, another session, a resize, a CPU frame, a D3D12 client;
+  - a settings file changed;
+  - a frame that needs Python: the bars moved, the head not finite, the cut's float64 sum, or a
+    failure. `GPUImagePipeline.resume_c` finishes it as `_frame_in_c` does, through the transport's
+    `_frame_vulkan`, which every Vulkan frame goes through;
+  - a reply that could not be written;
+  - until 11-29 (above), the first request after one second, so the daemon's work between
+    requests (other sessions' clean-up) still ran.
+
+  The daemon arms it only while both settings files are settled (written more than 5 s before) and
+  its standard output is a real handle.
+- `NR_SERVE_C=0` leaves every request to Python. `NR_SERVE_C_TRACE=1` logs a line each time the
+  steady frames end, and why they are not armed. `test_gpu_present.py --daemon-env NAME=VALUE`
+  gives an `NR_` or `XMX_` variable to the harness's own daemon, which gets none of the caller's.
+- **The same bytes.** A check script (not in the tree) runs 24 frames through the daemon's C frame
+  and through `xmx_serve_frame`, xmx_serve's frame without the pipe, with the history's state kept
+  in C across frames and handed back only with a frame. Frame by frame the same bytes in seven
+  cases: the default; the temporal off; cut limits 0.001, 0.004 and 0.008, where C drops the history
+  where Python does; black bars that move (frames handed back with status 1); and a cut limit equal
+  to a frame's own cut (status 3, the float64 sum in Python).
+- **Through the layer**, the light client (`test_gpu_present.py`): with `--sync-validation`, with
+  `--exercise-controls` (settings written on the way), with `--fenced` (protocol 2), and with the
+  daemon's own Vulkan under sync validation (a local copy of the harness). Ok, 0 validation messages
+  on either side. The C loop answered 30-61 frames at a time and handed back at each second, at the
+  resize and at the settings' writes. Its log lines are the daemon's, line for line.
+- **Timed** on the light client: network B, 1280x720 at 0.7 (an 896x512 field), quiet and on AC,
+  4 rounds alternating, each run its own process, the same binaries with `NR_SERVE_C=0` and `1`.
+  - The client's present, median: 32.69-33.01 ms in C against 33.01-34.14 in Python.
+  - The layer's request: 32.34-32.64 against 32.63-33.70.
+  - Faster in all 8 phases, by 0.08-1.13 ms a pair and about 0.3 at the median: ~1 % of this frame.
+- **Checked:**
+  - MSVC `build_win.bat` and `build_xess.bat` with no warning;
+  - MinGW CMake (198 warnings as at 0.0.7, none in `libxmx.c`) and CTest 72/72;
+  - `run_tests.py --only cpu,gpu` 66/71. The five failing are Unix-only checks (Unix socket paths,
+    Linux-built fixtures); `test_temporal` and `test_ui_mask` fail on `newnr` the same way;
+  - `test_gpu_transport` 64, 6 of them new for `serve_c`. Two of them fail on a broken copy: the
+    listening instance not given back, a failed frame not told;
+  - publish_check, claims_check, build_check, knob_doc.
+- **Mortal Kombat 11 does not see it.** A release root built from this branch, the pacing harness
+  with `-ExtraEnv NR_SERVE_C=1` and `0`, B, GPU path, 1280x720 at 0.4, 40 s a run, quiet and on AC,
+  5 pairs alternating the order (11-29; one pair of 11-28 read 50.84 against 50.71):
+
+  | pair (first run first) | C | Python |
+  | --- | --- | --- |
+  | 1 (C) | 50.29 | 51.66 |
+  | 2 (Python) | 52.81 | 52.79 |
+  | 3 (C) | 52.52 | 52.61 |
+  | 4 (Python) | 51.97 | 52.69 |
+  | 5 (C) | 53.18 | 53.06 |
+
+  - Medians 52.52 against 52.69 frames a second; C ahead in 2 of 5 pairs. The first run of the set
+    read low, as the machine warmed. The median frame 17-19 ms either way, the network 12.
+  - C answered 98 % of the frames in its runs (2438-2706 of 2488-2757), handing one back about
+    once a second; no refusal or error; the game folder as before after each run.
+  - So the ~0.3 ms the light client gains is CPU time, and in this GPU-bound frame it moves into
+    waiting, as the daemon's cuts did (below, 11-26).
+- **Not run:** a D3D12 client, whose protocol 3 stays Python's; Linux, where the GPU transport is
+  not built (`xmx_serve` fails there, `xmx_serve_frame` builds).
+
+**Next on Windows:** D3D12 frames in C, and a kept connection, each at the maintainers' word.
+**Next on Linux:** `make test` in both
+memory modes and CTest. Changed: `libxmx.c`, `xmxres.py`, `gpu_image_pipeline.py`, `nr_daemon.py`,
+`nr_gpu_transport.py`, `nr_pipe.py`, and the harness `test_gpu_present.py`.
 
 ## NR in front of an OptiScaler v10 custom upscaler in a game: Hogwarts Legacy (2026-11-28, branch `newnr`)
 
