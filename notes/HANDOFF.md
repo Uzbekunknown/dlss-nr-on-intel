@@ -236,6 +236,35 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## The setup window no longer stops at a registered Python with no path (#55) (2026-11-30, branch `newnr`)
+
+#55 (a Chinese Windows): 0.0.7's window closed as it opened, from NR-Setup.cmd and NR-Setup.exe
+alike, with "Cannot bind argument to parameter 'Path' because it is null" at its `ShowDialog`.
+
+- **Cause.** The window's `ContentRendered` runs `Find-BootPython` with no `try`, so an error
+  there leaves `ShowDialog` and ends the window. That path binds a null `Path` in two places only:
+  a registered Python (`HKCU` or `HKLM:\Software\Python\PythonCore\*\InstallPath`) whose key has
+  neither `ExecutablePath` nor a default value, joined with `python.exe`; and `%APPDATA%` unset.
+  The first, reproduced: such a key under `HKCU`, and 0.0.7's own release gave the same message at
+  the same line (2035). The key was removed after. Which of the two the reporter has is not known.
+- **Fixed** in `dist-tools/windows-wizard.ps1`:
+  - `Get-RegistryPython` takes `ExecutablePath`, else the folder's `python.exe` through
+    `[IO.Path]::Combine`. It looks up no drive, so a folder on a drive that is gone does not throw
+    either. With neither value, it returns nothing.
+  - An odd key is skipped, and with `%APPDATA%` unset uv's Pythons are not looked for.
+  - Errors in `ContentRendered` show in the window, as the timer's do.
+- **Checked** (Windows 11, native Python 3.12):
+  - The fixed window over 0.0.7's release folder, with the same key: it stayed open, found its
+    Python, and ran discover and the update check.
+  - The self-test (105 controls, 218 keys) has the key's cases, and fails with 0.0.7's logic put
+    back.
+  - `test_windows_wizard` 112 (1 skipped), `test_windows_setup` 14, `test_windows_wizard_bridge`
+    7, `test_windows_launch` 43, `test_release` 22 (5 skipped).
+- **Not run:** a Chinese Windows, and the reporter's machine.
+
+**Next on Linux:** nothing: the window is Windows-only. **Next on Windows:** nothing; the next
+release carries it.
+
 ## NR in front of an OptiScaler v10 custom upscaler in a game: Hogwarts Legacy (2026-11-28, branch `newnr`)
 
 The DLL (`d80bb9b`, 11-27 below) and setup's place for it (`881e63b`, 11-28 below) in one release
