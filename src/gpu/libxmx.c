@@ -90,6 +90,9 @@ static struct {
 	int window_slm_mode;      /* window_block SLM layout: 0=16KB, 1=12KB, 2=8KB, constant 7 */
 	int window_probed;        /* window_layout_probe.spv ran */
 	int window_layout_ok;     /* 8x16 Acc(f32/f16) matches A(f16) at subgroup 32 */
+	int ffn_in_regs;          /* ffn_fused.comp keeps intermediates in registers, constant 9 */
+	int ffn_stem_reload;      /* ffn_fused.comp reloads stem features in epilogue, constant 10 */
+	int ffn_direct_epi;       /* ffn_fused.comp writes epilogue directly from regs, constant 11 */
 	/* XMX_PIPELINE_STATS=FILE: what the driver's compiler made of each pipeline, appended to
 	 * FILE through VK_KHR_pipeline_executable_properties, where the device has it */
 	FILE *stats;
@@ -358,15 +361,16 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 	/* Every pipeline also gets constant 1, half_round's spelling (publish.glsl), constant 2,
 	 * staged operand copies, constant 3, the staged GEMM's walk order (gemm_staged.comp),
 	 * constant 4, the fused kernels' weights by column (ffn_fused.comp, window_block.comp),
-	 * constant 5, the E4M3 rounding by a magic constant (publish.glsl), and constants 6-8,
-	 * window_block's IN_REGS, SLM_MODE and SLM_U32_LEN. All are fixed in xmx_init /
-	 * xmx_window_block_init; a shader that does not declare one ignores its entry. */
-	VkSpecializationMapEntry entries[12];
+	 * constant 5, the E4M3 rounding by a magic constant (publish.glsl), constants 6-8,
+	 * window_block's IN_REGS, SLM_MODE and SLM_U32_LEN, and constants 9-11, ffn_fused's
+	 * IN_REGS, STEM_RELOAD and DIRECT_EPI. All are fixed in xmx_init /
+	 * xmx_window_block_init / xmx_ffn_init; a shader that does not declare one ignores its entry. */
+	VkSpecializationMapEntry entries[16];
 	unsigned char data[64];
 	uint32_t count = 0, size = 0;
 	if (specialization) {
-		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 8
-		    || specialization->dataSize > sizeof data - 8 * sizeof(uint32_t))
+		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 11
+		    || specialization->dataSize > sizeof data - 11 * sizeof(uint32_t))
 			FAIL("specialization too large", 0);
 		count = specialization->mapEntryCount;
 		size = (uint32_t)specialization->dataSize;
@@ -409,6 +413,21 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 						       .size = sizeof win_slm_u32 };
 	memcpy(data + size, &win_slm_u32, sizeof win_slm_u32);
 	size += sizeof win_slm_u32;
+	VkBool32 ffn_in_regs = (g.ffn_in_regs > 0) ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 9, .offset = size,
+						       .size = sizeof ffn_in_regs };
+	memcpy(data + size, &ffn_in_regs, sizeof ffn_in_regs);
+	size += sizeof ffn_in_regs;
+	VkBool32 ffn_stem_reload = g.ffn_stem_reload ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 10, .offset = size,
+						       .size = sizeof ffn_stem_reload };
+	memcpy(data + size, &ffn_stem_reload, sizeof ffn_stem_reload);
+	size += sizeof ffn_stem_reload;
+	VkBool32 ffn_direct_epi = g.ffn_direct_epi ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 11, .offset = size,
+						       .size = sizeof ffn_direct_epi };
+	memcpy(data + size, &ffn_direct_epi, sizeof ffn_direct_epi);
+	size += sizeof ffn_direct_epi;
 	VkSpecializationInfo constants = { .mapEntryCount = count, .pMapEntries = entries,
 					   .dataSize = size, .pData = data };
 
@@ -719,6 +738,9 @@ int xmx_window_layout_ok(void) { return g.window_layout_ok; }
 int xmx_window_in_regs(void) { return g.window_in_regs; }
 int xmx_window_bits16(void) { return g.window_bits16; }
 int xmx_window_slm_mode(void) { return g.window_slm_mode; }
+int xmx_ffn_in_regs(void) { return g.ffn_in_regs; }
+int xmx_ffn_stem_reload(void) { return g.ffn_stem_reload; }
+int xmx_ffn_direct_epi(void) { return g.ffn_direct_epi; }
 /* Whether the GPU image path takes its shaders' `_f64` builds, their division through double
  * (image_compose.comp; xmx_init). */
 int xmx_image_divide_f64(void) { return g.divide_f64; }
@@ -1230,6 +1252,27 @@ int xmx_init(const char *spv_path)
 		else if (!strcmp(win_slm, "1")) g.window_slm_mode = 1;
 		else if (!strcmp(win_slm, "2")) g.window_slm_mode = 2;
 		else FAIL("XMX_WINDOW_SLM_MODE must be 0, 1 or 2", 0);
+	}
+	g.ffn_in_regs = -1;
+	const char *ffn_regs = getenv("XMX_FFN_IN_REGS");
+	if (ffn_regs) {
+		if (!strcmp(ffn_regs, "1")) g.ffn_in_regs = 1;
+		else if (!strcmp(ffn_regs, "0")) g.ffn_in_regs = 0;
+		else FAIL("XMX_FFN_IN_REGS must be 0 or 1", 0);
+	}
+	g.ffn_stem_reload = 1;
+	const char *ffn_reload = getenv("XMX_FFN_STEM_RELOAD");
+	if (ffn_reload) {
+		if (!strcmp(ffn_reload, "1")) g.ffn_stem_reload = 1;
+		else if (!strcmp(ffn_reload, "0")) g.ffn_stem_reload = 0;
+		else FAIL("XMX_FFN_STEM_RELOAD must be 0 or 1", 0);
+	}
+	g.ffn_direct_epi = 1;
+	const char *ffn_direct = getenv("XMX_FFN_DIRECT_EPI");
+	if (ffn_direct) {
+		if (!strcmp(ffn_direct, "1")) g.ffn_direct_epi = 1;
+		else if (!strcmp(ffn_direct, "0")) g.ffn_direct_epi = 0;
+		else FAIL("XMX_FFN_DIRECT_EPI must be 0 or 1", 0);
 	}
 	/* The GPU image path corrects its float divisions to the CPU's correctly rounded quotients
 	 * with a fused residual, and Mesa does not keep that residual exact: a ulp off in 7-17 % of
@@ -2490,36 +2533,46 @@ cleanup:
 	return rc;
 }
 
+static int ensure_window_layout_probed(const char *sibling_path, int explicit_in_regs,
+				       const char *err_pin, const char *err_spv)
+{
+	char probe_buf[1024];
+	if (explicit_in_regs == 0 || g.window_probed) return 0;
+	if (!(g.pin32 & 1)) {
+		if (explicit_in_regs == 1) FAIL(err_pin, 0);
+		g.window_probed = 1;
+		g.window_layout_ok = 0;
+		return 0;
+	}
+	if (!sibling_spv_path(sibling_path, "window_layout_probe.spv", probe_buf, sizeof probe_buf)) {
+		FILE *pf = fopen(probe_buf, "rb");
+		if (pf) {
+			fclose(pf);
+			if (probe_window_layout(probe_buf) != 0) {
+				if (explicit_in_regs == 1) return -1;
+				g.window_probed = 1;
+				g.window_layout_ok = 0;
+			}
+		} else {
+			if (explicit_in_regs == 1) FAIL(err_spv, 0);
+			g.window_probed = 1;
+			g.window_layout_ok = 0;
+		}
+	}
+	return 0;
+}
+
 int xmx_window_block_init(const char *path)
 {
 	if (!g.rready) FAIL("resident runtime not initialised", 0);
 	if (g.rblock) return 0;
 	const char *chosen = path;
-	char probe_buf[1024], b16_buf[1024];
+	char b16_buf[1024];
 	int explicit_in_regs = g.window_in_regs;
-	if (explicit_in_regs != 0 && !g.window_probed) {
-		if (!(g.pin32 & 1)) {
-			if (explicit_in_regs == 1)
-				FAIL("XMX_WINDOW_IN_REGS=1 requires subgroupSizeControl for 32 lanes", 0);
-			g.window_probed = 1;
-			g.window_layout_ok = 0;
-		} else if (!sibling_spv_path(path, "window_layout_probe.spv", probe_buf, sizeof probe_buf)) {
-			FILE *pf = fopen(probe_buf, "rb");
-			if (pf) {
-				fclose(pf);
-				if (probe_window_layout(probe_buf) != 0) {
-					if (explicit_in_regs == 1) return -1;
-					g.window_probed = 1;
-					g.window_layout_ok = 0;
-				}
-			} else {
-				if (explicit_in_regs == 1)
-					FAIL("XMX_WINDOW_IN_REGS=1 requires window_layout_probe.spv beside window_block.spv", 0);
-				g.window_probed = 1;
-				g.window_layout_ok = 0;
-			}
-		}
-	}
+	if (ensure_window_layout_probed(path, explicit_in_regs,
+					"XMX_WINDOW_IN_REGS=1 requires subgroupSizeControl for 32 lanes",
+					"XMX_WINDOW_IN_REGS=1 requires window_layout_probe.spv beside window_block.spv"))
+		return -1;
 	if (explicit_in_regs < 0)
 		g.window_in_regs = ((g.pin32 & 1) && g.window_layout_ok) ? 1 : 0;
 	else if (explicit_in_regs == 1 && !((g.pin32 & 1) && g.window_layout_ok))
@@ -2666,6 +2719,15 @@ int xmx_ffn_init(const char *path)
 {
 	if (!g.rready) FAIL("resident runtime not initialised", 0);
 	if (g.rffn) return 0;
+	int explicit_in_regs = g.ffn_in_regs;
+	if (ensure_window_layout_probed(path, explicit_in_regs,
+					"XMX_FFN_IN_REGS=1 requires subgroupSizeControl for 32 lanes",
+					"XMX_FFN_IN_REGS=1 requires window_layout_probe.spv beside ffn_fused.spv"))
+		return -1;
+	if (explicit_in_regs < 0)
+		g.ffn_in_regs = ((g.pin32 & 1) && g.window_layout_ok) ? 1 : 0;
+	else if (explicit_in_regs == 1 && !((g.pin32 & 1) && g.window_layout_ok))
+		FAIL("XMX_FFN_IN_REGS=1 failed the driver fragment layout probe", 0);
 	free(g.rpaths[5]);
 	if (!(g.rpaths[5] = strdup(path))) FAIL("pipeline path allocation", 0);
 	return build_pipeline(path, g.rpl, &g.rffn);
