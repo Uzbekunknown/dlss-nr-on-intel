@@ -1588,6 +1588,16 @@ function Pick-File([string]$Title,[string]$Filter,$Control) {
     $dialog=[Microsoft.Win32.OpenFileDialog]::new(); $dialog.Title=$Title; $dialog.Filter=$Filter
     if($dialog.ShowDialog($script:Window)) { $Control.Text=$dialog.FileName }
 }
+# A registered Python (PEP 514): its ExecutablePath, else python.exe in the key's default value,
+# the install folder. A key left with neither names none: 0.0.7 passed that null to Join-Path, and
+# the window closed as it opened (#55). Only text here, no drive looked up: Find-BootPython tests it.
+function Get-RegistryPython($Key) {
+    $path=[string]$Key.GetValue('ExecutablePath')
+    if($path) { return $path }
+    $folder=[string]$Key.GetValue('')
+    if($folder) { return [IO.Path]::Combine($folder,'python.exe') }
+    return ''
+}
 function Find-BootPython {
     $candidates=[Collections.Generic.List[string]]::new()
     if($env:NR_PYTHON) { $candidates.Add($env:NR_PYTHON) }
@@ -1595,15 +1605,18 @@ function Find-BootPython {
     $candidates.Add((Join-Path $script:Root 'python\python.exe'))
     foreach($registryPath in @('HKCU:\Software\Python\PythonCore\*\InstallPath','HKLM:\Software\Python\PythonCore\*\InstallPath')) {
         foreach($key in @(Get-Item -Path $registryPath -ErrorAction SilentlyContinue)) {
-            $path=$key.GetValue('ExecutablePath'); if(-not $path) { $path=Join-Path $key.GetValue('') 'python.exe' }; if($path) { $candidates.Add($path) }
+            # One odd key is skipped, not the window's start.
+            try { $path=Get-RegistryPython $key; if($path) { $candidates.Add($path) } } catch { }
         }
     }
     foreach($name in @('python','python3')) { $cmd=Get-Command $name -CommandType Application -ErrorAction SilentlyContinue; if($cmd -and $cmd.Source -notlike '*\WindowsApps\*') { $candidates.Add($cmd.Source) } }
-    $uvRoot=Join-Path $env:APPDATA 'uv\python'
-    if(Test-Path -LiteralPath $uvRoot) { foreach($item in @(Get-ChildItem -LiteralPath $uvRoot -Filter 'cpython-*-windows-x86_64-none' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) { $candidates.Add((Join-Path $item.FullName 'python.exe')) } }
+    if($env:APPDATA) {
+        $uvRoot=Join-Path $env:APPDATA 'uv\python'
+        if(Test-Path -LiteralPath $uvRoot) { foreach($item in @(Get-ChildItem -LiteralPath $uvRoot -Filter 'cpython-*-windows-x86_64-none' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) { $candidates.Add((Join-Path $item.FullName 'python.exe')) } }
+    }
     $saved=Read-Json (Join-Path $script:Root 'work\windows-profile.json')
     if($saved -and $saved.python -and (Test-Path -LiteralPath $saved.python -PathType Leaf)) { Apply-Profile $saved; return [string]$saved.python }
-    foreach($candidate in $candidates) { if(Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate } }
+    foreach($candidate in $candidates) { try { if(Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate } } catch { } }
     return ''
 }
 
@@ -1907,6 +1920,12 @@ if($SelfTest) {
         $merged=Merge-PacingFromProfile $noPreset $last $fresh
         if($merged.preset -ne 'B') { throw 'A key the window does not carry was not taken from the file' }
     }
+    # A registered Python's key: ExecutablePath first, else the folder's python.exe, a folder on a
+    # drive that is gone included; with neither, or an empty folder, none, and nothing thrown (#55).
+    $pythonKey={ param([hashtable]$Values) $key=[pscustomobject]@{Values=$Values}; $key | Add-Member ScriptMethod GetValue { param($Name) $this.Values[$Name] }; $key }
+    if((Get-RegistryPython (& $pythonKey @{})) -ne '' -or (Get-RegistryPython (& $pythonKey @{''=''})) -ne '') { throw 'A Python key with no path named one' }
+    if((Get-RegistryPython (& $pythonKey @{''='Q:\Gone\Python'})) -ne 'Q:\Gone\Python\python.exe') { throw "A Python key's folder was not used" }
+    if((Get-RegistryPython (& $pythonKey @{''='C:\Py'; ExecutablePath='D:\Other\python.exe'})) -ne 'D:\Other\python.exe') { throw "A Python key's ExecutablePath was not used" }
     # Versions compare part by part as numbers, a tag's v aside, and one that is not numbers throws.
     if((Compare-Version 'v0.0.2' '0.0.1.3') -ne 1 -or (Compare-Version '0.0.10' '0.0.9') -ne 1 -or
        (Compare-Version '0.0.2' 'v0.0.2.0') -ne 0 -or (Compare-Version '0.0.1.3' '0.0.2') -ne -1) { throw 'Versions compare wrongly' }
@@ -2031,10 +2050,14 @@ $script:Window.Add_StateChanged({ if($script:Window.WindowState -ne 'Minimized')
 $script:Window.Add_ContentRendered({
     if(-not $script:Ready) {
         $script:Ready=$true
-        $script:BootPython=Find-BootPython
-        if($script:BootPython) { if(-not $script:Ui.PythonPath.Text) { $script:Ui.PythonPath.Text=$script:BootPython }; Start-Bridge 'discover' }
-        else { Set-Progress 'PythonMissing' }
-        Start-UpdateCheck $false
+        # An error here leaves ShowDialog and closes the window with no word in it (#55): it is
+        # shown in the window instead, as the timer's are.
+        try {
+            $script:BootPython=Find-BootPython
+            if($script:BootPython) { if(-not $script:Ui.PythonPath.Text) { $script:Ui.PythonPath.Text=$script:BootPython }; Start-Bridge 'discover' }
+            else { Set-Progress 'PythonMissing' }
+            Start-UpdateCheck $false
+        } catch { $script:Ui.Details.Text=$_.Exception.Message; Set-Progress 'ActionFailed' }
     }
 })
 $script:Timer.Start()
