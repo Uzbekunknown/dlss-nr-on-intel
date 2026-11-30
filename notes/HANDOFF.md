@@ -82,7 +82,9 @@ is deleted here, and its entry keeps the story.
   - the GPU image path on by default on Linux, exact on Mesa;
   - the daemon's per-frame cuts, and the layer presenting NR's answer on a semaphore;
   - the GPU path's frame in two submissions, run from C (`xmx_frame_run`);
-  - NR in front of OptiScaler v10's custom upscalers, with setup's place for it (#53).
+  - NR in front of OptiScaler v10's custom upscalers, with setup's place for it (#53);
+  - mode=after's `shrink`, the daemon handed a smaller frame, on by default; `mode=deferred` as
+    an option.
 
   `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
@@ -235,6 +237,74 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## mode=after hands the daemon a smaller frame (`shrink`, on by default); mode=deferred kept as an option (2026-12-01, branch `newnr`)
+
+Four commits of 11-22, rebased onto `newnr` on 11-30: `5934d44` (the deferred scheme's offline
+prototype), `86661eb` (`mode=deferred`), `a6489c4` (`shrink=1`), `e9c5a81` (`shrink` on by
+default). Run in Hogwarts Legacy on 12-01 and kept on by default. Arc 140V, Intel 101.9150,
+Windows 11.
+
+- **Why.** mode=after hands the daemon the upscaler's whole output, though the network runs at the
+  render scale's field anyway: at 1440p and 4K the passes around the network and the frame's way
+  to the daemon cost more than they need to.
+- **What `shrink` does.** Below render scale 1, SHRINK makes the output the very frame the daemon
+  would make of it (`nr_daemon.py` `resample` on display levels: a block mean where the extent
+  divides, a bilinear sample otherwise). The FRAME says so (protocol 3's `driver_uuid[8]` gains 4,
+  SHRUNK), and the daemon takes it at render scale 1 (`_AtScaleOne`), so it is not made smaller
+  twice; its frame line says `shrunk`. In the continuation SPREAD reads the daemon's residual
+  bilinearly at each output pixel, adds it to the pixel's own display level and lays the
+  difference on in linear light, as COMPOSE does.
+  - The proxy reads `render_scale` and `min_extent` as `Settings.refresh` does (the file
+    NR_SETTINGS names, the panel's `.live` preview over it), once a second in the cut's worker;
+    `render_frame` and `field_area` are `nr_frame.py`'s `render_extent` and `network_geometry` in
+    C. A new scale is a new frame, so a new session.
+  - At scale 1, with no settings file, an 8-bit output or the edit cache, the cut is mode=after's
+    as before. `shrink=0` in `nr-xess.txt` turns it off; it is read once, at the proxy's start.
+- **The picture is mode=after's.** On a recorded Hogwarts scene with halos at its edges (B,
+  0.4348): 0.52 levels rms from mode=after, where two runs of mode=after differ by 0.51; the
+  change's correlation with the reference 0.758 against 0.760; no halo.
+- **Timed** (the `r1` recording enlarged to 1440p and 4K, B, the same fields, 3 rounds
+  alternating, quiet, the clock at 1924-1938 MHz): 61.8-61.9 ms a frame against mode=after's
+  66.3-66.6 at 1440p, 133-137 against 148-158 at 4K.
+- **`mode=deferred`** (opt-in; setup does not offer it). NR answers the colour the upscaler was
+  given, at the render extent, as with mode=before; CARRIER writes its edit as a log2 ratio in half
+  floats, a second XeSS context of the proxy's own enlarges it with the game's vectors, depth and
+  jitter, and LAY lays it on the output. It takes away the red glow mode=before spread round an
+  emissive eye, but in Hogwarts (11-22) the halos at edges stayed as with mode=before: on the halo
+  scene it flickers 50 % more at edges than mode=after (3.38 against 3.13 levels, XeSS alone 2.63)
+  and draws a light rim along the hair. Their cause is NR's answer on the raw jittered render
+  frame, which deferred shares with before, so shrink and not deferred answers after's cost.
+  Intel's Windows driver rounds `f32tof16` toward zero, so CARRIER rounds itself.
+  `proto_deferred_xess.c` is its offline prototype, in no release.
+- **Checked** after the rebase (11-30):
+  - MSVC with no warning; `test_nr_xess` all passed (the daemon's frame and field for 32 pictures
+    against `nr_frame.py`'s, the settings' rules in 11 steps, shrink by 2 and by 1.5625 against the
+    CPU, an 8-bit output taken plain and not said SHRUNK); `test_xess_panel`; `test_gpu_transport`
+    59; `test_image_pipeline` 10;
+  - MinGW CMake (198 warnings as at 0.0.7, none in `libxmx.c` or `src/xess`) and CTest 72/72;
+    `test_gpu_d3d12.py --network`, 0 validation errors;
+  - the halo recording (200 frames, mode=after, B, 0.4) through the branch before the rebase and
+    after it: 793 of 793 files the same, with shrink and without. Shrink against the full frame
+    differs in 198 of the 200 outputs, so the check tells them apart; 198 frames went shrunk, 0
+    without it; the proxy's copy to the answer 31-32 ms with shrink against 34-35.
+- **Hogwarts Legacy (12-01):** a release root from `e9c5a81`, the FSR 3.1 proxy in front of the
+  game's FSR 3 Quality (1281x721 -> 1920x1080), B at 0.4, the GPU path with motion. The machine
+  was not quiet, so frame rates are not compared.
+  - Shrink on: 1920x1080 made 768x432 (network 768x448); 7199 of 7297 frames shrunk, the other 98
+    at scale 1; 0 declined, 0 errors; prep 2.02 ms, compose 0.45.
+  - The panel's scale slider moved from 0.15 to 1.0 and back: the proxy followed within a second,
+    each frame the daemon's own for its scale (320x180 at 0.15, 1650x928 at 0.85, the whole output
+    at 1.0). In between the daemon ran a frame at the size it came in.
+  - Shrink off: the full 1920x1080 to the daemon; prep 2.74 ms, compose about 2.0; 0 errors.
+  - The picture looked the same either way; kept on by default. Remove NR left the game's folders
+    as before.
+- **Not run:** a desktop card at 1440p or 4K, where it saves the most; a game through XeSS with
+  shrink (only the recording); Linux, where `src/xess` is not built (`_AtScaleOne` is the daemon's
+  everywhere).
+
+**Next on Linux:** `make test` in both memory modes: `nr_daemon.py`, `nr_gpu_transport.py` and
+`test_gpu_transport.py` changed. **Next on Windows:** nothing for this; the next release carries it.
 
 ## The setup window no longer stops at a registered Python with no path (#55) (2026-11-30, branch `newnr`)
 

@@ -68,6 +68,16 @@ that upscales after its tone map, as OptiScaler's XeSS did in issue #46) is take
 picture since 0.0.7: NR is handed its bytes as they are, and the answer goes back with the game's
 alpha. Such an output never takes the edit cache, whose passes work in scene light.
 
+Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, after 0.0.7,
+on unless `nr-xess.txt` says `shrink=0`): the daemon gets the very frame it would make of the output
+at its render scale, and the change is laid on the whole output as the daemon lays it, so the
+picture is the same and the passes around the network work on the smaller frame (on Arc 140V 4.7
+ms less a frame at 1440p and 15 at 4K, 2026-11-22). The proxy reads the render scale from the
+daemon's settings and the panel once a second, so the panel's slider works as before. Not with the
+edit cache or an 8-bit output. `mode=deferred`, which setup does not offer, lets a second XeSS
+context of the proxy's own enlarge NR's answer to the render-size colour; it leaves halos at edges,
+as `mode=before` does.
+
 **Experimental; first run on Windows on 2026-09-29/30** (Arc 140V, Intel's driver 101.8991,
 then 101.9033). The compute side builds and runs there, and since PR #3 joined (2026-10-02) the
 layer and the daemon do too, from an MSVC build (`docs/WINDOWS-PORT.md`). What
