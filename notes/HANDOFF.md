@@ -85,7 +85,9 @@ is deleted here, and its entry keeps the story.
   - NR in front of OptiScaler v10's custom upscalers, with setup's place for it (#53);
   - mode=after's `shrink`, the daemon handed a smaller frame, on by default; `mode=deferred` as
     an option;
-  - a game's steady frames answered off the pipe in C (`xmx_serve`), Vulkan and D3D12.
+  - a game's steady frames answered off the pipe in C (`xmx_serve`), Vulkan and D3D12;
+  - the window blocks' and fused feed-forwards' matrix steps handed on in registers, on by default
+    on Intel's Windows driver.
 
   `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
@@ -309,6 +311,64 @@ Windows 11.
 
 **Next on Linux:** `make test` in both memory modes: `nr_daemon.py`, `nr_gpu_transport.py` and
 `test_gpu_transport.py` changed. **Next on Windows:** nothing for this; the next release carries it.
+
+## The window blocks' and fused feed-forwards' hand-offs through registers (2026-11-30, branch `newnr` since 12-01)
+
+An experiment with the two fused kernels, checked and timed on Windows on 11-30 and taken onto
+`newnr` on 12-01, on by default on Intel's Windows driver alone.
+
+- **What it does.**
+  - `window_block.comp` (constant 6, `IN_REGS`) hands each matrix step's result to the next as
+    that step's A operand, element by element in registers, where it went through shared memory.
+    With it the window's shared memory falls from 16 KB to 8 KB (constant 7, `SLM_MODE`; 8,
+    `SLM_U32_LEN`). A 16-bit build (`window_block_b16.spv`, `-DBITS16=1`, where the device has
+    `shaderInt16`) does its indexing in 16 bits.
+  - `ffn_fused.comp` (constants 9-11: `IN_REGS`, `STEM_RELOAD`, `DIRECT_EPI`) keeps the hidden
+    layer in registers as the projection's A operand, and writes its epilogue from them.
+- **Where it is safe.** The hand-off reads an accumulator's elements as an A operand's, and a
+  cooperative matrix's element order is the driver's own. `window_layout_probe.comp` checks at
+  start-up that an 8x16 accumulator (float32 and float16) and an 8x16 A operand hold their
+  elements in one order at 32 lanes (`xmx_window_layout_ok`). Where they do not, or where a
+  pipeline cannot pin 32 lanes, both kernels keep shared memory.
+- **Switches:** `XMX_WINDOW_IN_REGS`, `XMX_WINDOW_SLM_MODE` (0 = 16 KB, 1 = 12, 2 = 8),
+  `XMX_WINDOW_BITS16`, `XMX_FFN_IN_REGS`, `XMX_FFN_STEM_RELOAD`, `XMX_FFN_DIRECT_EPI`. **On by
+  default on Intel's Windows driver only**, where they were timed: elsewhere they are off and the
+  probe does not run unless a variable asks, as constant 4 was until Mesa had timed it.
+- **The same bytes** (Arc 140V, Intel 101.9150, MSVC with no warning):
+  - `frame_replay.py`'s heads, B at 576x1024 and 320x512 and A at 320x512, are `newnr`'s
+    (`edcbf478`, `df409ac4`, `3e37b87c`), with the hand-offs on and with them off;
+  - `test_window_block` (240 cases), `test_ffn_fused` (168), `test_glue` and
+    `test_global_attention` bit-exact, and the first two with each switch on and off.
+- **Timed** (`frame_profile.py --warm 25 --runs 5`, the device's ms of the network a frame, every
+  run its own process, the order alternated each round, quiet before and after):
+
+  | | `newnr` | with the hand-offs | median |
+  | --- | --- | --- | --- |
+  | B 320x512 | 12.39 / 12.87 / 12.36 / 12.75 | 11.41 / 12.13 / 12.09 / 12.15 | -3.7 %, 4 of 4 pairs |
+  | B 576x1024 | 39.58 / 41.09 / 39.92 / 39.74 | 38.98 / 39.14 / 39.27 / 39.28 | -1.6 %, 4 of 4 |
+  | B 448x768 | 24.16 / 23.62 / 24.55 / 24.41 | 24.17 / 23.59 / 24.81 / 24.10 | -0.6 %, 2 of 4 |
+  | A 320x512 | 23.95 / 25.67 / 25.87 / 24.84 | 23.98 / 25.14 / 25.96 / 25.20 | -0.4 %, 2 of 4 |
+  | A 320x512, again | 23.99 / 24.22 / 24.67 / 24.85 | 24.06 / 24.40 / 24.57 / 23.91 | -0.9 %, 2 of 4 |
+  | B 320x512, this branch's build | 11.95 / 12.08 / 12.52 | 11.93 / 11.72 / 12.41 | -1.2 %, 3 of 3 |
+  | B 576x1024, this branch's build | 40.22 / 39.79 / 40.04 | 38.68 / 39.54 / 38.94 | -2.7 %, 3 of 3 |
+
+  - The gain is the fused feed-forwards': 8-25 % faster at every field (B at 576x1024 6.07-6.41
+    -> 5.23-5.76 ms, at 320x512 1.91-2.08 -> 1.44-1.79). The window blocks read 10 % faster at
+    B's 320x512 in the first set (2.67 -> 2.39) and level in the last (2.35-2.50 against
+    2.33-2.43), and level at 448x768 (4.86-4.94 against 4.88-5.00) and with A: no gain of their
+    own is shown.
+  - So B's network 1-4 % faster at 576x1024 and 320x512, about 0.15-0.5 ms at 1280x720 and 0.4;
+    nothing seen at 1920x1080's field (448x768) or with A. Never slower by the median.
+- **Checked:** MSVC `build_win.bat` with no warning; MinGW CMake (its 198 warnings as at 0.0.7,
+  none in `libxmx.c`) and CTest 72/72; `run_tests.py --only cpu,gpu` 66/71, the five failing as on
+  `newnr` (Unix socket paths and Linux-built fixtures).
+- **Not run:** Linux, so whether the probe passes on Mesa and the speed there; an A-series card or
+  a B580 (the same driver, where the probe decides).
+
+**Next on Linux:** `make test` in both memory modes and CTest; then on Mesa the probe's answer,
+and a timing with `XMX_WINDOW_IN_REGS=1 XMX_FFN_IN_REGS=1` (and `XMX_WINDOW_BITS16=1`) against
+the default, rounds alternating; on by default there too if it is faster. **Next on Windows:**
+nothing for this.
 
 ## The setup window no longer stops at a registered Python with no path (#55) (2026-11-30, branch `newnr`)
 
