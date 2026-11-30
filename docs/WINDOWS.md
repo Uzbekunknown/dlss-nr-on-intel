@@ -209,6 +209,13 @@ Rebuild both
 in the checkout named by the game's `NR_ROOT`; changing another checkout does not update
 an already running daemon or a separate MSVC build.
 
+Since 2026-12-01 the window blocks and the fused feed-forwards hand their matrix steps on through
+registers instead of shared memory on the same driver, where a start-up probe finds that the
+driver keeps an accumulator's elements and an A operand's in one order; the same bytes either way,
+and B's network 1-4 % faster here. `XMX_WINDOW_IN_REGS`, `XMX_WINDOW_SLM_MODE`,
+`XMX_WINDOW_BITS16` and `XMX_FFN_IN_REGS` set them on any driver (`XMX_WINDOW_SLM_MODE` 0, 1 or 2:
+16, 12 or 8 KB of shared memory; the others 0 or 1).
+
 **Which GPU runs the network.** libxmx no longer takes the first Vulkan device the loader
 lists: it takes one with the cooperative-matrix shape the kernels are written for (float16
 8x16 by 16x16 into float32, Xe2's) and `VK_KHR_workgroup_memory_explicit_layout`, a discrete
