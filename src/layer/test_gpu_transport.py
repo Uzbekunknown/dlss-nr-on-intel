@@ -1024,5 +1024,252 @@ class ProcessLifetimeTests(unittest.TestCase):
                 process.close()
 
 
+class Handed:
+    """nr_pipe.HandedConnection's shape: the request's handle and the bytes C read of it."""
+
+    def __init__(self, handle, read=b"", timeout=None):
+        self.handle, self.read, self.timeout, self.replies = handle, read, timeout, []
+
+    def sendall(self, raw):
+        self.replies.append(T.REPLY.unpack(raw))
+
+
+class SteadyFrameTests(TransportCase):
+    """The steady frames libxmx answers off the pipe (`serve_c`, 2026-11-28): what arms them, what
+    `xmx_serve` hands back and how the transport finishes it. libxmx's own loop is a fake here; its
+    frames are checked against Python's byte for byte on the GPU, outside these tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.images.joins = True
+        self.images.last = {"network_ms": 3.5, "in_c": True}
+        self.tables, self.states, self.resumed = [], [], []
+        self.images.serve_table = lambda s, live: self.tables.append(live) or True
+        self.images.serve_state = lambda s, answered: self.states.append((s.parity, answered))
+        self.images.resume_c = self.resume_c
+        self.runtime = self.transport.backend.runtime
+        self.runtime.serve_layout_ok = lambda: True
+        self.server = SimpleNamespace(_handles=[7], path=r"\\.\pipe\nr-test", backlog=4, buffer_size=1 << 20)
+        self.live = SimpleNamespace(path=None, live_path=None)
+        for p in (patch.object(T, "_stdout_handle", return_value=1), patch.object(T, "SERVE_IN_C", True),
+                  patch.object(T, "WINDOWS", True),
+                  patch.dict(sys.modules, {"nr_pipe": SimpleNamespace(HandedConnection=Handed)})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.request(packet())
+        self.session().process.handle = 77
+        self.request(packet(T.FRAME))
+
+    def session(self):
+        return self.transport.contexts[(42, packet()["session"])]
+
+    def resume_c(self, raw, width, height, fmt, live, output, own, s, failed):
+        self.resumed.append((s.result.status, failed))
+        own.acquired, own.released = s.result.stage >= 1, s.result.stage >= 2
+        if failed:
+            raise RuntimeError("xmx_frame_run: controlled failure")
+        return output
+
+    def serving(self, reason, served=3, got=144, stage=2, status=0):
+        def serve(s):
+            self.served_request = bytes(s.request)
+            s.reason, s.served, s.got, s.connection, s.listening = reason, served, got, 55, 8
+            s.result.stage, s.result.status = stage, status
+            return reason
+        self.runtime.serve = serve
+
+    def test_a_frame_in_c_arms_the_steady_frames_with_its_own_bytes(self):
+        p = packet(T.FRAME)
+        self.assertEqual(self.transport.armed["request"],
+                         T.struct.pack("<4I", T.MAGIC, p["width"], p["height"], p["format"]) + encoded(p))
+        armed = self.transport.armed["request"]
+        self.serving(0)
+        connection, resume = self.transport.serve_c(self.server, self.live, ("head ", "middle "), 2.0)
+        self.assertIsNone(resume)
+        self.assertEqual((connection.handle, connection.timeout), (55, 2.0))
+        self.assertEqual(self.served_request, armed)
+        self.assertEqual(self.server._handles, [8])     # the instance C left listening is the daemon's again
+        self.assertEqual(self.states, [(0, True)])
+        self.assertIsNone(self.transport.armed)         # until the daemon answers a C frame again
+
+    def test_nothing_arms_them_but_a_frame_in_c(self):
+        self.request(packet())                           # a HELLO
+        self.assertIsNone(self.transport.serve_c(self.server, self.live, ("h", "m"), None))
+        self.images.last = {"network_ms": 3.5}           # a frame Python ran
+        self.request(packet(T.FRAME))
+        self.assertIsNone(self.transport.serve_c(self.server, self.live, ("h", "m"), None))
+
+    def test_settings_written_lately_leave_the_frames_to_python(self):
+        live = SimpleNamespace(path="settings.json", stamp=10, stamp_settled=False, live_path=None)
+        self.assertIsNone(self.transport.serve_c(self.server, live, ("h", "m"), None))
+        self.assertEqual(self.tables, [])
+        self.assertEqual(self.server._handles, [7])
+
+    def test_a_frame_handed_back_is_finished_as_handle_finishes_one(self):
+        context = self.session()
+        self.serving(1, stage=1, status=3)
+        connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.events.clear()
+        width, height, fmt, metrics = resume()
+        self.assertEqual((width, height, fmt), (1280, 720, 44))
+        self.assertEqual(self.resumed, [(3, False)])
+        self.assertIn(("release", context.input.id, context.output.id, context.done), self.events)
+        self.assertEqual(connection.replies[-1][0], 0)
+        self.assertTrue(metrics["in_c"])
+        self.assertIsNotNone(self.transport.armed)       # a frame finished in C arms them again
+
+    def test_a_frame_whose_call_failed_releases_what_it_took_and_fails(self):
+        context = self.session()
+        self.serving(3, stage=1)
+        connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        with self.assertRaisesRegex(RuntimeError, "controlled failure"):
+            resume()
+        self.assertEqual(self.resumed, [(0, True)])
+        self.assertIn(("release", context.input.id, context.output.id, context.done), self.events)
+        self.assertEqual(connection.replies[-1][0], 2)
+        self.assertFalse(context.usable)
+
+    def test_a_lost_reply_ends_the_session(self):
+        context = self.session()
+        self.serving(2)
+        _connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.assertEqual(self.states, [(0, True)])
+        with self.assertRaises(OSError):
+            resume()
+        self.assertFalse(context.usable)
+
+    def other_session(self, handle=88):
+        process = self.process(43)
+        process.handle = handle
+        context = SimpleNamespace(process=process, closed=False)
+        context.close = lambda: setattr(context, "closed", True)
+        self.transport.contexts[(43, 7)] = context
+        return context
+
+    def calls_of(self, *turns):
+        """`xmx_serve` returning each turn's (reason, served, got, connection) in order; the `others`
+        it was given, per call."""
+        calls = []
+
+        def serve(s):
+            calls.append(list(s.others))
+            turn = turns[len(calls) - 1]
+            if callable(turn):
+                turn = turn()
+            s.reason, s.served, s.got, s.connection = turn
+            s.listening = 8 + len(calls)
+            return s.reason
+        self.runtime.serve = serve
+        return calls
+
+    def test_another_session_ending_is_cleaned_up_between_frames_and_c_goes_on(self):
+        other = self.other_session()
+
+        def ended():
+            other.process.dead = True
+            return 4, 5, 0, None
+        calls = self.calls_of(ended, (0, 2, 144, 55))
+        connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.assertEqual(calls, [[88, None], [None, None]])   # watched, then gone
+        self.assertTrue(other.closed)
+        self.assertNotIn((43, 7), self.transport.contexts)
+        self.assertIsNone(resume)
+        self.assertEqual(connection.handle, 55)
+        self.assertEqual(self.states, [(0, True)])               # one hand-over of the history, at the end
+        self.assertEqual(self.server._handles, [10])
+        self.assertEqual(self.tables, [self.live])               # the table is not filled again
+
+    def test_a_handle_that_ends_nothing_is_not_watched_again(self):
+        self.other_session()
+        calls = self.calls_of((4, 0, 0, None), (0, 1, 144, 55))
+        self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.assertEqual(calls, [[88, None], [None, None]])
+        self.assertIn((43, 7), self.transport.contexts)
+
+    def test_the_sessions_own_end_leaves_the_pipe_to_the_daemon(self):
+        context = self.session()
+
+        def ended():
+            context.process.dead = True
+            return 4, 3, 0, None
+        self.calls_of(ended)
+        self.assertIsNone(self.transport.serve_c(self.server, self.live, ("h", "m"), None))
+        self.assertEqual(self.server._handles, [9])
+        self.assertEqual(self.states, [(0, True)])
+
+
+class D3D12SteadyFrameTests(TransportCase):
+    """A D3D12 client's steady frames in C (protocol 3, 2026-11-29): armed by its FRAME that ran in C;
+    C gets the fence as the daemon moved it and gives it back; a frame it waited for and handed back
+    is finished from its own packet, with no second wait."""
+
+    def setUp(self):
+        super().setUp()
+        self.images.joins = True
+        self.images.last = {"network_ms": 3.5, "in_c": True}
+        self.images.serve_table = lambda s, live: True
+        self.states = []
+        self.images.serve_state = lambda s, answered: self.states.append(answered)
+        self.images.resume_c = self.resume_c
+        self.runtime = self.transport.backend.runtime
+        self.runtime.serve_layout_ok = lambda: True
+        self.server = SimpleNamespace(_handles=[7], path=r"\\.\pipe\nr-test", backlog=4, buffer_size=1 << 20)
+        self.live = SimpleNamespace(path=None, live_path=None)
+        for p in (patch.object(T, "_stdout_handle", return_value=1), patch.object(T, "SERVE_IN_C", True),
+                  patch.object(T, "WINDOWS", True),
+                  patch.dict(sys.modules, {"nr_pipe": SimpleNamespace(HandedConnection=Handed)})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.request(d3d12_packet())
+        self.context = self.transport.contexts[(42, packet()["session"])]
+        self.context.process.handle = 77
+        self.request(d3d12_packet(T.FRAME, 5))
+
+    def resume_c(self, raw, width, height, fmt, live, output, own, s, failed):
+        own.acquired, own.released = s.result.stage >= 1, s.result.stage >= 2
+        return output
+
+    def test_a_frame_in_c_arms_them_and_c_moves_the_fence(self):
+        armed = self.transport.armed
+        self.assertTrue(armed["d3d12"])
+        self.assertEqual(armed["request"][16:], encoded(d3d12_packet(T.FRAME, 5)))
+        seen = {}
+
+        def serve(s):
+            seen.update(d3d12=s.d3d12, value=s.value, answered=s.answered, resets=s.resets,
+                        motion=s.motion_session)
+            s.value, s.answered = 12, 11          # three frames answered in C
+            s.reason, s.served, s.got, s.connection, s.listening = 0, 3, 144, 55, 8
+            return 0
+        self.runtime.serve = serve
+        connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.assertEqual(seen, {"d3d12": 1, "value": 6, "answered": 5, "resets": int(T.GAME_RESETS),
+                                "motion": 0})
+        self.assertIsNone(resume)
+        self.assertEqual((self.context.value, self.context.answered), (12, 11))
+        self.assertEqual(self.states, [True])
+
+    def test_a_frame_handed_back_is_finished_from_its_own_packet_without_a_second_wait(self):
+        request = T.struct.pack("<4I", T.MAGIC, 1280, 720, 44) + encoded(d3d12_packet(T.FRAME, 9))
+
+        def serve(s):
+            s.value, s.answered = 8, 7             # one frame answered, then this one handed back
+            ctypes.memmove(s.bytes, request, 144)
+            s.reason, s.served, s.got, s.connection, s.listening = 1, 1, 144, 55, 8
+            s.result.stage, s.result.status = 1, 3
+            return 1
+        self.runtime.serve = serve
+        connection, resume = self.transport.serve_c(self.server, self.live, ("h", "m"), None)
+        self.events.clear()
+        width, height, fmt, metrics = resume()
+        self.assertNotIn("wait", [e[0] for e in self.events])
+        released = [e for e in self.events if e[0] == "release_at"]
+        self.assertEqual(released, [("release_at", 1, 2, 1, 10, 1280 * 720 * 4,
+                                     T.STAMP.pack(T.STAMP_MAGIC, 9, 0, 0), T.STAMP.size)])
+        self.assertEqual((self.context.value, self.context.answered), (10, 9))
+        self.assertEqual(connection.replies[-1][0], 0)
+        self.assertEqual(self.transport.armed["request"], request)   # armed again by its own bytes
+
+
 if __name__ == "__main__":
     unittest.main()

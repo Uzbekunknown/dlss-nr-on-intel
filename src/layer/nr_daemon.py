@@ -1046,11 +1046,17 @@ def serve(server, backend, args):
         print("keeping NumPy's large blocks from frame to frame (NR_KEEP_BLOCKS=0 to stop)",
               flush=True)
     while True:
-        connection, _ = server.accept()
+        # A game's steady frames are answered in C until a request is the daemon's own; that one,
+        # with what C read of it, comes back here (GPUSharedTransport.serve_c).
+        handed = steady_frames(server, args)
+        connection, resume = handed if handed else (server.accept()[0], None)
         try:
             connection.settimeout(args.timeout)
-            backend = refresh_model(args, backend)
-            process_connection(connection, backend, args)
+            if resume is not None:
+                gpu_frame_done(args, *resume())
+            else:
+                backend = refresh_model(args, backend)
+                process_connection(connection, backend, args)
         except DeviceLost as error:
             print(DEVICE_LOST.format(error=error), flush=True)
             raise SystemExit(1) from error
@@ -1076,6 +1082,7 @@ def process_connection(connection, backend, args):
         raise ValueError("GPU-only: legacy host frame rejected before pixel payload")
     shared = getattr(args, "gpu_transport", None)
     if shared is not None:
+        shared.armed = None   # only the GPU frame this request may be arms the steady frames again
         shared.cleanup_stale()
     if magic == MAGIC_GPU:
         import nr_gpu_transport
@@ -1090,17 +1097,36 @@ def process_connection(connection, backend, args):
             transport.reset_history()
         metrics = transport.handle(connection, width, height, vk_format, receive, args.live,
                                    diagnostic=bool(args.dump or args.meter))
-        if metrics:
-            args.history = History()
-            args.image_transport = "gpu-shared"
-            mode = {"fence": "gpu-shared-fence", "d3d12": "gpu-shared-d3d12"}.get(metrics.get("sync"),
-                                                                                 "gpu-shared")
-            print_gpu_frame(width, height, vk_format, args.live, metrics, mode)
+        gpu_frame_done(args, width, height, vk_format, metrics)
         return
     if magic not in (MAGIC, MAGIC_MASKED, MAGIC_MOTION):
         raise ValueError(f"bad magic {magic:#x}")
     return process(connection, backend, args, width, height, vk_format,
                    masked=magic == MAGIC_MASKED, moving=magic == MAGIC_MOTION)
+
+
+def steady_frames(server, args):
+    """The requests libxmx answers itself between the daemon's own (`GPUSharedTransport.serve_c`):
+    None where it has none to answer, and otherwise the request it hands back, as (connection,
+    resume): `resume` finishes a frame it began, or is None for a request taken from its start."""
+    serve_c = getattr(getattr(args, "gpu_transport", None), "serve_c", None)
+    if serve_c is None or os.name != "nt":
+        return None
+    return serve_c(server, args.live, getattr(args, "gpu_line", None), args.timeout)
+
+
+def gpu_frame_done(args, width, height, vk_format, metrics):
+    """After a GPU request: the frame's line, and the parts of it the steady frames after it print
+    from C (`gpu_line`); nothing where the request answered no frame."""
+    args.gpu_line = None
+    if not metrics:
+        return
+    args.history = History()
+    args.image_transport = "gpu-shared"
+    mode = {"fence": "gpu-shared-fence", "d3d12": "gpu-shared-d3d12"}.get(metrics.get("sync"),
+                                                                         "gpu-shared")
+    print_gpu_frame(width, height, vk_format, args.live, metrics, mode)
+    args.gpu_line = gpu_line(width, height, vk_format, args.live, metrics, mode)
 
 
 def gpu_image_wanted(backend):
@@ -1685,6 +1711,19 @@ def print_gpu_frame(width, height, vk_format, live, metrics, transport):
           # ... and run from the acquire to the release in libxmx (gpu_image_pipeline.FRAME_IN_C).
           f"{' c' if metrics.get('in_c') else ''}",
           flush=True)
+
+
+def gpu_line(width, height, vk_format, live, metrics, transport):
+    """`print_gpu_frame`'s line for a C frame in two parts around its numbers, for the steady frames
+    libxmx answers and logs itself (`xmx_serve`), whose lines are this one with their own numbers.
+    None for a frame of another kind, which arms no steady frames. A D3D12 client's frames along its
+    motion are such frames too since 2026-11-29: C writes `history=moved`, ` game-reset` and
+    ` cut-over` as this line does."""
+    if not metrics.get("in_c") or metrics.get("change") is not None:
+        return None
+    nw, nh = metrics["network"]
+    return (f"{width}x{height} {FORMATS[vk_format][1]} in ",
+            f"network {nw}x{nh} scale {live.render_scale:g} transport={transport} image prep=")
 
 
 def _end_with_game_posix(pid):

@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
+import sys
 import time
 
 import xmxres as X
@@ -41,6 +42,38 @@ D3D12_WAIT_NS = 10_000_000_000
 # 2026-11-15), where its client gives it (`tells_resets`); NR_DX12_CUT_TEST=1 decides by the cut
 # test alone, as before, to compare. GPUImagePipeline.process_device(game_reset=).
 GAME_RESETS = os.environ.get("NR_DX12_CUT_TEST", "0") != "1"
+# The steady frames answered off the pipe in C (2026-11-28, `serve_c`): a Vulkan client's FRAME
+# that ran in C, repeated byte for byte, is answered by libxmx's `xmx_serve` with no Python on its
+# path, its log line the same; a D3D12 client's too since 2026-11-29, each with its own fence value,
+# motion and word on resets. NR_SERVE_C=0 leaves every request to the daemon's Python. The daemon's
+# work between requests, another session's clean-up when its process ends, comes back between two
+# frames with nothing read, and C goes on (2026-11-29).
+SERVE_IN_C = os.environ.get("NR_SERVE_C", "1") != "0"
+SERVE_TRACE = os.environ.get("NR_SERVE_C_TRACE") == "1"   # a line each time the steady frames end
+WINDOWS = os.name == "nt"   # the named pipe xmx_serve takes is Windows' own
+
+
+def _settled_stamps(live):
+    """The settings' two files as the daemon last read them, for `xmx_serve` to see a change by:
+    [(path or None, st_mtime_ns or -1 for none)]; None while either was written too lately for its
+    stamp alone to say it is unchanged (`nr_daemon.Settings._read_json` reads those every frame)."""
+    out = []
+    for path, attr in ((getattr(live, "path", None), "stamp"), (getattr(live, "live_path", None), "live_stamp")):
+        stamp = getattr(live, attr, None) if path else None
+        if stamp is not None and not getattr(live, attr + "_settled", False):
+            return None
+        out.append((str(path) if path else None, -1 if stamp is None else int(stamp)))
+    return out
+
+
+def _stdout_handle():
+    """The OS handle of the daemon's standard output, where `xmx_serve` writes its log lines; None
+    where there is none (a test's captured output), and then the frames stay Python's."""
+    try:
+        import msvcrt
+        return msvcrt.get_osfhandle(sys.stdout.fileno())
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
 
 
 def peer_pid(connection):
@@ -329,6 +362,7 @@ class GPUSharedTransport:
         self.active = None
         self.last = {}
         self.fallback_reason = None
+        self.armed = None   # the request whose repeats xmx_serve answers (serve_c)
 
     def rebind_backend(self, backend):
         """Follow a model swap, keeping the imports the game established.
@@ -361,6 +395,7 @@ class GPUSharedTransport:
         if self.images is not None:
             self.images.reset_history()
         self.active = None
+        self.armed = None
 
     def cleanup_stale(self):
         """Reap only clients whose retained authenticated process has exited.
@@ -385,7 +420,9 @@ class GPUSharedTransport:
         return None
 
     def handle(self, connection, width, height, fmt, read, live, *, diagnostic=False):
-        p = unpack_packet(read(connection, PACKET.size), width, height, fmt)
+        self.armed = None
+        raw = read(connection, PACKET.size)
+        p = unpack_packet(raw, width, height, fmt)
         if p["version"] == D3D12 and shrunk(p):
             live = _AtScaleOne(live)
         key = (p["pid"], p["session"])
@@ -479,8 +516,18 @@ class GPUSharedTransport:
             self.reset_history()
             self.active = key
         started = time.perf_counter()
+        request = struct.pack("<4I", MAGIC, width, height, fmt) + bytes(raw)
         if p["version"] == D3D12:
-            return self._frame_d3d12(connection, context, p, width, height, fmt, live, started)
+            return self._frame_d3d12(connection, context, p, width, height, fmt, live, started, request)
+        return self._frame_vulkan(connection, context, p, key, request, started,
+                                  lambda own, direct: self.images.process_device(
+                                      context.input, width, height, fmt, live, output=direct, own=own))
+
+    def _frame_vulkan(self, connection, context, p, key, request, started, run):
+        """A Vulkan client's FRAME from its hand-over to its reply; `run(own, direct)` is the frame
+        itself, the pipeline's `process_device`, or `resume_c` for one `xmx_serve` handed back. A
+        frame that ran in C arms the steady frames after it (`serve_c`)."""
+        width, height = p["width"], p["height"]
         acquired = False
         direct = _direct(context, p, width, height)
         # The acquire into the frame's first submission and the release into its last, where the
@@ -493,8 +540,7 @@ class GPUSharedTransport:
                 if self.lib.xmx_external_acquire(context.input.id, context.output.id, context.ready):
                     raise X.failure(self.lib, "GPU input ownership acquire")
                 acquired = True
-            result = self.images.process_device(context.input, width, height, fmt, live,
-                                                output=direct, own=own)
+            result = run(own, direct)
             if own is not None:
                 acquired = own.acquired and not own.released
             if own is None or not own.released:
@@ -508,6 +554,8 @@ class GPUSharedTransport:
             self.last = {**self.images.last, "total_seconds": time.perf_counter() - started,
                          "sync": "fence" if p["version"] == 2 else "semaphore"}
             self._reply(connection, p, 0, network_us(self.last))
+            if self.last.get("in_c") and own is not None:
+                self.armed = {"key": key, "request": request, "p": p, "sync": self.last["sync"]}
             return self.last
         except Exception:
             context.usable = False
@@ -523,6 +571,146 @@ class GPUSharedTransport:
                 raise
             self._failure_reply(connection, p)
             raise
+
+    # -- the steady frames off the pipe in C (2026-11-28) ------------------------------------------
+
+    def serve_c(self, server, live, line, timeout):
+        """Answer the steady frames in C (`xmx_serve`) until a request is the daemon's.
+
+        Armed by the request `handle` answered last: a client's FRAME that ran in C
+        (`GPUImagePipeline._frame_in_c`), and every request of the same 144 bytes after it asks for
+        the same frame again; a D3D12 client's but for its fence value, motion and word on resets. `line`: the two parts of the daemon's log line around its numbers
+        (`nr_daemon.gpu_line`). Returns None when not armed, and otherwise (connection, resume): the
+        daemon's request, with what C read of it put back in front (`nr_pipe.HandedConnection`), and,
+        for a frame C began and handed back, a function that finishes it as `handle` would and
+        returns (width, height, format, metrics); None for a request the daemon takes from its start.
+        """
+        armed, self.armed = self.armed, None
+        if (armed is None or not SERVE_IN_C or not WINDOWS or self.images is None or line is None
+                or not self.backend.runtime.serve_layout_ok()):
+            return self._not_served("not armed" if armed is None else "no line" if line is None else "off")
+        context = self.contexts.get(armed["key"])
+        handles = getattr(server, "_handles", None)
+        # One listening instance, as the daemon makes them: a client queued on a second would wait.
+        if (context is None or not context.usable or self.active != armed["key"] or handles is None
+                or len(handles) > 1):
+            return self._not_served("the session or the pipe")
+        stamps = _settled_stamps(live)
+        log = _stdout_handle()
+        if stamps is None or log is None:
+            return self._not_served("settings written lately" if stamps is None else "no standard output")
+        s = X.ServeArgs()
+        if not self.images.serve_table(s, live):
+            return self._not_served("no C frame to repeat")
+        self._not_served(None)
+        p = armed["p"]
+        ctypes.memmove(s.request, armed["request"], 144)
+        s.pid, s.process = p["pid"], context.process.handle
+        d3d12 = bool(armed.get("d3d12"))
+        if d3d12:
+            # Protocol 3: C waits for each frame's fence value and moves the fence on as
+            # `_frame_d3d12` does; the fence and the frame answered last come back after.
+            s.d3d12, s.motion_session, s.resets = 1, int(bool(context.motion)), int(GAME_RESETS)
+            s.value, s.answered = context.value, context.answered
+        # The wide strings stay alive in `keep` while C reads them.
+        keep = [ctypes.create_unicode_buffer(str(server.path))]
+        s.name = ctypes.addressof(keep[0])
+        for i, (path, stamp) in enumerate(stamps):
+            if path:
+                keep.append(ctypes.create_unicode_buffer(path))
+                s.settings[i], s.stamps[i] = ctypes.addressof(keep[-1]), stamp
+        s.backlog, s.buffer_size = server.backlog, server.buffer_size
+        s.log = log
+        s.head, s.middle, s.newline = line[0].encode()[:127], line[1].encode()[:191], b"\n"
+        s.listening = handles.pop(0) if handles else None
+        sys.stdout.flush()
+        served, ignored = 0, set()
+        try:
+            while True:
+                self._watch_others(s, armed["key"], ignored)
+                reason = self.backend.runtime.serve(s)
+                served += s.served
+                if reason != 4:
+                    break
+                # Between two frames, nothing read: another session's process ended. Its clean-up,
+                # then C again with the same state; a handle that ends nothing is not watched again.
+                before = set(self.contexts)
+                self.cleanup_stale()
+                if set(self.contexts) == before:
+                    ignored.update(h for h in s.others if h)
+                if SERVE_TRACE:
+                    print(f"steady frames in C: {served} answered, another session cleaned up between "
+                          "frames", flush=True)
+                if d3d12:
+                    context.value, context.answered = s.value, s.answered
+                context = self.contexts.get(armed["key"])
+                if context is None or not context.usable or self.active != armed["key"]:
+                    self.images.serve_state(s, served > 0)
+                    if served:
+                        self.last = {**self.images.last, "total_seconds": s.last_total_ms / 1000.0,
+                                     "sync": armed["sync"]}
+                    return self._not_served("the session ended")
+        finally:
+            if s.listening:
+                handles.insert(0, int(s.listening))
+            del keep
+        s.served = served
+        if SERVE_TRACE:
+            why = ("a request for the daemon", "a frame handed back", "a reply lost", "a frame failed")[reason]
+            print(f"steady frames in C: {s.served} answered, then {why} ({s.got} bytes read)", flush=True)
+        if d3d12:
+            context.value, context.answered = s.value, s.answered
+        answered = s.served > 0 and reason in (0, 2)
+        self.images.serve_state(s, answered)
+        if answered:
+            self.last = {**self.images.last, "total_seconds": s.last_total_ms / 1000.0, "sync": armed["sync"]}
+        import nr_pipe
+        connection = nr_pipe.HandedConnection(s.connection, bytes(s.bytes[:s.got]), timeout)
+        if reason == 0:
+            return connection, None
+        if reason == 2:
+            return connection, lambda: self._lost_reply(context, s.error)
+        return connection, lambda: self._resume(connection, context, armed, live, s, failed=reason == 3)
+
+    def _watch_others(self, s, key, ignored):
+        """`xmx_serve_args.others`: the processes of the sessions beside `key`, which C watches between
+        frames so that `cleanup_stale` runs when one ends (there are two sessions at most)."""
+        handles = [c.process.handle for k, c in self.contexts.items()
+                   if k != key and getattr(c.process, "handle", None) and c.process.handle not in ignored][:2]
+        for i in range(2):
+            s.others[i] = handles[i] if i < len(handles) else None
+
+    def _not_served(self, why):
+        """With NR_SERVE_C_TRACE=1, why the steady frames are not answered in C, once each time it changes."""
+        if SERVE_TRACE and why != getattr(self, "_why", None):
+            self._why = why
+            if why:
+                print(f"steady frames in C: not now, {why}", flush=True)
+        return None
+
+    def _resume(self, connection, context, armed, live, s, *, failed):
+        """A frame `xmx_serve` began and handed back (the bars moved, the head not finite, the cut's
+        float64 sum, or its own call failed): finished as `handle` finishes a FRAME."""
+        p = armed["p"]
+        width, height, fmt = p["width"], p["height"], p["format"]
+        run = (lambda own, direct: self.images.resume_c(context.input, width, height, fmt, live, direct, own, s,
+                                                        failed))
+        if armed.get("d3d12"):
+            # This frame's own packet (its fence value, motion and word), which C read and waited for.
+            request = bytes(s.bytes[:144])
+            q = unpack_packet(request[16:], width, height, fmt)
+            metrics = self._frame_d3d12(connection, context, q, width, height, fmt, live, time.perf_counter(),
+                                        request, resume=run)
+        else:
+            metrics = self._frame_vulkan(connection, context, p, armed["key"], armed["request"],
+                                         time.perf_counter(), run)
+        return width, height, fmt, metrics
+
+    def _lost_reply(self, context, error):
+        """`xmx_serve` answered a frame and could not write the reply: as `handle` when its reply fails."""
+        context.usable = False
+        self.reset_history()
+        raise OSError(error, "WriteFile")
 
     def _reached(self, context, value):
         """Wait for the client's queue to reach V; a session whose client never gets there ends."""
@@ -548,10 +736,15 @@ class GPUSharedTransport:
             self._failure_reply(connection, p)
             raise
 
-    def _frame_d3d12(self, connection, context, p, width, height, fmt, live, started):
+    def _frame_d3d12(self, connection, context, p, width, height, fmt, live, started, request=None,
+                     resume=None):
+        """A D3D12 client's FRAME from the wait for its fence value V to its reply. `resume(own, direct)`:
+        a frame `xmx_serve` waited for and began, finished here (`resume_c`). A frame that ran in C
+        arms the steady frames after it (`serve_c`), as a Vulkan client's does."""
         value, reached, acquired, own = p["done_sem"], False, False, None
         try:
-            self._reached(context, value)
+            if resume is None:
+                self._reached(context, value)
             reached = True
             direct = _direct(context, p, width, height)
             stamp = STAMP.pack(STAMP_MAGIC, value & 0xffffffff, value >> 32, 0)
@@ -571,9 +764,12 @@ class GPUSharedTransport:
                       if context.motion and before and before == context.answered else None)
             # The game's own word on its resets, where its client gives it (GAME_RESETS).
             word = reset_at(p) if GAME_RESETS and tells_resets(p) else None
-            result = self.images.process_device(context.input, width, height, fmt, live, motion=motion,
-                                                output=direct, game_reset=word,
-                                                motion_session=bool(context.motion), own=own)
+            if resume is not None:
+                result = resume(own, direct)
+            else:
+                result = self.images.process_device(context.input, width, height, fmt, live, motion=motion,
+                                                    output=direct, game_reset=word,
+                                                    motion_session=bool(context.motion), own=own)
             if own is not None:
                 acquired = own.acquired and not own.released
             if own is None or not own.released:
@@ -587,6 +783,9 @@ class GPUSharedTransport:
             self.last = {**self.images.last, "total_seconds": time.perf_counter() - started,
                          "sync": "d3d12", "game_reset": reset_at(p), "shrunk": shrunk(p)}
             self._reply(connection, p, 0, network_us(self.last))
+            if self.last.get("in_c") and own is not None and request is not None:
+                self.armed = {"key": (p["pid"], p["session"]), "request": request, "p": p, "sync": "d3d12",
+                              "d3d12": True}
             return self.last
         except Exception:
             context.usable = False

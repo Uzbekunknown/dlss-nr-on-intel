@@ -134,6 +134,7 @@ class GPUImagePipeline:
         self.last = {}
         self.frame = None
         self._fg = None        # the image passes captured for the C frame (_FrameGraphs)
+        self._c_last = None    # the C frame just answered, which xmx_serve's frames repeat (serve_table)
         self.frame_in_c = FRAME_IN_C
         self._closed = False
 
@@ -166,6 +167,7 @@ class GPUImagePipeline:
 
     def _clear(self):
         # The captured passes hold the buffers' addresses: they go first.
+        self._c_last = None
         if self._fg is not None: self._fg.free(); self._fg = None
         if self.prep is not None: self.prep.close()
         if self.compose is not None: self.compose.close()
@@ -181,6 +183,7 @@ class GPUImagePipeline:
         """Drop the temporal link when transport/fallback stops using this image path."""
         self.history_key = None
         self.history_frames = 0
+        self._c_last = None
 
     def _configure(self, width, height, fmt, crop, live):
         top,bottom,left,right=crop
@@ -254,6 +257,7 @@ class GPUImagePipeline:
         the caller releases them after, as before. The transport gives one only with an output to
         compose into, since its copy into the shared output would come after the release."""
         reason=self.supported(width,height,fmt,live)
+        self._c_last=None
         if reason: raise ValueError(reason)
         # Motion in a session that said none: float32 from here, the history starting over
         # (the history's key changes), rather than a follow reading a last frame never decoded.
@@ -267,20 +271,24 @@ class GPUImagePipeline:
 
     # -- the frame in C ----------------------------------------------------------------------
 
-    def _frame_graphs(self, raw, output, width, height, iw, ih, aw, ah, live):
+    def _frame_graphs(self, raw, output, width, height, iw, ih, aw, ah, live, follower=None):
         """The captured passes for the settings in force, started afresh when anything they hold
         changes: the pipeline's own buffers (`_clear` frees them first), the shared buffers, the
-        profile, the composition's flags, the bars' bounds and the stats' scratch."""
+        profile, the composition's flags, the bars' bounds and the stats' scratch; in a session with
+        motion, the follower and its cut test's scratch too."""
         # The stats' scratch the captured passes read and write, made now at its final size: a
         # later, larger one would move under them. Their ids are in the key besides.
         channels=4 if self.rt.compact_head else 16
         counts={"cut":-(-iw*ih*3//1024),"change":-(-aw*ah*3//1024),
                 "head":-(-self.geometry.network_width*self.geometry.network_height*channels//1024)}
+        if follower is not None:
+            counts.update(follow_share=-(-iw*ih//1024),follow_apart=-(-iw*ih*3//1024))
         for slot,count in counts.items(): self.stats._reduction_storage(count,slot)
         self.stats._storage(max(8,width+height,counts["cut"],counts["change"]))
         objects=(raw,output,self.frame,self.frame.input_buffer(),self.frame.head_buffer(),self.stats.output,
-                 *(b for slot in ("cut","change","head") for b in self.stats.slots[slot]),
-                 self.compose,self.prep,self.decode,self.inner_decode,self.history_resize)
+                 *(b for slot in counts for b in self.stats.slots[slot]),
+                 self.compose,self.prep,self.decode,self.inner_decode,self.history_resize,
+                 *((follower,*follower.buffers) if follower is not None else ()))
         key=(self.key,live.profile,self._raw_mode,self.change_metric,live.temporal>0,
              self.compose.keep_neural,self.compose.has_grade,self.compose.detailed,self.stats.key,
              self.stats.bounds)
@@ -300,46 +308,126 @@ class GPUImagePipeline:
             self.rt.abort()
             raise
 
-    def _record_first(self, raw, width, height, iw, ih, cut):
+    def _record_first(self, raw, width, height, iw, ih, cut, motion=None):
+        """`motion`: a frame whose history follows it, as `_process_device`'s `follow`: the network's
+        last output resampled, both follow passes and the follower's cut test, where the cut was."""
         self.stats.record_region_check(raw,width,height)
         if not self._raw_mode or self.change_metric: self.decode.record(raw,self.active)
         self.inner_decode.record(raw,self.inner)
-        if cut: self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
+        if motion is not None:
+            follower=self.follower
+            self.history_resize.record(self.previous_neural,follower.resampled)
+            follower.record(motion,neural=self.previous_neural,previous=self.previous_active,active=self.active,
+                            previous_inner=self.previous_inner,inner=self.inner,active_pass=False)
+            follower.record_cut(self.stats,self.inner)
+        elif cut: self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
 
-    def _record_pre(self, raw, live, history):
+    def _record_pre(self, raw, live, history, follow=False):
+        """`follow`: the history the follower resampled along the motion in the first submission."""
         self.rt.rec_timestamp(0)
-        if history: self.history_resize.record(self.previous_neural,self.history_inner)
-        self.prep.record(raw,self.frame.input_buffer(),history=self.history_inner if history else None,
-                         **nr_frame.PROFILES[live.profile])
+        if history and not follow: self.history_resize.record(self.previous_neural,self.history_inner)
+        inner_history=(self.follower.inner if follow else self.history_inner) if history else None
+        self.prep.record(raw,self.frame.input_buffer(),history=inner_history,**nr_frame.PROFILES[live.profile])
         self.rt.rec_timestamp(1)
 
-    def _record_post(self, raw, output, width, height, aw, ah, live, history):
+    def _record_post(self, raw, output, width, height, aw, ah, live, history, motion=None):
+        """`motion`: a history kept along it, the composition reading the last output and frame
+        moved there itself (FOLLOW_IN_COMPOSE)."""
         raw_mode=self._raw_mode
         self.rt.rec_timestamp(2)
         head=self.frame.head_buffer()
         self.stats.record_nonfinite(head,self.geometry.network_width,self.geometry.network_height,
                                     4 if self.rt.compact_head else 16,slot="head")
-        self.compose.record(raw,head,history=self.previous_neural if history else None,
-                            previous=(self.previous_raw if raw_mode else self.previous_active) if history else None,
-                            target=output,composed=self.change_metric,previous_raw=raw_mode and history)
+        if history and motion is not None:
+            self.compose.record(raw,head,history=self.previous_neural,previous=self.previous_active,
+                                moved=(motion,STALE),target=output,composed=self.change_metric)
+        else:
+            self.compose.record(raw,head,history=self.previous_neural if history else None,
+                                previous=(self.previous_raw if raw_mode else self.previous_active) if history else None,
+                                target=output,composed=self.change_metric,previous_raw=raw_mode and history)
         if raw_mode and live.temporal>0: self.rt.copy(raw,self.previous_raw,width*height*4)
         if self.change_metric: self.stats.record_delta(self.compose.composed,self.active,aw,ah,slot="change")
         self.rt.rec_timestamp(3)
 
     def _frame_in_c(self, raw, width, height, fmt, live, output, game_reset, own, graph, configured, crop,
-                    started):
+                    started, motion=None):
         """A joined frame run by libxmx from the acquire to the release (`xmx_frame_run`), its image
-        passes captured (`_FrameGraphs`); this keeps the history's state as `_process_device` does."""
+        passes captured (`_FrameGraphs`); this keeps the history's state as `_process_device` does.
+        `motion`: the device address of the frame's offsets, which its history follows (2026-11-29)."""
+        a,counts=self._c_args(raw,width,height,live,output,game_reset,own,graph,configured,crop,motion)
+        res=X.FrameResult()
+        called=time.perf_counter()
+        try:
+            self.rt.frame_run(a,res)
+            if res.status==3: self._c_exact(a,res,live,motion)
+        finally:
+            own.acquired=own.acquired or res.stage>=1
+            own.released=own.released or res.stage>=2
+        return self._c_done(raw,width,height,fmt,live,output,game_reset,own,a,res,counts,configured,crop,
+                            started,called,motion)
+
+    def _c_exact(self, a, res, live, motion=None):
+        """Status 3: the cut test's compensated sum cannot decide, so its float64 sum does, as in
+        GPUImageStats, and the frame goes on from its second submission. With motion, the follower's
+        whole test as `_process_device` runs it, from the words the first submission wrote."""
+        game_reset=None if a.game_reset<0 else bool(a.game_reset)
+        if a.follow:
+            stats,follower=self.stats,self.follower
+
+            def reduction(slot,channels,threshold=None):
+                words=stats.slots[slot][1].download(np.uint32,3)
+                return stats._delta_value(words,follower.inner_width,follower.inner_height,channels,threshold,
+                                          stats.slots[slot][0])
+            # `_active_known` runs the active extent's pass with this frame's buffers if it must.
+            follower._active=(motion,self.previous_neural,self.previous_active,self.active,follower.full,
+                              follower.pixels,follower.known)
+            follower._active_done=False
+            cut=follower._cut(stats,live.cut_limit,lambda:reduction("follow_share",1),
+                              lambda threshold:reduction("follow_apart",3,threshold))
+            kept=(not game_reset and cut is not None and (cut<=live.cut_limit or game_reset is False))
+            exact=0.0 if cut is None else cut
+        else:
+            exact=self.stats._exact_delta(a.cut_elements,a.cut_count,self.stats.slots["cut"][0])
+            kept=(live.temporal>0 and self.history_frames>0 and exact<=live.cut_limit
+                  and game_reset is not True)
+        self.rt.frame_second(a,kept,res)
+        res.cut=exact
+
+    def _trade(self):
+        """This frame's buffers become the previous ones by trading places, as `_process_device`'s do:
+        the parity of the C frame's graphs."""
+        self.compose.neural,self.previous_neural=self.previous_neural,self.compose.neural
+        self.inner,self.previous_inner=self.previous_inner,self.inner
+        self.active,self.previous_active=self.previous_active,self.active
+
+    def _graphs_for(self, fg, raw, output, width, height, configured, live, parity, cut, motion):
+        """The first, pre and post graphs of a parity, a history behind the frame (`cut`) and a
+        motion its history follows (None: none), each captured where not yet."""
         ih,iw,ah,aw=configured
-        fg,counts=self._frame_graphs(raw,output,width,height,iw,ih,aw,ah,live)
-        parity,cut=fg.parity_of(),self.history_frames>0
-        first=fg.get(("first",parity,cut),
-                     lambda:self._capture(lambda:self._record_first(raw,width,height,iw,ih,cut)))
-        pre=[fg.get(("pre",parity,h),lambda h=h:self._capture(lambda:self._record_pre(raw,live,h)))
+        first=fg.get(("first",parity,cut,motion),
+                     lambda:self._capture(lambda:self._record_first(raw,width,height,iw,ih,cut,motion)))
+        follow=motion is not None
+        pre=[fg.get(("pre",parity,h,follow and h),
+                    lambda h=h:self._capture(lambda:self._record_pre(raw,live,h,follow and h)))
              for h in (False,True)]
-        post=[fg.get(("post",parity,h),
-                     lambda h=h:self._capture(lambda:self._record_post(raw,output,width,height,aw,ah,live,h)))
+        post=[fg.get(("post",parity,h,motion if h else None),
+                     lambda h=h:self._capture(lambda:self._record_post(raw,output,width,height,aw,ah,live,h,
+                                                                       motion if h else None)))
               for h in (False,True)]
+        return first,pre,post
+
+    def _c_args(self, raw, width, height, live, output, game_reset, own, graph, configured, crop=None,
+                motion=None):
+        """The C frame's FrameArgs, its graphs for this parity and history captured where not yet.
+        With `motion` and a history behind the frame, the history follows it (`_process_device`'s
+        `follow`), and the cut test is the follower's."""
+        ih,iw,ah,aw=configured
+        follower=self._follower(width,height,crop,ih,iw) if motion is not None else None
+        fg,counts=self._frame_graphs(raw,output,width,height,iw,ih,aw,ah,live,follower)
+        parity,cut=fg.parity_of(),self.history_frames>0
+        follow=motion is not None and live.temporal>0 and cut
+        first,pre,post=self._graphs_for(fg,raw,output,width,height,configured,live,parity,cut,
+                                        motion if follow else None)
         a=X.FrameArgs()
         a.first,a.net=first.id,graph.id
         a.pre[0],a.pre[1],a.post[0],a.post[1]=pre[0].id,pre[1].id,post[0].id,post[1].id
@@ -359,25 +447,23 @@ class GPUImagePipeline:
         a.temporal=1 if live.temporal>0 else 0
         a.history_frames=self.history_frames
         a.game_reset=-1 if game_reset is None else int(bool(game_reset))
-        res=X.FrameResult()
-        called=time.perf_counter()
-        try:
-            self.rt.frame_run(a,res)
-            if res.status==3:
-                # The cut test's compensated sum cannot decide: its float64 sum does, as in
-                # GPUImageStats, and the frame goes on from its second submission.
-                exact=self.stats._exact_delta(a.cut_elements,a.cut_count,self.stats.slots["cut"][0])
-                kept=(live.temporal>0 and self.history_frames>0 and exact<=live.cut_limit
-                      and game_reset is not True)
-                self.rt.frame_second(a,kept,res)
-                res.cut=exact
-        finally:
-            own.acquired=own.acquired or res.stage>=1
-            own.released=own.released or res.stage>=2
+        a.share=-1
+        if follow:
+            a.follow=1
+            a.cut,a.share=self.stats.slots["follow_apart"][1].id,self.stats.slots["follow_share"][1].id
+            a.cut_count,a.cut_elements=counts["follow_apart"],iw*ih*3
+            a.share_count,a.share_elements=counts["follow_share"],iw*ih
+        return a,counts
+
+    def _c_done(self, raw, width, height, fmt, live, output, game_reset, own, a, res, counts, configured, crop,
+                started, called, motion=None):
+        """The C frame's end in Python: the frame handed back (the bars moved) done as before, the
+        head's check, the history's state, the figures; and what the steady frames start from."""
+        self._c_last=None
         if res.status==1:
             # The bars moved: found afresh and the frame done as before, its buffers already taken.
             self.stats.key=None
-            return self._process_device(raw,width,height,fmt,live,None,output,game_reset,_Taken())
+            return self._process_device(raw,width,height,fmt,live,motion,output,game_reset,_Taken())
         history=bool(res.history)
         if not history: self.history_frames=0
         if res.status==2:
@@ -390,18 +476,98 @@ class GPUImagePipeline:
         done=time.perf_counter()
         if live.temporal>0:
             # As `_process_device`: this frame's buffers become the previous ones by trading places.
-            self.compose.neural,self.previous_neural=self.previous_neural,self.compose.neural
-            self.inner,self.previous_inner=self.previous_inner,self.inner
-            self.active,self.previous_active=self.previous_active,self.active
+            self._trade()
         self.history_frames=self.history_frames+1 if live.temporal>0 else 0
-        pre_ms,net_ms,post_ms=((res.stamps[i+1]-res.stamps[i])/1e6 for i in range(3))
-        self.last={"preprocess_ms":1000*(called-started)+res.first_ms+pre_ms,"network_ms":net_ms,
-                   "compose_ms":post_ms,"metadata_history_ms":1000*(time.perf_counter()-done),
-                   "network":(self.geometry.network_width,self.geometry.network_height),
-                   "change":change,"cut":res.cut,"history":history,"motion":False,"crop":crop,
-                   "cut_over":False,"joined":True,"in_c":True}
-        self.backend.split=(0.0,net_ms/1000,0.0)
+        follow=bool(a.follow)
+        self._c_figures(res,1000*(called-started)+res.first_ms,change,crop,1000*(time.perf_counter()-done),
+                        follow,bool(history and res.cut>live.cut_limit))
+        # What `xmx_serve` answers the next frames from, when nothing changes (serve_table).
+        self._c_last={"raw":raw,"output":output,"width":width,"height":height,"configured":configured,
+                      "crop":crop,"counts":counts,"a":X.FrameArgs.from_buffer_copy(a),"motion":motion}
         return output if output is not None else self.compose.encoded
+
+    def _c_figures(self, res, host_ms, change, crop, metadata_ms=0.0, follow=False, cut_over=False):
+        """`last` for a C frame: prep from its host time and the GPU's stamps, as before. `follow`:
+        its history followed the client's motion; `cut_over`: a history the game's word kept past
+        the cut's limit."""
+        pre_ms,net_ms,post_ms=((res.stamps[i+1]-res.stamps[i])/1e6 for i in range(3))
+        self.last={"preprocess_ms":host_ms+pre_ms,"network_ms":net_ms,
+                   "compose_ms":post_ms,"metadata_history_ms":metadata_ms,
+                   "network":(self.geometry.network_width,self.geometry.network_height),
+                   "change":change,"cut":res.cut,"history":bool(res.history),"motion":follow,"crop":crop,
+                   "cut_over":cut_over,"joined":True,"in_c":True}
+        self.backend.split=(0.0,net_ms/1000,0.0)
+
+    # -- the steady frames off the pipe in C (2026-11-28) ------------------------------------------
+
+    def serve_table(self, s, live):
+        """`s` (xmxres.ServeArgs) for the steady frames `xmx_serve` answers: the C frame just answered
+        as their constant part, and its graphs by parity and by history, those of the other parity
+        captured now where no frame has needed them yet. False where the last frame did not run in C,
+        or the change metric, which only Python reads exactly, is on."""
+        last=self._c_last
+        if last is None or self._fg is None or self.change_metric: return False
+        raw,output,width,height=last["raw"],last["output"],last["width"],last["height"]
+        fg,temporal,motion=self._fg,live.temporal>0,last.get("motion")
+        s.frame=last["a"]
+        for row in (s.first,s.pre,s.post):
+            for p in (0,1): row[p][0]=row[p][1]=-1
+        # With a history every frame has one behind it (it counts from 1 after any frame), and the two
+        # parities alternate; without one, neither happens. In a session with motion every frame with
+        # a history behind it follows the motion.
+        for _ in (0,1) if temporal else (0,):
+            p=fg.parity_of()
+            cut=temporal
+            first,pre,post=self._graphs_for(fg,raw,output,width,height,last["configured"],live,p,cut,
+                                            motion if cut else None)
+            s.first[p][int(cut)]=first.id
+            for h in (False,True) if temporal else (False,):
+                s.pre[p][int(h)],s.post[p][int(h)]=pre[h].id,post[h].id
+            if temporal: self._trade()
+        s.cut_words=self.stats.slots["follow_apart" if motion is not None else "cut"][1].id
+        s.follow,s.share_words=0,-1
+        if motion is not None and temporal:
+            # The follower's cut test, whatever the frame that armed them was.
+            ih,iw=last["configured"][:2]
+            counts=last["counts"]
+            s.follow,s.share_words=1,self.stats.slots["follow_share"][1].id
+            s.frame.cut_count,s.frame.cut_elements=counts["follow_apart"],iw*ih*3
+            s.frame.share_count,s.frame.share_elements=counts["follow_share"],iw*ih
+        s.parity=fg.parity_of()
+        s.history_frames=self.history_frames
+        return True
+
+    def serve_state(self, s, answered):
+        """The history's state back from `xmx_serve` (`s`): the parity by trading places as its frames
+        did, the count; and, where its last frame was answered there, that frame's figures."""
+        if self._fg is not None and s.parity!=self._fg.parity_of(): self._trade()
+        self.history_frames=s.history_frames
+        if answered and self._c_last is not None:
+            res=s.result
+            self._c_figures(res,s.last_prep_ms-(res.stamps[1]-res.stamps[0])/1e6,None,self._c_last["crop"],
+                            follow=bool(s.frame.follow),cut_over=bool(res.history and res.cut>s.frame.cut_limit))
+
+    def resume_c(self, raw, width, height, fmt, live, output, own, s, failed):
+        """A frame `xmx_serve` began and handed back, its ServeArgs `s`: finished as `_frame_in_c`
+        finishes one from its `frame_run`. `failed`: the frame's own call failed."""
+        last=self._c_last
+        if last is None: raise RuntimeError("a frame handed back with no C frame behind it")
+        started=called=time.perf_counter()
+        a,res=s.frame,s.result
+        try:
+            try:
+                if failed: raise X.failure(self.rt.lib,"xmx_frame_run")
+                if res.status==3: self._c_exact(a,res,live,last.get("motion"))
+            finally:
+                own.acquired=own.acquired or res.stage>=1
+                own.released=own.released or res.stage>=2
+            game_reset=None if a.game_reset<0 else bool(a.game_reset)
+            return self._c_done(raw,width,height,fmt,live,output,game_reset,own,a,res,last["counts"],
+                                last["configured"],last["crop"],started,called,last.get("motion"))
+        except Exception:
+            self.rt.abort()
+            self.reset_history()
+            raise
 
     def _follower(self, width, height, crop, ih, iw):
         if self.follower is None:
@@ -425,10 +591,11 @@ class GPUImagePipeline:
             if JOIN_SUBMITS and check and not X.profiling():
                 configured=self._configure(width,height,fmt,crop,live)
                 graph=self.frame.captured_graph()
-            if (graph is not None and self.frame_in_c and motion is None and HISTORY_SWAP
+            # With motion too since 2026-11-29, where the composition follows it itself.
+            if (graph is not None and self.frame_in_c and (motion is None or FOLLOW_IN_COMPOSE) and HISTORY_SWAP
                     and self.rt.frame_layout_ok()):
                 return self._frame_in_c(raw,width,height,fmt,live,output,game_reset,own,graph,configured,
-                                        crop,started)
+                                        crop,started,motion)
             if graph is None: own.acquire_now()
         if not check: crop=self.stats.find_region(raw,width,height,fmt)
         first=True

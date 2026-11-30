@@ -180,7 +180,11 @@ def _load():
             # The GPU path's frame in C (FrameArgs, FrameResult).
             ("xmx_frame_run", [ctypes.c_void_p, ctypes.c_void_p]),
             ("xmx_frame_second", [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]),
-            ("xmx_frame_sizes", [])):
+            ("xmx_frame_sizes", []),
+            # The steady frame's pipe in C (ServeArgs), 2026-11-28.
+            ("xmx_serve", [ctypes.c_void_p]),
+            ("xmx_serve_frame", [ctypes.c_void_p]),
+            ("xmx_serve_sizes", [])):
         getattr(lib, name).argtypes = args
         getattr(lib, name).restype = ctypes.c_int
     lib.xmx_buf_ptr.argtypes = [ctypes.c_int]
@@ -763,7 +767,9 @@ class FrameArgs(ctypes.Structure):
                 ("change", ctypes.c_int), ("cut_count", ctypes.c_uint), ("change_count", ctypes.c_uint),
                 ("cut_elements", ctypes.c_ulonglong), ("change_elements", ctypes.c_ulonglong),
                 ("cut_limit", ctypes.c_double), ("temporal", ctypes.c_int),
-                ("history_frames", ctypes.c_int), ("game_reset", ctypes.c_int)]
+                ("history_frames", ctypes.c_int), ("game_reset", ctypes.c_int),
+                ("follow", ctypes.c_int), ("share", ctypes.c_int), ("share_count", ctypes.c_uint),
+                ("share_elements", ctypes.c_ulonglong)]
 
 
 class FrameResult(ctypes.Structure):
@@ -772,6 +778,27 @@ class FrameResult(ctypes.Structure):
                 ("stage", ctypes.c_int), ("cut", ctypes.c_double), ("change", ctypes.c_double),
                 ("stamps", ctypes.c_double * 4), ("first_ms", ctypes.c_double),
                 ("second_ms", ctypes.c_double)]
+
+
+class ServeArgs(ctypes.Structure):
+    """libxmx's `struct xmx_serve_args`: the steady frames answered off the daemon's pipe in C
+    (`Runtime.serve`, `nr_gpu_transport.GPUSharedTransport.serve_c`)."""
+    _fields_ = [("frame", FrameArgs), ("first", (ctypes.c_int * 2) * 2),
+                ("pre", (ctypes.c_int * 2) * 2), ("post", (ctypes.c_int * 2) * 2),
+                ("cut_words", ctypes.c_int), ("parity", ctypes.c_int), ("history_frames", ctypes.c_int),
+                ("request", ctypes.c_ubyte * 144), ("pid", ctypes.c_uint), ("process", ctypes.c_void_p),
+                ("settings", ctypes.c_void_p * 2), ("stamps", ctypes.c_longlong * 2),
+                ("name", ctypes.c_void_p), ("backlog", ctypes.c_uint), ("buffer_size", ctypes.c_uint),
+                ("listening", ctypes.c_void_p), ("log", ctypes.c_void_p),
+                ("head", ctypes.c_char * 128), ("middle", ctypes.c_char * 192), ("newline", ctypes.c_char * 4),
+                ("others", ctypes.c_void_p * 2),
+                ("d3d12", ctypes.c_int), ("motion_session", ctypes.c_int), ("resets", ctypes.c_int),
+                ("follow", ctypes.c_int), ("share_words", ctypes.c_int),
+                ("value", ctypes.c_ulonglong), ("answered", ctypes.c_ulonglong),
+                ("reason", ctypes.c_int), ("got", ctypes.c_uint),
+                ("bytes", ctypes.c_ubyte * 144), ("connection", ctypes.c_void_p),
+                ("served", ctypes.c_uint), ("error", ctypes.c_uint), ("result", FrameResult),
+                ("last_total_ms", ctypes.c_double), ("last_prep_ms", ctypes.c_double)]
 
 
 def profile_reset():
@@ -1208,6 +1235,33 @@ class Runtime:
                                      ctypes.addressof(result)) != 0:
             raise failure(self.lib, "xmx_frame_second")
         return result
+
+    def serve_layout_ok(self):
+        """Whether this libxmx's `struct xmx_serve_args` is the one ServeArgs describes."""
+        ok = getattr(self, "_serve_layout", None)
+        if ok is None:
+            try:
+                ok = self.lib.xmx_serve_sizes() == ctypes.sizeof(ServeArgs) and self.frame_layout_ok()
+            except AttributeError:
+                ok = False
+            self._serve_layout = ok
+        return ok
+
+    def serve(self, args):
+        """Steady frames off the daemon's pipe until a request is the daemon's (`xmx_serve`);
+        `args.reason` says why it returned. A failure of the pipe itself raises OSError, as
+        `NamedPipeServer.accept` does."""
+        if self.lib.xmx_serve(ctypes.addressof(args)) != 0:
+            raise OSError(f"xmx_serve: {self.lib.xmx_error().decode()}")
+        return args.reason
+
+    def serve_frame(self, args):
+        """One steady frame without the pipe (`xmx_serve_frame`), for the tests: 0 answered, 1 left
+        to Python before it ran, 2 handed back after it began; a failure raises."""
+        code = self.lib.xmx_serve_frame(ctypes.addressof(args))
+        if code < 0:
+            raise failure(self.lib, "xmx_serve_frame")
+        return code
 
     def copy(self, source, target, nbytes, source_offset=0, target_offset=0):
         if min(nbytes, source_offset, target_offset) < 0:

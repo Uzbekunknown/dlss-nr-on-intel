@@ -491,13 +491,31 @@ class FullModelChecks(unittest.TestCase):
         with patch.object(G,"FOLLOW_IN_COMPOSE",False):
             self.test_exact_wire_and_history_along_motion()
 
-    def test_exact_wire_and_history_along_motion(self):
+    def test_exact_wire_and_history_along_motion_in_c(self):
+        """The same motion frames run as the transport runs them, joined into two submissions
+        (G.LocalSubmits) and from the acquire to the release in libxmx (2026-11-29): the follower's
+        passes and its cut test captured, its decision in C. Byte for byte the daemon's again, and
+        the frames that follow motion ran in C."""
+        self.test_exact_wire_and_history_along_motion(own=G.LocalSubmits,in_c=True)
+
+    def test_exact_wire_and_history_along_motion_joined(self):
+        """The same, joined but recorded each frame by Python (NR_FRAME_C=0)."""
+        with patch.object(G,"FRAME_IN_C",False):
+            self.test_exact_wire_and_history_along_motion(own=G.LocalSubmits,in_c=False)
+
+    def test_exact_wire_and_history_along_motion(self, own=None, in_c=False):
         """The D3D12 transport's frames, each with its pixels' offsets to where they were: the
         pipeline's follower against the daemon's `History.follow`, byte for byte, frames that
-        follow motion between ones that carry none."""
+        follow motion between ones that carry none. `own`: the frames joined as the transport's
+        are; then one input buffer for all of them, as a session's shared input is."""
         rng=np.random.default_rng(1108)
         pipe=G.GPUImagePipeline(self.backend)
         self.addCleanup(pipe.close)
+        kept=None
+        if own is not None:
+            kept=self.backend.runtime.buffer(96*160*4,np.uint8,kind=X.DEVICE)
+            self.addCleanup(kept.free)
+        ran_in_c=followed_in_c=0
         box,history=nr_daemon.Letterbox(),nr_daemon.History()
         live=settings(render_scale=.5)
         height,width,fmt=96,160,44
@@ -515,22 +533,29 @@ class FullModelChecks(unittest.TestCase):
             payload=raw.tobytes()
             expected,neural,crop,cut,used=cpu_image_step(self.backend,box,history,payload,width,
                 height,fmt,live,motion=offsets if moving else None)
-            device=self.backend.runtime.buffer(raw.size,np.uint8,kind=X.DEVICE).upload(raw)
+            device=(kept.upload(raw) if kept is not None
+                    else self.backend.runtime.buffer(raw.size,np.uint8,kind=X.DEVICE).upload(raw))
             try:
                 answer=pipe.process_device(device,width,height,fmt,live,
                                            motion=motion.address if moving else None,
-                                           motion_session=True)
+                                           motion_session=True,own=own() if own else None)
                 self.assertEqual(answer.download(np.uint8).tobytes(),expected,
                                  f"wire parity along motion, frame {turn}: {pipe.last}")
                 self.assertEqual(pipe.last["history"],used)
                 followed+=bool(pipe.last["motion"])
+                ran_in_c+=bool(pipe.last.get("in_c"))
+                followed_in_c+=bool(pipe.last.get("in_c") and pipe.last["motion"])
                 if neural is not None:
                     got=pipe.previous_neural.download().reshape(neural.shape)
                     np.testing.assert_array_equal(got.view(np.uint32),neural.view(np.uint32),
                                                   err_msg=f"history parity along motion, frame {turn}")
-            finally: device.free()
+            finally:
+                if kept is None: device.free()
         self.assertGreaterEqual(followed,3)
-        print(f"full model: 8 exact wire/history frames, {followed} of them along motion")
+        if in_c: self.assertGreaterEqual(followed_in_c,3)
+        else: self.assertEqual(ran_in_c,0)
+        print(f"full model: 8 exact wire/history frames, {followed} of them along motion, "
+              f"{ran_in_c} in C ({followed_in_c} along motion)")
 
 
 if __name__=="__main__":

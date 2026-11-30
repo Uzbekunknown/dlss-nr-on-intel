@@ -222,6 +222,8 @@ def main():
                         help="the in-game panel: built and shut (the default), open, or shut with the frame counter in a corner")
     parser.add_argument("--startup-timeout", type=float, default=90)
     parser.add_argument("--run-timeout", type=float, default=60)
+    parser.add_argument("--daemon-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="an NR_ or XMX_ variable for the owned daemon alone, e.g. NR_SERVE_C=0 to compare")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("the native Win32 present smoke requires Windows")
@@ -331,6 +333,11 @@ def main():
     # Startup watcher concerns only this harness, so a crashed harness cannot
     # leave its GPU daemon behind. No external process is stopped or observed.
     daemon_environment = dict(environment, NR_LAYER_SPAWNED=str(os.getpid()))
+    for item in args.daemon_env:
+        name, _, value = item.partition("=")
+        if not name.upper().startswith(("NR_", "XMX_")) or not _:
+            parser.error("--daemon-env takes NAME=VALUE for an NR_ or XMX_ variable")
+        daemon_environment[name] = value
     layer_paths = [str(manifest)]
     sdk = os.environ.get("VULKAN_SDK", "")
     validation_manifest = args.validation_manifest or (Path(sdk) / "Bin/VkLayer_khronos_validation.json" if sdk else None)

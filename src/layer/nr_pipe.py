@@ -153,6 +153,24 @@ class NamedPipeConnection:
         self.close()
 
 
+class HandedConnection(NamedPipeConnection):
+    """A connection libxmx's `xmx_serve` accepted and hands back to the daemon, with the bytes it
+    read of the request coming first and then the pipe's own (`nr_gpu_transport.serve_c`)."""
+
+    def __init__(self, handle, read=b"", timeout=None):
+        super().__init__(handle, timeout)
+        self._read = bytes(read)
+
+    def recv_into(self, buffer, count=0):
+        if not self._read:
+            return super().recv_into(buffer, count)
+        view = memoryview(buffer).cast("B")
+        count = min(count or len(view), len(view), len(self._read))
+        view[:count] = self._read[:count]
+        self._read = self._read[count:]
+        return count
+
+
 class NamedPipeServer:
     """A byte-mode named pipe the layer connects to, shaped like a listening socket.
 

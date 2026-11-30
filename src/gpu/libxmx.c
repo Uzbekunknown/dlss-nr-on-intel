@@ -3322,6 +3322,12 @@ struct xmx_frame_args {
 	unsigned long long cut_elements, change_elements;
 	double cut_limit;
 	int temporal, history_frames, game_reset;   /* game_reset: -1 none, 0, 1 */
+	/* A frame whose history follows the client's motion (a D3D12 client's, 2026-11-29): the cut
+	 * test is `GPUImageFollower._cut`'s, over the share of the network's pixels whose motion is known
+	 * (`share`'s 3 words), and `cut` holds how far this frame lies from the last one moved here. */
+	int follow, share;
+	unsigned share_count;
+	unsigned long long share_elements;
 };
 
 struct xmx_frame_result {
@@ -3462,15 +3468,288 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 		for (int i = 0; i < 8; i++)
 			if (w[i] != 0xffffffffu && (w[i] <= 2) != (i < 4)) { out->status = 1; return 0; }
 	}
-	if (f->cut >= 0) {
-		if (read_words(f->cut, w, 3)) return -1;
-		if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit, &out->cut) < 0) {
+	int history;
+	if (f->follow) {
+		/* `GPUImageFollower._cut`: the share of the network's pixels whose motion is known, then this
+		 * frame against the last one moved here over that share. A share only its float64 sum can say,
+		 * a share of none (its test reads one more reduction) and an uncertain decision are the
+		 * caller's (status 3). A game that said it did not start over keeps its history past the
+		 * limit; one that said it did, never. */
+		double share, apart;
+		if (read_words(f->share, w, 3)) return -1;
+		if (delta_value(w, f->share_elements, f->share_count, 0, 0.0, &share) < 0 || !(share > 0)) {
 			out->status = 3;
 			return 0;
 		}
+		if (read_words(f->cut, w, 3)) return -1;
+		if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit * share, &apart) < 0) {
+			out->status = 3;
+			return 0;
+		}
+		out->cut = apart / share;
+		history = f->game_reset != 1 && (out->cut <= f->cut_limit || f->game_reset == 0);
+	} else {
+		if (f->cut >= 0) {
+			if (read_words(f->cut, w, 3)) return -1;
+			if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit, &out->cut) < 0) {
+				out->status = 3;
+				return 0;
+			}
+		}
+		history = f->temporal && f->history_frames > 0 && out->cut <= f->cut_limit && f->game_reset != 1;
 	}
-	int history = f->temporal && f->history_frames > 0 && out->cut <= f->cut_limit && f->game_reset != 1;
 	return xmx_frame_second(f, history, out);
+}
+
+/* ---- The steady frame's pipe in C (2026-11-28) ---------------------------------------------
+ *
+ * After the frame itself, what was left of the daemon's Python on a frame's path: taking the
+ * request off the named pipe, checking it, picking the frame's graphs, keeping the history's state,
+ * the reply and the log line. Once the daemon has answered a client's FRAME through the frame
+ * in C, every request that is the same 144 bytes (the header and the packet: the same session, the
+ * same shared buffers, the same extent; a D3D12 client's but for its fence value, its motion's frame
+ * and its word on resets, 2026-11-29) asks for the same frame again, and nothing the daemon's
+ * Python decides for it can have changed while the settings' files keep their stamps. So this
+ * takes the daemon's pipe as `nr_pipe.NamedPipeServer.accept` uses it and answers such requests
+ * here: it checks what the daemon checks each frame (the pipe's client is the packet's process,
+ * that process still runs, the device is not lost, the settings' files are as the daemon read
+ * them), picks the captured graphs by the history's parity as `_frame_in_c` does, runs the frame,
+ * keeps the history's state, writes the reply and the daemon's own log line, and waits for the
+ * next. Anything else goes back to the daemon with the bytes read so far: another request, a frame
+ * that needs Python (the bars moved, the head not finite, the cut's float64 sum, a failure), and a
+ * reply that could not be written. The daemon's one piece of work between requests, the clean-up
+ * of a session whose process ended (`cleanup_stale`), is watched here too: between two frames, with
+ * nothing read, the pipe goes back to the daemon only when one of `others` has ended, so no frame
+ * waits on Python for it (2026-11-29; until then the first request after a second went back). The
+ * layer's protocol is unchanged. */
+struct xmx_serve_args {
+	struct xmx_frame_args frame;          /* the frame's constant part; graphs and history set each frame */
+	int first[2][2];                      /* by parity and by a history behind the frame; -1: Python's */
+	int pre[2][2], post[2][2];            /* by parity and by the history kept */
+	int cut_words, parity, history_frames;   /* the cut test's words; the history's state */
+	unsigned char request[144];           /* the session's FRAME: its header and packet */
+	unsigned pid;                         /* the packet's process, which must be the pipe's client */
+	void *process;                        /* a SYNCHRONIZE handle of that process */
+	const void *settings[2];              /* the settings' files (wide paths), or NULL */
+	long long stamps[2];                  /* their last writes as os.stat's st_mtime_ns; -1: absent */
+	const void *name;                     /* the pipe's name, for its next instances */
+	unsigned backlog, buffer_size;
+	void *listening;                      /* in and out: the instance the next client connects to */
+	void *log;                            /* the daemon's standard output, or NULL */
+	char head[128], middle[192], newline[4];   /* the log line around its numbers */
+	void *others[2];                      /* SYNCHRONIZE handles of the daemon's other sessions' processes, or NULL */
+	/* Protocol 3, a D3D12 client (2026-11-29). Each FRAME carries its fence value V (the packet's
+	 * done_sem, request bytes 104-111), the frame its motion leads back to (driver_uuid's first 8,
+	 * bytes 128-135) and its game's word on resets (byte 136); the rest of the 144 bytes is the
+	 * session's, as a Vulkan client's are. The frame waits for V, signals V + 1 and stamps V. */
+	int d3d12, motion_session, resets;    /* resets: the game's word decides its frames' history */
+	int follow, share_words;              /* the table's frames with a history behind them follow the motion */
+	unsigned long long value, answered;   /* in and out: the fence as the daemon last moved it, the frame last answered */
+	int reason;                           /* out: 0 a request for the daemon, 1 a frame handed back by its status,
+					       * 2 a frame answered whose reply was lost, 3 a frame whose own call failed,
+					       * 4 between frames, nothing read: one of `others` has ended */
+	unsigned got;                         /* the bytes of that request read here, in `bytes` */
+	unsigned char bytes[144];
+	void *connection;                     /* its connected instance, now the daemon's */
+	unsigned served, error;               /* frames answered here; the reply's Win32 error */
+	struct xmx_frame_result result;       /* the last frame's, answered or handed back */
+	double last_total_ms, last_prep_ms;   /* the last answered frame's, as the daemon's line has them */
+};
+
+int xmx_serve_sizes(void) { return (int)sizeof(struct xmx_serve_args); }
+
+/* One steady frame: 0 answered, 1 for the daemon before anything ran (a graph not captured), 2 handed
+ * back after it began (`result`), -1 a failure inside it (`result.stage` says how far it got). */
+static int serve_frame(struct xmx_serve_args *s)
+{
+	int p = s->parity & 1, behind = s->history_frames > 0;
+	struct xmx_frame_args *f = &s->frame;
+	if (s->first[p][behind] < 0 || s->pre[p][0] < 0 || s->post[p][0] < 0
+	    || (f->temporal && (s->pre[p][1] < 0 || s->post[p][1] < 0))) return 1;
+	f->first = s->first[p][behind];
+	f->pre[0] = s->pre[p][0], f->pre[1] = s->pre[p][1];
+	f->post[0] = s->post[p][0], f->post[1] = s->post[p][1];
+	f->cut = behind ? s->cut_words : -1;
+	f->follow = s->follow && behind && f->temporal;
+	f->share = s->share_words;
+	f->history_frames = s->history_frames;
+	if (xmx_frame_run(f, &s->result)) return -1;
+	if (s->result.status) return 2;
+	/* As `_frame_in_c` after an answered frame: the buffers trade places, the history counts on. */
+	if (!s->result.history) s->history_frames = 0;
+	if (f->temporal) s->parity ^= 1, s->history_frames++;
+	else s->history_frames = 0;
+	return 0;
+}
+
+/* The same frame without the pipe, for the tests: as `serve_frame`. */
+int xmx_serve_frame(struct xmx_serve_args *s)
+{
+	if (!s) FAIL("no frame to serve", 0);
+	return serve_frame(s);
+}
+
+#ifdef _WIN32
+static HANDLE serve_instance(const struct xmx_serve_args *s, int attempts)
+{
+	/* As `NamedPipeServer._make`: busy means every instance is in use for now. */
+	for (int i = 0; i < attempts; i++) {
+		HANDLE h = CreateNamedPipeW((LPCWSTR)s->name, PIPE_ACCESS_DUPLEX,
+					    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+					    s->backlog, s->buffer_size, s->buffer_size, 0, NULL);
+		if (h != INVALID_HANDLE_VALUE) return h;
+		if (GetLastError() != ERROR_PIPE_BUSY) return NULL;
+		Sleep(20u * (DWORD)(i + 1));
+	}
+	return NULL;
+}
+
+/* Up to `want` bytes; *got says how many came before the end of the request or an error. */
+static void serve_read(HANDLE pipe, unsigned char *into, unsigned want, unsigned *got)
+{
+	*got = 0;
+	while (*got < want) {
+		DWORD n = 0;
+		if (!ReadFile(pipe, into + *got, want - *got, &n, NULL) || !n) return;
+		*got += n;
+	}
+}
+
+/* os.stat's st_mtime_ns for a file, or -1 where there is none. */
+static long long serve_stamp(const void *path)
+{
+	WIN32_FILE_ATTRIBUTE_DATA a;
+	if (!GetFileAttributesExW((LPCWSTR)path, GetFileExInfoStandard, &a)) return -1;
+	unsigned long long t = ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+	return (long long)(t - 116444736000000000ull) * 100;
+}
+
+/* The request is the session's FRAME again: its 144 bytes, but for a D3D12 client's own per frame. */
+static int serve_same(const struct xmx_serve_args *s)
+{
+	if (!s->d3d12) return !memcmp(s->bytes, s->request, 144);
+	return !memcmp(s->bytes, s->request, 104) && !memcmp(s->bytes + 112, s->request + 112, 16)
+	       && !memcmp(s->bytes + 137, s->request + 137, 7);
+}
+
+/* A D3D12 client's FRAME as `unpack_packet` and `_frame_d3d12` take it, up to its fence value reached:
+ * 1 with the frame's fence, stamp and game's word set, 0 where it is the daemon's (a value that does
+ * not rise, a frame whose motion is not the table's, a queue that does not reach V in time). */
+static int serve_d3d12(struct xmx_serve_args *s, int *reset_here)
+{
+	struct xmx_frame_args *f = &s->frame;
+	unsigned long long v, before;
+	memcpy(&v, s->bytes + 104, 8);
+	memcpy(&before, s->bytes + 128, 8);
+	unsigned flags = s->bytes[136];
+	if (!v || v >= 1ull << 62 || v <= s->value || (flags != 0 && flags != 2 && flags != 3)) return 0;
+	if (before && (before >= v || !s->motion_session)) return 0;
+	/* The history follows the motion only onto the frame answered last (`_frame_d3d12`), and the
+	 * table holds one kind of frame with a history behind it. */
+	int moving = s->motion_session && before && before == s->answered;
+	if (s->history_frames > 0 && f->temporal && moving != s->follow) return 0;
+	if (xmx_sem_wait(f->wait, v, 10000000000ull)) return 0;
+	f->wait_value = v, f->signal_value = v + 1;
+	uint32_t stamp[4] = {0x5453524Eu, (uint32_t)v, (uint32_t)(v >> 32), 0};
+	memcpy(f->stamp, stamp, sizeof stamp);
+	f->stamp_bytes = sizeof stamp;
+	f->game_reset = s->resets && (flags & 2) ? (int)(flags & 1) : -1;
+	*reset_here = flags & 1;
+	return 1;
+}
+
+/* What the daemon checks of a request before its frame, past its bytes. */
+static int serve_steady(const struct xmx_serve_args *s, HANDLE pipe)
+{
+	ULONG client = 0;
+	if (!GetNamedPipeClientProcessId(pipe, &client) || client != s->pid) return 0;
+	if (!s->process || WaitForSingleObject((HANDLE)s->process, 0) != WAIT_TIMEOUT) return 0;
+	if (g.lost) return 0;
+	for (int i = 0; i < 2; i++)
+		if (s->settings[i] && serve_stamp(s->settings[i]) != s->stamps[i]) return 0;
+	return 1;
+}
+#endif
+
+int xmx_serve(struct xmx_serve_args *s)
+{
+	if (!s) FAIL("no pipe to serve", 0);
+	s->reason = 0, s->got = 0, s->served = 0, s->error = 0;
+	s->connection = NULL;
+#ifndef _WIN32
+	FAIL("the steady frame's pipe is Windows' own", 0);
+#else
+	if (!s->name) FAIL("no pipe to serve", 0);
+	for (;;) {
+		/* Between frames: another session's process that ended is the daemon's to clean up. A handle
+		 * the wait cannot read is the daemon's to judge, at its next request. */
+		for (int i = 0; i < 2; i++)
+			if (s->others[i] && WaitForSingleObject((HANDLE)s->others[i], 0) == WAIT_OBJECT_0) {
+				s->reason = 4;
+				return 0;
+			}
+		HANDLE pipe = (HANDLE)s->listening;
+		s->listening = NULL;
+		/* As `accept`: an instance made now when none was left listening, and its top-up after. */
+		if (!pipe && !(pipe = serve_instance(s, 50))) FAIL("CreateNamedPipeW", (int)GetLastError());
+		if (!ConnectNamedPipe(pipe, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
+			DWORD e = GetLastError();
+			CloseHandle(pipe);
+			FAIL("ConnectNamedPipe", (int)e);
+		}
+		s->listening = serve_instance(s, 1);
+		s->connection = pipe;
+		s->got = 0;
+		serve_read(pipe, s->bytes, 144, &s->got);
+		if (!s->got) {
+			/* Connected and closed without a byte: a status probe, as `receive` lets it be. */
+			CloseHandle(pipe);
+			s->connection = NULL;
+			continue;
+		}
+		if (s->got < 144 || !serve_same(s) || !serve_steady(s, pipe)) return 0;
+		double t0 = frame_ms();
+		int reset_here = 0;
+		if (s->d3d12 && !serve_d3d12(s, &reset_here)) return 0;
+		int r = serve_frame(s);
+		if (r == 1) return 0;
+		if (r) { s->reason = r < 0 ? 3 : 1; return 0; }
+		if (s->d3d12) s->value = s->frame.signal_value, s->answered = s->frame.wait_value;
+		double t1 = frame_ms();
+		const struct xmx_frame_result *res = &s->result;
+		double pre = (res->stamps[1] - res->stamps[0]) / 1e6, net = (res->stamps[2] - res->stamps[1]) / 1e6;
+		double post = (res->stamps[3] - res->stamps[2]) / 1e6;
+		/* The reply as `GPUSharedTransport._reply`, its detail `network_us`. */
+		uint32_t reply[4] = {0, 0, 0, 0};
+		if (net > 0) {
+			double us = nearbyint(net * 1000.0);
+			reply[1] = us > 4294967295.0 ? 0xffffffffu : (uint32_t)us;
+		}
+		memcpy(&reply[2], s->request + 48, 8);
+		DWORD wrote = 0;
+		if (!WriteFile(pipe, reply, sizeof reply, &wrote, NULL) || wrote != sizeof reply) {
+			s->error = GetLastError();
+			s->reason = 2;
+			return 0;
+		}
+		s->last_total_ms = t1 - t0;
+		s->last_prep_ms = res->first_ms + pre;
+		if (s->log) {
+			/* `print_gpu_frame`'s line, its parts around the numbers made by the daemon. */
+			char line[512];
+			int n = snprintf(line, sizeof line,
+					 "%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s joined c%s",
+					 s->head, s->last_total_ms / 1000.0, res->cut, net, s->middle, s->last_prep_ms, post,
+					 res->history ? (s->frame.follow ? "moved" : "still") : "none",
+					 reset_here ? " game-reset" : "",
+					 res->history && res->cut > s->frame.cut_limit ? " cut-over" : "", s->newline);
+			if (n > 0 && n < (int)sizeof line) WriteFile((HANDLE)s->log, line, (DWORD)n, &wrote, NULL);
+		}
+		CloseHandle(pipe);
+		s->connection = NULL;
+		s->served++;
+	}
+#endif
 }
 
 int xmx_graph_destroy(int id)
