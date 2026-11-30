@@ -72,7 +72,10 @@ is deleted here, and its entry keeps the story.
   latest): a ZIP with the setup window, DXVK 3.1.1, both layers, a `vulkan-1.dll` proxy, NR's
   `libxess.dll` as `nr_xess.dll`, NR's `amd_fidelityfx_dx12.dll` as `nr_ffx.dll`, and its own
   Python. What each brought is on its release page. Linux has run `make test` green at the code of
-  every release, and builds from source there (`docs/DEVS.md`).
+  every release, and builds from source there (`docs/DEVS.md`). **0.0.7.5** (`70adb11`, 12-01) is
+  a pre-release, not the latest: a test build of `newnr` for #53's OptiScaler custom upscalers
+  (XMX-SR), its ZIP checked on the stand-in as a release's is; Linux's `make test` at its code is
+  still owed.
 - **Branches.** `master` (the default) and `alchemist` hold 0.0.7 and the notes to 11-27
   (`f87f199`). `newnr` is ahead of them, and work lands there first:
   - NVIDIA's own DLL as a reference: parity, the activations between its passes, its knobs and
@@ -178,7 +181,8 @@ under that date. A closed item is deleted; its entry keeps the story.
   #38's Stellar Blade. OptiScaler v10's custom upscaler folders (`custom/<name>/ffx`, #53): NR's DLL
   for them and setup's place for it (below, 11-27 and 11-28) ran in Hogwarts
   behind AMD's FSR upscaler standing in. Untested: XMX-SR itself, FSR 4 there, and what
-  OptiScaler's FSR 4 preset and model hooks miss now that they scan NR's DLL.
+  OptiScaler's FSR 4 preset and model hooks miss now that they scan NR's DLL. The 0.0.7.5
+  pre-release is with #53's reporter, who has XMX-SR (issuecomment-7288263873, 12-01).
 - FSR 3.1 without OptiScaler: a game with FSR 3.1 and no XeSS, FidelityFX SDK 2.0's loader, FSR's
   own frame generation, and whether setup should offer the choice of upscaler where a game has
   both (archive, 11-12).
@@ -283,7 +287,8 @@ Arc 140V, Intel 101.9150, Windows 11.
 **Next on Linux:** fetch and fast-forward; `make test` in both memory modes and CTest at `newnr`'s
 head (all three pieces change `libxmx.c`, and `nr_daemon.py`, `nr_gpu_transport.py`,
 `gpu_image_pipeline.py` and `xmxres.py` changed); then the hand-offs on Mesa (the 11-30 entry
-below). **Next on Windows:** a test build for #53, then a release.
+below). **Next on Windows:** the test build for #53 went out as the 0.0.7.5 pre-release (12-01);
+a release next.
 
 ## mode=after hands the daemon a smaller frame (`shrink`, on by default); mode=deferred kept as an option (2026-12-01, branch `newnr`)
 
