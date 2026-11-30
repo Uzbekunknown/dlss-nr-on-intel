@@ -1,0 +1,59 @@
+#version 450
+/* Probe whether this Vulkan driver at subgroup size 32 lays out cooperative-matrix
+ * 8x16 Accumulator (float32 and float16) and 8x16 MatrixUseA alike: lane l holding
+ * column l & 15, element e holding row (l >> 4) + 2*e. */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer UintBuf { uint v[]; };
+layout(push_constant, scalar) uniform Push {
+    UintBuf a, b, c, d;
+    uint m, n, k, batch;
+    uint sa, sb, sc, flags;
+    float p0, p1, p2, p3;
+} pc;
+
+shared float s_f32[128];
+shared float16_t s_f16[128];
+
+void main() {
+    uint l = gl_SubgroupInvocationID;
+    for (uint i = l; i < 128u; i += gl_SubgroupSize) {
+        s_f32[i] = float(i);
+        s_f16[i] = float16_t(i);
+    }
+    barrier();
+    bool match = (gl_SubgroupSize == 32u);
+    if (match) {
+        coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc_f32;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc_f16;
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> a_f16;
+        coopMatLoad(acc_f32, s_f32, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(acc_f16, s_f16, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a_f16,   s_f16, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        match = (acc_f32.length() == 4) && (acc_f16.length() == 4) && (a_f16.length() == 4);
+        if (match) {
+            uint col = l & 15u, row_base = l >> 4u;
+            for (uint e = 0u; e < 4u; e++) {
+                uint expected = (row_base + 2u * e) * 16u + col;
+                if (acc_f32[e] != float(expected) || acc_f16[e] != float16_t(expected)
+                    || a_f16[e] != float16_t(expected))
+                    match = false;
+            }
+        }
+    }
+    bool all_ok = subgroupAll(match);
+    if (gl_LocalInvocationID.x == 0u) {
+        pc.a.v[0] = all_ok ? 1u : 0u;
+        pc.a.v[1] = gl_SubgroupSize;
+    }
+}

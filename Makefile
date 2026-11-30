@@ -24,7 +24,8 @@ SHADERS := work/gemm_resident.spv work/gemm_tiled.spv work/gemm_staged.spv \
            work/resident.spv work/attention.spv \
            work/history.spv work/gemm_coopmat.spv work/gemm_batched.spv \
            work/gemm_f16acc.spv work/gemm_coopmat_int8.spv work/gemm_staged_int8.spv \
-           work/window_attention.spv work/window_block.spv work/global_attention.spv \
+           work/window_attention.spv work/window_block.spv work/window_block_b16.spv \
+           work/window_layout_probe.spv work/global_attention.spv \
            work/ffn_fused.spv work/image_preprocess.spv work/image_compose.spv work/image_stats.spv \
            work/image_history.spv work/image_preprocess_f64.spv work/image_compose_f64.spv \
            work/image_history_f64.spv
@@ -265,6 +266,11 @@ work/gemm_staged_int8.spv: src/gpu/gemm_staged_int8.comp
 	$(GLSL) -o $@ $<
 work/window_block.spv: src/gpu/window_block.comp src/gpu/publish.glsl src/gpu/specialize.glsl \
                        src/gpu/cosine_tree.glsl
+	$(GLSL) -o $@ $<
+work/window_block_b16.spv: src/gpu/window_block.comp src/gpu/publish.glsl src/gpu/specialize.glsl \
+                           src/gpu/cosine_tree.glsl
+	$(GLSL) -DBITS16=1 -o $@ $<
+work/window_layout_probe.spv: src/gpu/window_layout_probe.comp
 	$(GLSL) -o $@ $<
 work/global_attention.spv: src/gpu/global_attention.comp src/gpu/publish.glsl \
                            src/gpu/specialize.glsl src/gpu/cosine_tree.glsl

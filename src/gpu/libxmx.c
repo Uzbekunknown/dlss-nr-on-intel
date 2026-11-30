@@ -84,6 +84,12 @@ static struct {
 	int fused_by_column;      /* the fused kernels' shared-memory B by column, constant 4 */
 	int e4m3_magic;           /* the E4M3 rounding by a magic constant (publish.glsl), constant 5 */
 	int divide_f64;           /* the image shaders' division through double (xmx_init) */
+	int has_int16;            /* device supports shaderInt16 (xmx_init) */
+	int window_in_regs;       /* window_block.comp keeps intermediates in registers, constant 6 */
+	int window_bits16;        /* window_block uses window_block_b16.spv (-DBITS16=1) */
+	int window_slm_mode;      /* window_block SLM layout: 0=16KB, 1=12KB, 2=8KB, constant 7 */
+	int window_probed;        /* window_layout_probe.spv ran */
+	int window_layout_ok;     /* 8x16 Acc(f32/f16) matches A(f16) at subgroup 32 */
 	/* XMX_PIPELINE_STATS=FILE: what the driver's compiler made of each pipeline, appended to
 	 * FILE through VK_KHR_pipeline_executable_properties, where the device has it */
 	FILE *stats;
@@ -350,16 +356,17 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 			      const VkSpecializationInfo *specialization)
 {
 	/* Every pipeline also gets constant 1, half_round's spelling (publish.glsl), constant 2,
-	 * staged operand copies, constant 3, the staged GEMM's walk order (gemm_staged.comp), and
-	 * constant 4, the fused kernels' weights by column (ffn_fused.comp, window_block.comp), and
-	 * constant 5, the E4M3 rounding by a magic constant (publish.glsl). All are fixed in
-	 * xmx_init; a shader that does not declare one ignores its entry. */
-	VkSpecializationMapEntry entries[7];
-	unsigned char data[44];
+	 * staged operand copies, constant 3, the staged GEMM's walk order (gemm_staged.comp),
+	 * constant 4, the fused kernels' weights by column (ffn_fused.comp, window_block.comp),
+	 * constant 5, the E4M3 rounding by a magic constant (publish.glsl), and constants 6-8,
+	 * window_block's IN_REGS, SLM_MODE and SLM_U32_LEN. All are fixed in xmx_init /
+	 * xmx_window_block_init; a shader that does not declare one ignores its entry. */
+	VkSpecializationMapEntry entries[12];
+	unsigned char data[64];
 	uint32_t count = 0, size = 0;
 	if (specialization) {
-		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 5
-		    || specialization->dataSize > sizeof data - 5 * sizeof(VkBool32))
+		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 8
+		    || specialization->dataSize > sizeof data - 8 * sizeof(uint32_t))
 			FAIL("specialization too large", 0);
 		count = specialization->mapEntryCount;
 		size = (uint32_t)specialization->dataSize;
@@ -387,6 +394,21 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 	entries[count++] = (VkSpecializationMapEntry){ .constantID = 5, .offset = size, .size = sizeof magic };
 	memcpy(data + size, &magic, sizeof magic);
 	size += sizeof magic;
+	VkBool32 win_in_regs = (g.window_in_regs > 0) ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 6, .offset = size,
+						       .size = sizeof win_in_regs };
+	memcpy(data + size, &win_in_regs, sizeof win_in_regs);
+	size += sizeof win_in_regs;
+	uint32_t win_slm_mode = (win_in_regs == VK_TRUE) ? (uint32_t)g.window_slm_mode : 0u;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 7, .offset = size,
+						       .size = sizeof win_slm_mode };
+	memcpy(data + size, &win_slm_mode, sizeof win_slm_mode);
+	size += sizeof win_slm_mode;
+	uint32_t win_slm_u32 = win_slm_mode == 2u ? 2048u : (win_slm_mode == 1u ? 3072u : 4096u);
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 8, .offset = size,
+						       .size = sizeof win_slm_u32 };
+	memcpy(data + size, &win_slm_u32, sizeof win_slm_u32);
+	size += sizeof win_slm_u32;
 	VkSpecializationInfo constants = { .mapEntryCount = count, .pMapEntries = entries,
 					   .dataSize = size, .pData = data };
 
@@ -692,6 +714,11 @@ unsigned xmx_staged_calls(void) { return g.staged_calls; }
  * fragment there column-major, constant 4 (ffn_fused.comp, window_block.comp; xmx_init). */
 int xmx_fused_by_column(void) { return g.fused_by_column; }
 int xmx_e4m3_magic(void) { return g.e4m3_magic; }
+int xmx_has_int16(void) { return g.has_int16; }
+int xmx_window_layout_ok(void) { return g.window_layout_ok; }
+int xmx_window_in_regs(void) { return g.window_in_regs; }
+int xmx_window_bits16(void) { return g.window_bits16; }
+int xmx_window_slm_mode(void) { return g.window_slm_mode; }
 /* Whether the GPU image path takes its shaders' `_f64` builds, their division through double
  * (image_compose.comp; xmx_init). */
 int xmx_image_divide_f64(void) { return g.divide_f64; }
@@ -1179,6 +1206,31 @@ int xmx_init(const char *spv_path)
 	 * them. Mesa never minded. Asked for only where the device has it. */
 	VkPhysicalDeviceFeatures base;
 	vkGetPhysicalDeviceFeatures(g.pd, &base);
+	g.has_int16 = base.shaderInt16 == VK_TRUE;
+	g.window_in_regs = -1;
+	const char *win_regs = getenv("XMX_WINDOW_IN_REGS");
+	if (win_regs) {
+		if (!strcmp(win_regs, "1")) g.window_in_regs = 1;
+		else if (!strcmp(win_regs, "0")) g.window_in_regs = 0;
+		else FAIL("XMX_WINDOW_IN_REGS must be 0 or 1", 0);
+	}
+	g.window_bits16 = g.has_int16 ? -1 : 0;
+	const char *win_b16 = getenv("XMX_WINDOW_BITS16");
+	if (win_b16) {
+		if (!strcmp(win_b16, "1")) {
+			if (!g.has_int16) FAIL("XMX_WINDOW_BITS16=1 needs shaderInt16 on this device", 0);
+			g.window_bits16 = 1;
+		} else if (!strcmp(win_b16, "0")) g.window_bits16 = 0;
+		else FAIL("XMX_WINDOW_BITS16 must be 0 or 1", 0);
+	}
+	g.window_slm_mode = -1;
+	const char *win_slm = getenv("XMX_WINDOW_SLM_MODE");
+	if (win_slm) {
+		if (!strcmp(win_slm, "0")) g.window_slm_mode = 0;
+		else if (!strcmp(win_slm, "1")) g.window_slm_mode = 1;
+		else if (!strcmp(win_slm, "2")) g.window_slm_mode = 2;
+		else FAIL("XMX_WINDOW_SLM_MODE must be 0, 1 or 2", 0);
+	}
 	/* The GPU image path corrects its float divisions to the CPU's correctly rounded quotients
 	 * with a fused residual, and Mesa does not keep that residual exact: a ulp off in 7-17 % of
 	 * quotients, so the path was not the CPU's bytes there (HANDOFF 2026-11-22, night). Its
@@ -1216,6 +1268,7 @@ int xmx_init(const char *spv_path)
 	VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
 					 .pNext = stats ? (void *)&executables : (void *)&v11,
 					 .features.shaderInt64 = base.shaderInt64,
+					 .features.shaderInt16 = g.has_int16 ? VK_TRUE : VK_FALSE,
 					 .features.shaderFloat64 = g.divide_f64 ? VK_TRUE : VK_FALSE };
 	float prio = 1.0f;
 	VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -2352,13 +2405,150 @@ int xmx_rec_window_attention(int q, int k, int v, int bias, int out,
  * shared memory instead of written out as half and read back. One subgroup per 16 rows,
  * on the x axis of the grid, whose limit is 2^31-1 rather than y's 65535. Its profile
  * stamp is the base GEMM family's kind 31, which no plain GEMM's flags can reach. */
+static int sibling_spv_path(const char *path, const char *name, char *out, size_t cap)
+{
+	const char *slash = NULL;
+	for (const char *p = path; *p; p++)
+		if (*p == '/' || *p == '\\') slash = p;
+	size_t dir_len = slash ? (size_t)(slash - path + 1) : 0;
+	size_t name_len = strlen(name);
+	if (dir_len + name_len + 1 > cap) return -1;
+	if (dir_len) memcpy(out, path, dir_len);
+	memcpy(out + dir_len, name, name_len + 1);
+	return 0;
+}
+
+static int probe_window_layout(const char *probe_path)
+{
+	VkPipeline pipe = VK_NULL_HANDLE;
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	VkCommandBuffer cb = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	void *mapped = NULL;
+	int rc = -1;
+
+	VkBufferCreateInfo bi = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16,
+		.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+	VkResult r = vkCreateBuffer(g.dev, &bi, NULL, &buf);
+	if (r) FAIL("window layout probe buffer", r);
+	VkMemoryRequirements mr;
+	vkGetBufferMemoryRequirements(g.dev, buf, &mr);
+	uint32_t mt = memtype(mr.memoryTypeBits,
+			      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1);
+	if (mt == UINT32_MAX) { snprintf(g.err, sizeof g.err, "no host-visible memory for layout probe"); goto cleanup; }
+	VkMemoryAllocateFlagsInfo fl = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+					 .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
+				    .allocationSize = mr.size, .memoryTypeIndex = mt };
+	if ((r = vkAllocateMemory(g.dev, &ai, NULL, &mem))) { snprintf(g.err, sizeof g.err, "layout probe mem (%d)", (int)r); goto cleanup; }
+	if ((r = vkBindBufferMemory(g.dev, buf, mem, 0))) { snprintf(g.err, sizeof g.err, "layout probe bind (%d)", (int)r); goto cleanup; }
+	if ((r = vkMapMemory(g.dev, mem, 0, 16, 0, &mapped))) { snprintf(g.err, sizeof g.err, "layout probe map (%d)", (int)r); goto cleanup; }
+	memset(mapped, 0, 16);
+
+	if (build_pipeline(probe_path, g.rpl, &pipe)) goto cleanup;
+
+	VkCommandBufferAllocateInfo cba = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+					    .commandPool = g.cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+					    .commandBufferCount = 1 };
+	if ((r = vkAllocateCommandBuffers(g.dev, &cba, &cb))) { snprintf(g.err, sizeof g.err, "layout probe cb (%d)", (int)r); goto cleanup; }
+	VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	if ((r = vkCreateFence(g.dev, &fi, NULL, &fence))) { snprintf(g.err, sizeof g.err, "layout probe fence (%d)", (int)r); goto cleanup; }
+
+	VkBufferDeviceAddressInfo bda = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buf };
+	struct push p = { .a = (uint64_t)vkGetBufferDeviceAddress(g.dev, &bda) };
+
+	VkCommandBufferBeginInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+					 .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+	if ((r = vkBeginCommandBuffer(cb, &cbi))) { snprintf(g.err, sizeof g.err, "layout probe begin (%d)", (int)r); goto cleanup; }
+	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+	vkCmdPushConstants(cb, g.rpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+	vkCmdDispatch(cb, 1, 1, 1);
+	if ((r = vkEndCommandBuffer(cb))) { snprintf(g.err, sizeof g.err, "layout probe end (%d)", (int)r); goto cleanup; }
+
+	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb };
+	if ((r = vkQueueSubmit(g.q, 1, &si, fence))) { snprintf(g.err, sizeof g.err, "layout probe submit (%d)", (int)r); goto cleanup; }
+	if ((r = vkWaitForFences(g.dev, 1, &fence, VK_TRUE, 10ull * 1000000000ull))) {
+		if (r == VK_ERROR_DEVICE_LOST) g.lost = 1;
+		snprintf(g.err, sizeof g.err, "layout probe wait (%d)", (int)r);
+		goto cleanup;
+	}
+
+	const uint32_t *out = (const uint32_t *)mapped;
+	g.window_probed = 1;
+	g.window_layout_ok = (out[0] == 1u && out[1] == 32u) ? 1 : 0;
+	rc = 0;
+
+cleanup:
+	if (fence) vkDestroyFence(g.dev, fence, NULL);
+	if (cb) vkFreeCommandBuffers(g.dev, g.cpool, 1, &cb);
+	if (pipe) vkDestroyPipeline(g.dev, pipe, NULL);
+	if (mapped) vkUnmapMemory(g.dev, mem);
+	if (buf) vkDestroyBuffer(g.dev, buf, NULL);
+	if (mem) vkFreeMemory(g.dev, mem, NULL);
+	return rc;
+}
+
 int xmx_window_block_init(const char *path)
 {
 	if (!g.rready) FAIL("resident runtime not initialised", 0);
 	if (g.rblock) return 0;
+	const char *chosen = path;
+	char probe_buf[1024], b16_buf[1024];
+	int explicit_in_regs = g.window_in_regs;
+	if (explicit_in_regs != 0 && !g.window_probed) {
+		if (!(g.pin32 & 1)) {
+			if (explicit_in_regs == 1)
+				FAIL("XMX_WINDOW_IN_REGS=1 requires subgroupSizeControl for 32 lanes", 0);
+			g.window_probed = 1;
+			g.window_layout_ok = 0;
+		} else if (!sibling_spv_path(path, "window_layout_probe.spv", probe_buf, sizeof probe_buf)) {
+			FILE *pf = fopen(probe_buf, "rb");
+			if (pf) {
+				fclose(pf);
+				if (probe_window_layout(probe_buf) != 0) {
+					if (explicit_in_regs == 1) return -1;
+					g.window_probed = 1;
+					g.window_layout_ok = 0;
+				}
+			} else {
+				if (explicit_in_regs == 1)
+					FAIL("XMX_WINDOW_IN_REGS=1 requires window_layout_probe.spv beside window_block.spv", 0);
+				g.window_probed = 1;
+				g.window_layout_ok = 0;
+			}
+		}
+	}
+	if (explicit_in_regs < 0)
+		g.window_in_regs = ((g.pin32 & 1) && g.window_layout_ok) ? 1 : 0;
+	else if (explicit_in_regs == 1 && !((g.pin32 & 1) && g.window_layout_ok))
+		FAIL("XMX_WINDOW_IN_REGS=1 failed the driver fragment layout probe", 0);
+	if (g.window_slm_mode < 0)
+		g.window_slm_mode = g.window_in_regs ? 2 : 0;
+	if (g.window_slm_mode > 0 && !g.window_in_regs)
+		FAIL("XMX_WINDOW_SLM_MODE > 0 requires XMX_WINDOW_IN_REGS=1", 0);
+
+	const char *env_spv = getenv("XMX_WINDOW_BLOCK_SPV");
+	if (g.window_bits16 != 0 && !(env_spv && *env_spv)
+	    && !sibling_spv_path(path, "window_block_b16.spv", b16_buf, sizeof b16_buf)) {
+		FILE *bf = fopen(b16_buf, "rb");
+		if (bf) {
+			fclose(bf);
+			chosen = b16_buf;
+			g.window_bits16 = 1;
+		} else if (g.window_bits16 == 1) {
+			FAIL("XMX_WINDOW_BITS16=1 requested, but window_block_b16.spv was not found", 0);
+		} else {
+			g.window_bits16 = 0;
+		}
+	} else if (g.window_bits16 < 0) {
+		g.window_bits16 = 0;
+	}
+
 	free(g.rpaths[10]);
-	if (!(g.rpaths[10] = strdup(path))) FAIL("pipeline path allocation", 0);
-	return build_pipeline(path, g.rpl, &g.rblock);
+	if (!(g.rpaths[10] = strdup(chosen))) FAIL("pipeline path allocation", 0);
+	return build_pipeline(chosen, g.rpl, &g.rblock);
 }
 
 /* A 32-channel window block's attention half, one 8x8 window a workgroup

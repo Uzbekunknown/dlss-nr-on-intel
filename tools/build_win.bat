@@ -100,6 +100,7 @@ call :shader_def gemm_f16acc  gemm_coopmat_f16acc  ""
 call :shader_def gemm_tiled   gemm_resident        "-DRM=2 -DRN=2"
 call :shader_def gemm_staged32      gemm_staged "-DSTAGED_BM=32"
 call :shader_def gemm_staged32_deep gemm_staged "-DSTAGED_BM=32" "-DSTAGED_BK=64"
+call :shader_def window_block_b16   window_block "-DBITS16=1"
 rem The menu, twice: a storage image's declared format has to match the image's, so the HDR
 rem surface Aperture Desk Job presents (A2B10G10R10) cannot be written with the rgba8 build. The
 rem loop above already produced menu.spv without the define; this is the 10-bit one. A game on a
