@@ -1270,6 +1270,24 @@ class D3D12SteadyFrameTests(TransportCase):
         self.assertEqual(connection.replies[-1][0], 0)
         self.assertEqual(self.transport.armed["request"], request)   # armed again by its own bytes
 
+    def test_a_shrunk_frame_arms_them_at_render_scale_one(self):
+        # The proxy's `shrink` (SHRUNK): its frame ran at scale 1 (`handle`), so the steady frames
+        # after it take their graphs and settings at scale 1 too; C takes only frames that say SHRUNK
+        # as the one that armed it did (libxmx `serve_d3d12`).
+        scales = []
+        self.images.serve_table = lambda s, live: scales.append(live.render_scale) or True
+
+        def serve(s):
+            s.reason, s.served, s.got, s.connection, s.listening = 0, 0, 144, 55, 8
+            return 0
+        self.runtime.serve = serve
+        live = SimpleNamespace(path=None, live_path=None, render_scale=0.4)
+        for value, byte in ((7, 6), (9, 2), (11, 4)):
+            self.request(d3d12_packet(T.FRAME, value, driver_uuid=bytes(8) + bytes([byte]) + bytes(7)))
+            self.assertIsNotNone(self.transport.serve_c(self.server, live, ("h", "m"), None))
+        self.assertEqual(scales, [1.0, 0.4, 1.0])
+        self.assertEqual(live.render_scale, 0.4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3641,8 +3641,13 @@ static int serve_d3d12(struct xmx_serve_args *s, int *reset_here)
 	unsigned long long v, before;
 	memcpy(&v, s->bytes + 104, 8);
 	memcpy(&before, s->bytes + 128, 8);
-	unsigned flags = s->bytes[136];
-	if (!v || v >= 1ull << 62 || v <= s->value || (flags != 0 && flags != 2 && flags != 3)) return 0;
+	unsigned flags = s->bytes[136], word = flags & ~4u;
+	/* SHRUNK (4): the proxy made the frame smaller itself (its `shrink`), and the daemon ran the frame
+	 * that armed these at render scale 1 with the graphs for it; a frame that says otherwise is of
+	 * another kind, and the daemon's (2026-12-01). */
+	if (!v || v >= 1ull << 62 || v <= s->value || (word != 0 && word != 2 && word != 3)
+	    || (flags & 4u) != (s->request[136] & 4u))
+		return 0;
 	if (before && (before >= v || !s->motion_session)) return 0;
 	/* The history follows the motion only onto the frame answered last (`_frame_d3d12`), and the
 	 * table holds one kind of frame with a history behind it. */
@@ -3738,11 +3743,12 @@ int xmx_serve(struct xmx_serve_args *s)
 			/* `print_gpu_frame`'s line, its parts around the numbers made by the daemon. */
 			char line[512];
 			int n = snprintf(line, sizeof line,
-					 "%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s joined c%s",
+					 "%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c%s",
 					 s->head, s->last_total_ms / 1000.0, res->cut, net, s->middle, s->last_prep_ms, post,
 					 res->history ? (s->frame.follow ? "moved" : "still") : "none",
 					 reset_here ? " game-reset" : "",
-					 res->history && res->cut > s->frame.cut_limit ? " cut-over" : "", s->newline);
+					 res->history && res->cut > s->frame.cut_limit ? " cut-over" : "",
+					 s->d3d12 && (s->request[136] & 4u) ? " shrunk" : "", s->newline);
 			if (n > 0 && n < (int)sizeof line) WriteFile((HANDLE)s->log, line, (DWORD)n, &wrote, NULL);
 		}
 		CloseHandle(pipe);

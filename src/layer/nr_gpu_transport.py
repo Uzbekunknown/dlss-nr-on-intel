@@ -595,6 +595,10 @@ class GPUSharedTransport:
         if (context is None or not context.usable or self.active != armed["key"] or handles is None
                 or len(handles) > 1):
             return self._not_served("the session or the pipe")
+        if armed.get("d3d12") and shrunk(armed["p"]):
+            # A frame the proxy made smaller (`shrink`) ran at render scale 1 (`handle`), and so do the
+            # steady frames after it: C takes only frames that say SHRUNK as this one did.
+            live = _AtScaleOne(live)
         stamps = _settled_stamps(live)
         log = _stdout_handle()
         if stamps is None or log is None:
