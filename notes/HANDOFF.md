@@ -99,9 +99,9 @@ is deleted here, and its entry keeps the story.
     shape (#48).
 
   `one-build` (12-01) is `newnr` with INT8 out of the main line and `CMakeLists.txt` the one
-  build, the Makefile and `build_win.bat` driving it; it waits for the Windows side's first
-  build, then merges into `newnr` (below, 12-01, `one-build`). `media` holds the README's
-  pictures; `improve-int8` keeps the INT8 experiments.
+  build, the Makefile and `build_win.bat` driving it; built and checked on Linux and on Windows,
+  it merges into `newnr` at the maintainers' word (below, 12-01, `one-build`). `media` holds the
+  README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
   graph with every stage at depth 2, 31 blocks against 71, at 0.54-0.58 of A's time (`phase72`).
   The setup window takes B out of a DLL of 310.9.16 or later, and the panel switches the two in
@@ -240,6 +240,62 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The one build on Windows: `build_win.bat` through CMake with MSVC, against the old build, and a release from it (2026-12-01, Windows, branch `one-build`)
+
+The Next on Windows of the entry below, at `2c15dad`. Arc 140V, Intel 101.9150, Windows 11, on
+battery; MSVC 14.44 with Visual Studio Build Tools 2022's own CMake 3.31.6 and Ninja (its "C++
+CMake tools for Windows"); Vulkan SDK 1.4.357.
+
+- **One change: the configure needs a Python.** `CMakeLists.txt` registers the tree's Python
+  checks (`find_package(Python3 REQUIRED)`), so the first `build_win.bat` stopped at the
+  configure: this machine has no Python in the registry, and `python.exe` on `PATH` is the
+  Store's stub. The old `build_win.bat` needed none. It now hands CMake the interpreter
+  `NR_PYTHON` names (`-DPython3_EXECUTABLE`), the one with NumPy that `deploy.bat` and the daemon
+  take; without it CMake looks as before, and the error line says to set `NR_PYTHON`.
+  `docs/WINDOWS.md` says so.
+- **Built** from empty build folders with `NR_PYTHON` set: x64 and x86 in 25 s, no warning. Every
+  fixture compiles with MSVC, the seven new ones too, so no source changed.
+- **Against the old `build_win.bat`**, built at `newnr`'s head (`7b2dd30`) and at `5bcc2ad` (INT8
+  out with the old build, so this branch's own sources):
+  - `dumpbin /exports`: `libxmx.dll` 122 names, `5bcc2ad`'s (`newnr`'s 124 add `xmx_int8_init`
+    and `xmx_rec_gemm_int8`); `libnr_image.dll` 11, `libnr_alloc.dll` 5, `nr_layer.dll` and
+    `nr_layer32.dll` 3, `nr_vulkan_proxy.dll` and `nr_vulkan_proxy32.dll` 265: the same names.
+  - `dumpbin /dependents`: the same for every binary. No VCRUNTIME, MSVCP or UCRT DLL (the static
+    runtime). `libnr_image.dll` takes `VCOMP140.DLL`, MSVC's OpenMP, as it did
+    (`docs/WINDOWS-PORT.md`); `libxmx.dll` and the probe take `vulkan-1.dll`; the layer and the
+    proxy neither. The 32-bit pair is x86.
+  - Each binary is 0.5-1 KB larger: CMake's link embeds its default manifest, `asInvoker` alone,
+    as a `.rsrc` section.
+  - The 28 shaders both make are the same bytes. CMake adds the three `_f64` image shaders, which
+    a release needs and the old build left to be compiled by hand. The old build also made
+    `gemm_coopmat_batched.spv` and `gemm_coopmat_f16acc.spv`, by-products of its loop over the
+    sources that nothing loads (`gemm_batched.spv` and `gemm_f16acc.spv` are their builds).
+  - The same speed: `frame_replay.py`, B at 320x512, 3 pairs a run, six runs alternating the two
+    builds of `5bcc2ad`'s sources: the captured graph 12.8-13.2 ms with the old build and
+    12.2-13.9 with CMake's, the blocks one by one 31.2-35.7 and 25.1-32.4, the one submission
+    14.5-14.9 and 14.3-17.4. The same heads.
+- **CTest** in `work\cmake-msvc`: 69 of 69 in 8 min, the 72 that MinGW's build registered at the
+  12-01 landing less the three INT8 tests.
+- `build_xess.bat` with no warning; `test_nr_xess` all passed, `test_xess_panel` no failure.
+- `frame_replay.py`'s heads as on Linux: B 576x1024 `edcbf478`/`acbd05d9`, 320x512
+  `df409ac4`/`b6d9870b`, A 320x512 `3e37b87c`/`29d613d2`, its three modes bit-identical.
+- `run_tests.py --only cpu,gpu` 63 of 68, failing the five that failed at the 12-01 landing (Unix
+  socket paths and Linux-built fixtures). `test_surface_policy`, which failed with the old build
+  for want of its fixture, passes.
+- publish_check, claims_check, build_check, knob_doc, `git diff --check`.
+- **A release from it** (`deploy.bat --release`, which runs the new `build_win.bat`; version
+  0.0.7.5, source `2c15dad`): its 1368 files are the 0.0.7.5 pre-release's 1380 less the twelve
+  INT8 files (their sources, tests, benches and `gemm_staged_int8.spv`). Its ZIP, checked on the
+  stand-in as a player gets it: Check, Install with both networks out of the 310.9.16 DLL, 501
+  frames with 0 rejected and 0 errors, the speed test, Save report with 19 checks and none
+  failing, Remove NR leaving the folder as before, and the window's self-test (105 controls, 218
+  keys). Its frames took 28 ms of GPU against 0.0.7.5's 9 on the same stand-in, prep and compose
+  slower with them; likely the driver's slow state for GPU-only work (below, 12-01, the speed
+  test), not the build: the shaders are the same bytes and the A/B above is level.
+- **Not run:** a game; Linux, where nothing changed (`build_win.bat` and `docs/WINDOWS.md`).
+
+**Next on Linux:** nothing. **Next on Windows:** the merge into `newnr` at the maintainers' word.
 
 ## One build description, CMake, on Linux and Windows; INT8 out of the main line; the test rules (2026-12-01, Linux, branch `one-build`)
 
