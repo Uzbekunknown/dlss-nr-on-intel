@@ -1237,8 +1237,10 @@ int xmx_init(const char *spv_path)
 		else FAIL("XMX_WINDOW_IN_REGS must be 0 or 1", 0);
 	}
 	/* The register handoffs, the 8 KB layout and the 16-bit build were timed on Intel's Windows driver
-	 * alone (2026-11-30): elsewhere each is off unless its variable asks, as the fused kernels' layout
-	 * by column was until Mesa had timed it (constant 4). */
+	 * alone (2026-11-30): elsewhere each is off unless its variable asks. Mesa's probe refuses the
+	 * handoffs, rightly: it packs an A operand's halves in pairs along K, which a float32 accumulator
+	 * is not, and forced past the probe they made B's network 8-15 % slower there, the window block
+	 * 38-50 % (HANDOFF 2026-12-01). */
 	int handoffs_by_default = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	g.window_bits16 = g.has_int16 && handoffs_by_default ? -1 : 0;
 	const char *win_b16 = getenv("XMX_WINDOW_BITS16");
@@ -2543,7 +2545,7 @@ static int ensure_window_layout_probed(const char *sibling_path, int explicit_in
 	char probe_buf[1024];
 	if (explicit_in_regs == 0 || g.window_probed) return 0;
 	if (explicit_in_regs < 0 && g.driver != VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
-		g.window_probed = 1;   /* not asked for, and not timed on this driver: no probe */
+		g.window_probed = 1;   /* not asked for, and off by default on this driver: no probe */
 		g.window_layout_ok = 0;
 		return 0;
 	}
