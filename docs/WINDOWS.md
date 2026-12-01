@@ -126,20 +126,22 @@ output bit for bit (phase71).
    driver.
 2. **The Vulkan SDK** (LunarG): the headers, `vulkan-1.lib`, `glslangValidator`. It sets
    `VULKAN_SDK`, which CMake reads.
-3. **MSYS2**, in its UCRT64 shell:
-   `pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,python-numpy}`. GCC 12 or newer —
-   the native passes need `_Float16`, which MSVC does not have, and CMake refuses MSVC for that
-   reason. OpenMP comes as `libgomp-1.dll`.
-   With a python.org Python instead of MSYS2's, set `NR_DLL_PATH` to the UCRT64 `bin` folder,
-   so `libnr_image.dll` finds `libgomp-1.dll` and `libwinpthread-1.dll`.
-4. **ImageMagick**, with `magick` on the `PATH`, for the still-frame tools.
-5. The same checkouts as on Linux — `work/vulkan-headers` is optional with the SDK,
+3. **Visual Studio's C++ tools** (MSVC) with its "C++ CMake tools for Windows" component, which
+   brings CMake and Ninja to the developer prompt; a CMake 3.21 or newer of your own on `PATH`
+   does as well. A release is built this way.
+4. Optionally **MSYS2**, in its UCRT64 shell, for the same build with gcc:
+   `pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,python-numpy}`, GCC 12 or newer
+   (the native passes' `_Float16`; MSVC converts halves through F16C instead). OpenMP comes as
+   `libgomp-1.dll`; with a python.org Python instead of MSYS2's, set `NR_DLL_PATH` to the UCRT64
+   `bin` folder, so `libnr_image.dll` finds `libgomp-1.dll` and `libwinpthread-1.dll`.
+5. **ImageMagick**, with `magick` on the `PATH`, for the still-frame tools.
+6. The same checkouts as on Linux — `work/vulkan-headers` is optional with the SDK,
    `work/mlx-dlss` at `06a3e11` is not — and the weights, extracted from your own DLL by the same
    two Python commands as in docs/DEVS.md.
-6. **A checkout on a path of ASCII characters only**, such as `C:\dlss-nr`. Python hands the
+7. **A checkout on a path of ASCII characters only**, such as `C:\dlss-nr`. Python hands the
    runtime its shader paths as UTF-8 and the runtime opens them with `fopen`, which reads a path
    in the ANSI code page: a folder named in Cyrillic, as a user profile may be, fails to open.
-7. **`PYTHONUTF8=1`** in the environment for anything run by hand. Windows' Python opens text in
+8. **`PYTHONUTF8=1`** in the environment for anything run by hand. Windows' Python opens text in
    the ANSI code page, and the notes, the README and the knob table are UTF-8; CTest sets it for
    its own tests.
 
@@ -152,19 +154,21 @@ front of them.
 
 ## Build
 
-```sh
-cmake -G Ninja -S . -B work/cmake
-cmake --build work/cmake
-work/coopmat_probe
-ctest --test-dir work/cmake --output-on-failure
+```bat
+tools\build_win.bat
+work\coopmat_probe
+ctest --test-dir work\cmake-msvc --output-on-failure
 ```
 
-The layer is off by default in this build on Windows (`NR_BUILD_LAYER`), so CTest registers the
-compute tests and the tree's own checks, not the layer's. The layer, the daemon's named pipe and
-everything else build with MSVC instead: `tools\build_win.bat`, into the same `work/`, so keep
-one build per checkout (`docs/WINDOWS-PORT.md`). Both give the same heads.
+`build_win.bat` finds MSVC and runs `CMakeLists.txt` with it, the one build description there is
+(Linux's `make` runs the same file): x64 into `work\cmake-msvc`, and the 32-bit layer and Vulkan
+proxy with the x86 tools into `work\cmake-msvc32`. Every artifact lands in `work\`. CTest
+registers the compute tests and the tree's own checks; the layer's harness, which is Linux's,
+only with `-DNR_BUILD_LAYER=ON`. With MSYS2's gcc instead, `cmake -G Ninja -S . -B work/cmake`
+and `cmake --build work/cmake` build the same into the same `work/`, so keep one build per
+checkout; both give the same heads.
 
-Both builds also make `work/libnr_alloc.dll`, the daemon's NumPy allocator on Windows. Windows'
+Both builds make `work/libnr_alloc.dll`, the daemon's NumPy allocator on Windows. Windows'
 heap gives a freed block of about a megabyte or more straight back to the system, so every
 frame's full-frame arrays started on fresh pages and paid a page fault for each 4 KB: 12 700 a
 1280x720 frame, 30 000 at 1080p. The daemon now keeps those blocks from one frame to the next,

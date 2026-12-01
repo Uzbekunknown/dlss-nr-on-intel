@@ -112,8 +112,8 @@ the same laptop. The numbers above are what that decision should rest on.
 
 ## Done since, on the Arc 140V (2026-10-07)
 
-With `x86-64-v3` the floor of every build, it went in without a runtime check: `build_win.bat`
-defines `NR_F16C`, and `nr_image.c`'s MSVC arm converts with `vcvtps2ph` and `vcvtph2ps` on
+With `x86-64-v3` the floor of every build, it went in without a runtime check: the MSVC build
+defines `NR_F16C` (`build_win.bat` then; `CMakeLists.txt` since 2026-12), and `nr_image.c`'s MSVC arm converts with `vcvtps2ph` and `vcvtph2ps` on
 lane 0, since MSVC declares only their vector forms. For every one of the 2^32 floats the
 half's bits and the rounded value are the arithmetic's, and `test_native_image.py` (353
 checks now) stays byte-identical.

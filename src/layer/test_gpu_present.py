@@ -191,7 +191,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", help="launch this GPU test after obtaining the shared test slot")
     parser.add_argument("--fixture", type=Path, default=ROOT / "work/test_gpu_present.exe")
-    parser.add_argument("--layer", type=Path, default=ROOT / "work/libnr_layer.dll")
+    parser.add_argument("--layer", type=Path, default=ROOT / "work/nr_layer.dll")
     parser.add_argument("--output-dir", type=Path, help="new/empty result folder under this checkout's work directory")
     parser.add_argument("--frames", type=int, default=12, help="1..120 frames per swapchain")
     parser.add_argument("--extent", type=parse_extent, default=(128, 64), help="initial swapchain WIDTHxHEIGHT")

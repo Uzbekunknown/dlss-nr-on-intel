@@ -18,7 +18,7 @@ That is stated here rather than left to be noticed, because it changes how you s
 everything else. What it means in practice:
 
 - **Nothing is asserted that was not measured.** Every number in the notes has a program
-  behind it in `src/bench/`, and `make test` runs 70 programs of checks, including the
+  behind it in `src/bench/`, and `make test` runs 71 checks, including the
   native passes against the NumPy they replace byte for byte.
 - **The wrong turns are in the notes too**, deliberately. A hypothesis about shared-memory
   bank conflicts that measured 1.11x instead of the textbook 32x. A "driver bug" that
@@ -39,7 +39,7 @@ and since 2026-10-01 Intel's Windows driver and Mesa compute the graph bit for b
 
 | | Windows | Linux |
 | --- | --- | --- |
-| Install | the release ZIP and its setup window, in English, Chinese, Russian or Spanish | built from source with `make` or CMake |
+| Install | the release ZIP and its setup window, in English, Chinese, Russian or Spanish | built from source with `make` (CMake underneath) |
 | GPU driver | Intel's own | Mesa ANV |
 | Games | native Vulkan, and DirectX 8–11 through the DXVK 3.1.1 that setup puts beside the game, 64- and 32-bit; **DirectX 12 through the game's own XeSS, or its FSR 3.1 where it has no XeSS**, NR on the upscaler's output (Hogwarts Legacy so far, both ways) | whatever Proton runs, since DXVK and VKD3D-Proton come with it: DirectX 12 too (Mortal Kombat 1) |
 | Starting the game | any way at all — Steam, a shortcut, another launcher: setup puts a `vulkan-1.dll` beside the game that gives it NR | with NR's environment: the Steam launch option `nr-photo --steam` prints, or `nr-photo` itself |
@@ -63,10 +63,10 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   wrong (#48). So the daemon multiplies a small exact product at start-up and does not start
   where it comes back wrong (`FAIL: this GPU computes NR's matrix shape ...` in its log;
   `NR_SKIP_SHAPE_CHECK=1` runs it anyway, with a wrong picture). A Vulkan device alone is not enough, and the GPU report, which says whether these kernels run
-  and measures what the matrix units do, needs neither weights nor the rest of the build:
+  and measures what the matrix units do, needs no weights and builds only itself and its two shaders:
 
   ```sh
-  make work/coopmat_probe work/coopmat_bench8.spv work/coopmat_bench16.spv
+  make probe
   work/coopmat_probe      # also writes nr-gpu-report.txt
   ```
 
@@ -84,7 +84,7 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   integrated GPU; it has not been measured on a discrete card.
 - On Linux: Python 3 with NumPy, a C compiler, `glslangValidator` and the Vulkan loader. On
   Windows the release needs only your DLL: since 0.0.4 it brings its own Python. Building it
-  needs a 64-bit Python, MSVC and the Vulkan SDK (`tools/build_win.bat`,
+  needs a 64-bit Python, MSVC, CMake and the Vulkan SDK (`tools/build_win.bat`,
   [docs/WINDOWS.md](WINDOWS.md)). The network's output is the same on both, bit for bit.
 - **ImageMagick** for the still-frame tools, which read and write pictures through
   `magick`. The game path does not touch it.
@@ -110,7 +110,9 @@ git -C work/mlx-dlss checkout 06a3e11a8b68817127406ace5c764463543f699b
 make
 ```
 
-Alternatively, after fetching the same dependencies, build with CMake 3.21 or newer:
+The build is CMake's (3.21 or newer): `CMakeLists.txt` lists every source, flag and shader, on
+Linux and on Windows, and nothing else does. `make` configures `work/cmake` and builds; the same
+by hand is
 
 ```sh
 cmake -S . -B work/cmake
@@ -118,20 +120,20 @@ cmake --build work/cmake -j4
 ctest --test-dir work/cmake --output-on-failure
 ```
 
-This builds the current **Linux/XMX** runtime. It finds Vulkan headers in the SDK,
-system paths or `work/vulkan-headers`, and writes artifacts into `work/` so the existing
-daemon and launchers can use them. Choose a Python environment with
-`-DPython3_EXECUTABLE=/path/to/venv/bin/python`; it needs NumPy and the dependencies above.
-Use `-DNR_BUILD_LAYER=OFF` for a compute-only build, or `-DNR_BUILD_TESTS=OFF` to omit tests.
-The CMake build and additional GEMM checks are adapted from
-[andyvand's fork](https://github.com/andyvand/dlss-nr-on-vulkan); see `NOTICE`.
-Its macOS/Windows runtime and C frame library are separate changes, not included here.
-Both build the 32-bit layer, `work/libnr_layer32.so`, for 32-bit games, wherever a 32-bit
+It finds Vulkan headers in the SDK, system paths or `work/vulkan-headers`, and writes artifacts
+into `work/` so the daemon and launchers find them. Choose a Python environment with
+`-DPython3_EXECUTABLE=/path/to/venv/bin/python` (through `make`: `CMAKE_ARGS=...`); it needs
+NumPy and the dependencies above. Use `-DNR_BUILD_LAYER=OFF` for a compute-only build, or
+`-DNR_BUILD_TESTS=OFF` to omit tests. The CMake build and additional GEMM checks are adapted
+from [andyvand's fork](https://github.com/andyvand/dlss-nr-on-vulkan); see `NOTICE`. Its
+macOS/Windows runtime and C frame library are separate changes, not included here.
+It builds the 32-bit layer, `work/libnr_layer32.so`, for 32-bit games, wherever a 32-bit
 compiler and a 32-bit Vulkan loader are installed (on Arch, `lib32-glibc`, `lib32-gcc-libs`
-and `lib32-vulkan-icd-loader` from multilib). `make LAYER32=0` or `-DNR_BUILD_LAYER32=OFF`
-leaves it out. The two build the same shaders with the same flags and register the same tests
-— `src/tools/build_check.py` fails the suite when they part. Avoid running both at the same
-time because they write the same artifacts.
+and `lib32-vulkan-icd-loader` from multilib); `make LAYER32=0` or `-DNR_BUILD_LAYER32=OFF`
+leaves it out. On Windows `tools/build_win.bat` runs the same file with MSVC. Until 2026-12 the
+Makefile and `build_win.bat` were build descriptions of their own, which drifted apart;
+`src/tools/build_check.py` fails the suite if either compiles anything itself again, or if
+CMake misses a shader the runtime loads.
 
 Then extract the weights from your own DLL (needs `safetensors` as well as NumPy):
 
@@ -526,7 +528,8 @@ src/tools/    the DLL and weight-container readers, the players' reports read in
 docs/         the recovered architecture, written as a specification, and the setup guides
 dist-tools/   what a release sets up with: the Windows setup window, setup.bat, setup.sh
 scripts/      the release builder, DXVK's fetcher and the weight extractor
-tools/        the Windows build (build_win.bat) and the release scripts (deploy.bat, deploy.sh)
+tools/        the Windows build's driver (build_win.bat: CMake with MSVC) and the release
+              scripts (deploy.bat, deploy.sh)
 third_party/  Dear ImGui, which draws the panel in the game
 licenses/     the licence texts of code taken in from other projects
 notes/        what was measured, including the measurements that turned out wrong,
@@ -541,7 +544,7 @@ make test                      # every check, once
 XMX_STAGING=1 make test-gpu    # the ones that open the device, with its buffers unmapped
 ```
 
-70 programs on Linux, including the layer's wire protocol, the native host passes
+71 checks on Linux, including the layer's wire protocol, the native host passes
 against the NumPy they replace byte for byte, the interface mask down to the
 byte, the temporal path against MLX-DLSS's own composition, and the panel driven through
 a pseudo-terminal. The pages are checked too: the knob and frame-time tables in
@@ -564,9 +567,10 @@ test` used to. A failure does not stop the run.
 them, and `--serial` runs them one at a time in the list's order. The memory mode changes only
 what opens the device, so `make test-gpu` runs just those.
 
-CTest registers the same scripts for the CMake build above, and on Windows, where there is no
-`make`, it is the runner, with the Windows-only checks besides. `src/tools/build_check.py`
-fails the suite when a script `make test` runs is missing from it.
+CTest registers the same scripts for the CMake build above (`ctest --test-dir work/cmake`), and
+on Windows, where there is no `make`, it is the runner (`ctest --test-dir work\cmake-msvc` after
+`build_win.bat`), with the Windows-only checks besides. `src/tools/build_check.py` fails the
+suite when a script `make test` runs is missing from it.
 
 `src/tools/publish_check.py` keeps NVIDIA's binaries and weights out of the repository: it checks
 the tracked tree on every `make test`, and `make publish-check` walks the whole history as well,

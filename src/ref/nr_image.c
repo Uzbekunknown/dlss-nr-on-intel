@@ -69,8 +69,8 @@
  *
  * GCC and Clang give us `_Float16`, which is the hardware conversion and one
  * instruction. MSVC has no such type, so on Windows a half is carried as its sixteen
- * bits and a float is recovered from them. `build_win.bat` defines NR_F16C: F16C is part
- * of the x86-64-v3 floor the other two builds compile for, and its `vcvtps2ph` and
+ * bits and a float is recovered from them. The MSVC build defines NR_F16C (CMakeLists.txt):
+ * F16C is part of the x86-64-v3 floor gcc and clang compile for, and its `vcvtps2ph` and
  * `vcvtph2ps` are that same instruction, one each way.
  *
  * Otherwise the bits come from `half_bits` further down, the arithmetic this file already

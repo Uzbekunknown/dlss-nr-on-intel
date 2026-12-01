@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""build_check — the Makefile and CMakeLists.txt must build the same things.
+"""build_check — CMakeLists.txt is the one build, and it builds what the runtime needs.
 
-Two build systems write the same artifacts into `work/`, and one of them drifts whenever a
-change lands in the other: on 2026-09-27 CMake built 10 of the 19 shaders the runtime loads,
-compiled the native passes without OpenMP or `-fno-trapping-math`, and registered 13 fewer
-tests than `make test` runs — while the README offered it as the equal of `make`. This fails
-the suite instead:
+There were three build descriptions until 2026-12 - the Makefile, CMakeLists.txt and
+tools/build_win.bat - and one drifted whenever a change landed in another: on 2026-09-27
+CMake built 10 of the 19 shaders the runtime loads, compiled the native passes without OpenMP
+or `-fno-trapping-math`, and registered 13 fewer tests than `make test` runs. Now CMakeLists.txt
+is the only one, and the Makefile and build_win.bat only drive it. This fails the suite when:
 
-- every shader the runtime loads is built by both, from the same source with the same defines;
-- every script `make test` runs is registered with CTest;
-- the native passes get the flags their contract rests on in both, and the same CPU floor.
+- a shader the runtime, the layer or a release names is not built by CMake, or is built from a
+  source that is not there;
+- a script `make test` runs is not registered with CTest;
+- the native passes lose a flag their bytes rest on, with gcc or with MSVC, or the CPU floor
+  becomes this machine's;
+- the Makefile or build_win.bat starts compiling something itself again.
 """
 import pathlib
 import re
@@ -25,46 +28,33 @@ def check(name, ok, detail=""):
         FAILURES.append(name)
 
 
-def loaded_shaders():
-    """The SPIR-V the runtime opens: the device path's modules and libxmx itself."""
-    names = set()
-    for path in ("src/gpu/xmxres.py", "src/gpu/xmx.py", "src/gpu/libxmx.c"):
-        names |= set(re.findall(r"([A-Za-z0-9_]+\.spv)",
-                                (ROOT / path).read_text(encoding="utf-8")))
+def named_shaders():
+    """The SPIR-V the runtime and the layer open, and the ones a release carries for the daemon's
+    probe and the GPU report: the files scripts/build_release.py scans, by the same rule."""
+    names = {"half_probe.spv", "coopmat_bench8.spv", "coopmat_bench16.spv"}
+    sources = [ROOT / "src/gpu/xmxres.py", ROOT / "src/gpu/xmx.py", ROOT / "src/gpu/libxmx.c"]
+    sources += sorted((ROOT / "src/layer").glob("*.c")) + sorted((ROOT / "src/layer").glob("*.h"))
+    for path in sources:
+        names |= set(re.findall(r"([A-Za-z0-9_]+\.spv)", path.read_text(encoding="utf-8")))
     return names
 
 
-def make_shaders(text):
-    """{spv: (source, defines)} from the Makefile's rules."""
-    rules = {}
-    text = text.replace("\\\n", " ")                  # join continued prerequisite lines
-    for match in re.finditer(r"^work/([A-Za-z0-9_]+\.spv):\s*(\S+)[^\n]*\n\t\$\(GLSL\)([^\n]*)",
-                             text, re.M):
-        defines = tuple(sorted(re.findall(r"-D\S+", match.group(3))))
-        rules[match.group(1)] = (match.group(2), defines)
-    return rules
-
-
 def cmake_shaders(text):
+    """{spv: source} from nr_shader(...) and nr_shader_env(<env> ...)."""
     rules = {}
-    for match in re.finditer(r"^nr_shader\(([^\s)]+)\s+([^\s)]+)([^)\n]*)\)", text, re.M):
-        rules[match.group(1)] = (match.group(2), tuple(sorted(re.findall(r"-D\S+", match.group(3)))))
-    return rules
+    for match in re.finditer(r"^\s*nr_shader\(([^\s)]+)\s+([^\s)]+)", text, re.M):
+        rules[match.group(1)] = match.group(2)
+    for match in re.finditer(r"^\s*nr_shader_env\(\S+\s+([^\s)]+)\s+([^\s)]+)", text, re.M):
+        rules[match.group(1)] = match.group(2)
+    return {spv: source for spv, source in rules.items() if "$" not in spv}   # not the macro
 
 
-def make_tests(text):
-    """The scripts `make test` runs: those its recipe names, and when that is the runner, the
-    runner's own list."""
-    block = text[text.index("\ntest:"):]
-    block = block[:block.index("\n\n")]
-    scripts = set(re.findall(r"python3 (src/\S+\.py)", block))
-    if "src/tools/run_tests.py" in scripts:
-        scripts.discard("src/tools/run_tests.py")
-        sys.path.insert(0, str(ROOT / "src" / "tools"))
-        import run_tests
-        scripts |= {check.name.split()[0] for check in run_tests.CHECKS
-                    if check.name.split()[0].endswith(".py")}
-    return scripts
+def make_tests():
+    """The scripts `make test` runs: src/tools/run_tests.py's list."""
+    sys.path.insert(0, str(ROOT / "src" / "tools"))
+    import run_tests
+    return {check.name.split()[0] for check in run_tests.CHECKS
+            if check.name.split()[0].endswith(".py")}
 
 
 def cmake_tests(text):
@@ -78,34 +68,59 @@ def cmake_tests(text):
     return scripts
 
 
+def branch(text, condition):
+    """The body of the first `if(<condition>)` ... `else()` in the native passes' section."""
+    start = text.index("add_library(nr_image SHARED")
+    section = text[start:text.index("\nendif()", start)]
+    head = section.index(f"if({condition})")
+    return section[head:section.index("else()", head)] if "else()" in section[head:] else section[head:]
+
+
+def uncommented(text):
+    """CMake's code without its comments, which name the very flags they explain."""
+    return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in text.splitlines())
+
+
 def main():
-    make = (ROOT / "Makefile").read_text(encoding="utf-8")
-    cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    loaded = loaded_shaders()
-    in_make, in_cmake = make_shaders(make), cmake_shaders(cmake)
-    check(f"the runtime's {len(loaded)} shaders are all built by make",
-          loaded <= set(in_make), ", ".join(sorted(loaded - set(in_make))))
-    check(f"and all built by CMake", loaded <= set(in_cmake),
-          ", ".join(sorted(loaded - set(in_cmake))))
-    differ = sorted(name for name in set(in_make) & set(in_cmake) if in_make[name] != in_cmake[name])
-    check("each from the same source with the same defines", not differ,
-          "; ".join(f"{name}: make {in_make[name]} cmake {in_cmake[name]}" for name in differ))
-    ran, registered = make_tests(make), cmake_tests(cmake)
+    cmake = uncommented((ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+    named, built = named_shaders(), cmake_shaders(cmake)
+    check(f"the {len(named)} shaders the runtime, the layer and a release name are built by CMake",
+          named <= set(built), ", ".join(sorted(named - set(built))))
+    missing = sorted(f"{spv} from {source}" for spv, source in built.items()
+                     if not (ROOT / source).is_file())
+    check(f"each of its {len(built)} from a source that is there", not missing, "; ".join(missing))
+
+    ran, registered = make_tests(), cmake_tests(cmake)
     check(f"CTest registers every script `make test` runs ({len(ran)})", ran <= registered,
           ", ".join(sorted(ran - registered)))
-    rule = re.search(r"^work/libnr_image\.so:[^\n]*\n((?:\t[^\n]*\n)+)", make, re.M).group(1)
+
+    gcc = cmake[cmake.index("add_library(nr_image SHARED"):]
+    gcc = gcc[gcc.index("else()"):gcc.index("\nendif()", gcc.index("else()"))]
     for flag in ("-ffp-contract=off", "-fno-fast-math", "-fno-trapping-math"):
-        check(f"the native passes get {flag} from both", flag in rule and flag in cmake)
-    check("and OpenMP from both", "-fopenmp" in rule and "OpenMP::OpenMP_C" in cmake)
-    # A release copies the library to other machines, so neither may build it for this one.
-    floor = re.search(r"^NR_IMAGE_ARCH \?= (\S+)$", make, re.M)
+        check(f"the native passes get {flag} from gcc", flag in gcc)
+    check("and OpenMP", "OpenMP::OpenMP_C" in gcc)
+    msvc = branch(cmake, "MSVC")
+    for flag in ("/fp:precise", "NR_F16C", "OpenMP::OpenMP_CXX", "LANGUAGE CXX"):
+        check(f"and {flag} from MSVC", flag in msvc)
+    # A release copies the library to other machines, so it may not be built for this one.
+    floor = re.search(r'set\(NR_IMAGE_ARCH "([^"]+)" CACHE', cmake)
     floor = floor.group(1) if floor else None
-    check("and the same CPU floor from both", bool(floor) and "$(NR_IMAGE_ARCH)" in rule
-          and f"PRIVATE {floor})" in cmake and floor != "-march=native", floor or "none")
+    check("the CPU floor is a fixed one", bool(floor) and "native" not in floor, floor or "none")
+
+    make = (ROOT / "Makefile").read_text(encoding="utf-8")
+    compiles = re.findall(r"^\t.*(?:\$\(CC\)|\$\(CXX\)|\bcc |\bgcc |glslangValidator|\$\(GLSL\)).*$",
+                          make, re.M)
+    check("the Makefile compiles nothing itself", not compiles, "; ".join(compiles[:3]))
+    windows = (ROOT / "tools" / "build_win.bat").read_text(encoding="utf-8")
+    compiles = [line for line in windows.splitlines()
+                if not line.lstrip().lower().startswith("rem")
+                and re.search(r"(?:^\s*|&&\s*)(?:cl|link)(?:\.exe)?\s+/|glslangValidator|%GLSL%",
+                              line, re.I)]
+    check("and neither does build_win.bat", not compiles, "; ".join(compiles[:3]))
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILED: " + ", ".join(FAILURES), flush=True)
         return 1
-    print("\nthe two build systems build the same things", flush=True)
+    print("\nCMakeLists.txt is the one build, and it builds what the runtime needs", flush=True)
     return 0
 
 

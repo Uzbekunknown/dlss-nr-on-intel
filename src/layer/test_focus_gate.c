@@ -16,7 +16,7 @@
  * whatever the test believed and said nothing about the layer - the failure mode this project has
  * already paid for once, when a test encoded the wrong contract and hid a real bug for a day.
  *
- * Build: tools\build_win.bat and the Makefile both compile nr_focus.c with this.
+ * Build: CMakeLists.txt compiles nr_focus.c with this, with MSVC (tools\build_win.bat).
  */
 #include "nr_focus.h"
 

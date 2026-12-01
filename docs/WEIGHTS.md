@@ -37,8 +37,8 @@ flowchart TD
     end
 
     subgraph build["build (this repo)"]
-        bw["tools/build_win.bat<br/>MSVC: layer, proxy, shaders,<br/>fixtures, NR-Setup.exe"]
-        cm["CMake / Makefile<br/>Linux: layer .so, CTest"]
+        bw["tools/build_win.bat<br/>CMakeLists.txt with MSVC: layer, proxy,<br/>shaders, fixtures, NR-Setup.exe"]
+        cm["make<br/>CMakeLists.txt on Linux: layer .so, CTest"]
         br["scripts/build_release.py<br/>release tree + ZIP"]
     end
 

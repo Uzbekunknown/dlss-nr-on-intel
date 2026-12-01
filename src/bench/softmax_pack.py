@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare native FP16 packing with the previous softmax on identical frame buffers.
 
-Build with `make work/attention_ab.spv`. A test-only specialization bit selects the
+`make` builds `work/attention_ab.spv` with the tests. A test-only specialization bit selects the
 old algorithm; the two captured graphs share all allocations and other shaders.
 Warm timings exclude compilation, allocation and capture.
 """

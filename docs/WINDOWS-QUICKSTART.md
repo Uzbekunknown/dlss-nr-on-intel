@@ -24,8 +24,9 @@ are background material. This page gives one MSVC setup path; MSYS2 is not neede
 - Install a **64-bit Python 3** from [python.org](https://www.python.org/downloads/windows/).
   The Python install manager or the classic launcher can provide the `py` command.
 - Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/)
-  with **Desktop development with C++**, including the MSVC x64 tools and Windows SDK.
-  Visual Studio Code alone does not provide the compiler.
+  with **Desktop development with C++**, including the MSVC x64 tools, the Windows SDK and
+  **C++ CMake tools for Windows** (CMake and Ninja; a CMake 3.21 or newer of your own on `PATH`
+  does as well). Visual Studio Code alone does not provide the compiler.
 - Install the Windows [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows).
   Reopen your terminal afterwards so `VULKAN_SDK` is available.
 
@@ -222,6 +223,7 @@ motion-vector path.
 | Symptom | What to check |
 | --- | --- |
 | `cl` not found | Use the x64 Native Tools prompt and install the C++ workload, not only VS Code. |
+| no CMake found | Add **C++ CMake tools for Windows** to the C++ workload, or put CMake 3.21+ on `PATH`. |
 | `VULKAN_SDK` is empty | Install the Windows Vulkan SDK and reopen the prompt. |
 | Store opens instead of Python | Use the explicit `.venv\Scripts\python.exe` path; verify Python was installed. |
 | `No module named numpy` or `safetensors` | Install into the same `.venv` named by `NR_PYTHON`. |

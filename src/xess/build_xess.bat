@@ -43,7 +43,7 @@ cl /nologo /O2 /W4 /std:c++17 /EHsc /c /Fo:"%OUT%\nr_xess_split.obj" "%HERE%nr_x
 if errorlevel 1 ( echo ERROR: nr_xess_split.cpp failed & exit /b 1 )
 rem The panel (nr_xess_panel.cpp): DXGI's Present hooked, the Vulkan layer's panel logic and ImGui
 rem panel drawn by a Direct3D 12 renderer. The layer's sources build with the layer's own flags, as
-rem tools\build_win.bat builds them; this tree's new C++ with /W4.
+rem CMakeLists.txt builds them for the layer; this tree's new C++ with /W4.
 cl /nologo /O2 /TP /utf-8 /EHsc /DNDEBUG /D_WIN32 /DIMGUI_DEFINE_MATH_OPERATORS /I"%IMGUI%." /I"%LAYER%." /Fo"%OUT%\\" /c "%IMGUI%imgui.cpp" "%IMGUI%imgui_draw.cpp" "%IMGUI%imgui_tables.cpp" "%IMGUI%imgui_widgets.cpp" "%LAYER%nr_menu_ui.cpp"
 if errorlevel 1 ( echo ERROR: the panel's ImGui objects failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c++17 /utf-8 /EHsc /DNDEBUG /DIMGUI_DEFINE_MATH_OPERATORS /I"%IMGUI%." /I"%LAYER%." /I"%OUT%" /Fo"%OUT%\\" /c "%LAYER%nr_menu_ui_d3d12.cpp" "%HERE%nr_xess_panel.cpp"

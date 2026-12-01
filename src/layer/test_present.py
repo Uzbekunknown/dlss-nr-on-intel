@@ -258,7 +258,7 @@ def validation_is_live():
 
 def main():
     if not BINARY.exists():
-        print("present: skipped (make work/test_present first) — a skip is not a pass")
+        print("present: skipped (`make` builds work/test_present) — a skip is not a pass")
         return 0
     if not (LAYER / "VkLayer_dlss_nr.json").exists():
         subprocess.run([sys.executable, str(ROOT / "src" / "layer" / "prepare_layer.py"),

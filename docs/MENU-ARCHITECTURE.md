@@ -391,6 +391,10 @@ thing".** The latter needs a human, and needs re-reading after every English rev
 
 ## 7. Build: one source tree, five build systems
 
+*Since 2026-12 there is one: `CMakeLists.txt`, which Linux's `make` and Windows' `build_win.bat`
+(MSVC, x64 and x86) both run. This section is the review as it stood, and the line numbers below
+are the old `build_win.bat`'s.*
+
 | build | target | status |
 |---|---|---|
 | MSVC (`build_win.bat`) | `nr_layer.dll` / `nr_layer32.dll` + 7 fixtures | ✅ works, links the menu sources |

@@ -67,8 +67,8 @@
  * was called without a declaration, so C assumed it returned `int` - and MSVC, whose C4013 is a
  * level-3 warning, said nothing at its default level. GCC refuses the file outright, which is what
  * the maintainer's MinGW and Linux runs hit. The same mistake in a different file truncated a
- * 64-bit pointer and crashed a game one round earlier; `build_win.bat` now passes `/we4013`, so
- * MSVC makes it an error rather than relying on anyone noticing. */
+ * 64-bit pointer and crashed a game one round earlier; the MSVC build passes `/we4013`
+ * (CMakeLists.txt), so MSVC makes it an error rather than relying on anyone noticing. */
 #include "nr_menu_layer.h"
 
 /* ------------------------------------------------------------------ diagnostics
@@ -616,7 +616,7 @@ static void ensure_daemon(void)
 	const char *daemon = getenv("NR_DAEMON");
 	if (!daemon || !*daemon) {
 		/* Where the daemon sits relative to the library, in the layouts this tree and
-		 * its Makefile produce:
+		 * its build produce:
 		 *   <dir>/nr_daemon.py              flat deployment
 		 *   <dir>/src/layer/nr_daemon.py    a checkout, library beside the sources
 		 *   ../src/layer/nr_daemon.py       `make` builds the library into work/ and
