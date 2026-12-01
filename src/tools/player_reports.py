@@ -107,7 +107,10 @@ def digest(report, issue=None):
         cases.append({"size": [case.get("width"), case.get("height")],
                       "render_scale": case.get("render_scale"), "field": case.get("network"),
                       "network_ms": case.get("network_ms"), "round_trip_ms": case.get("round_trip_ms"),
-                      **({"network": case["preset"]} if case.get("preset") else {})})
+                      **({"network": case["preset"]} if case.get("preset") else {}),
+                      # The round trip's path: "gpu" since 2026-12-01 on Windows, the frame on the
+                      # GPU as a game's; none before, when every test took the daemon's pipe.
+                      **({"path": test["path"]} if test.get("path") else {})})
     created = report.get("created_utc") or ""
     return {
         "issue": issue, "date": created[:10] or None, "release": release_of(report),

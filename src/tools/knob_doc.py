@@ -76,8 +76,9 @@ def players():
              "140V (`notes/players-20261103.md`). Since 0.0.2 the Windows release keeps a game's "
              "frames on the GPU, and each frame waits for this time plus a few ms of NR's passes "
              "around the network before the game draws its next. The test's round trip, which the "
-             "setup window also "
-             "shows, still goes through the CPU and reads higher. The fixed part is what a frame "
+             "setup window also shows, takes that path too since 2026-12-01, from the frame's first "
+             "submission to its answer, wherever setup's GPU path is on; before, it went through the "
+             "CPU and read higher. The fixed part is what a frame "
              "costs whatever its size, fitted over fields up to "
              f"{player_reports.GAME_FIELDS_MP:g} megapixels, the sizes games run at.", "",
              "| GPU | network | " + " | ".join(f"{w}x{h}, {s:.1f}" for (w, h), s in SHOWN)

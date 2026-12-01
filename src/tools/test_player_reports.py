@@ -66,6 +66,11 @@ class Digest(unittest.TestCase):
         self.assertEqual(got["game_exe"], "NuclearOption.exe")
         self.assertEqual(got["speed_test"]["networks_named"], ["B"])
         self.assertEqual(got["speed_test"]["cases"][0]["field"], [512, 320])
+        # A test from before 2026-12-01 names no path (it took the pipe); a later one keeps its own.
+        self.assertNotIn("path", got["speed_test"]["cases"][0])
+        newer = report()
+        newer["speed_test"]["path"] = "gpu"
+        self.assertEqual(P.digest(newer)["speed_test"]["cases"][0]["path"], "gpu")
 
     def test_frames_both_paths(self):
         frames = {f["transport"]: f for f in P.digest(report())["frames"]}

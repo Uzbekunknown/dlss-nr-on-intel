@@ -41,7 +41,7 @@ free, to fill the cheapest frame it lands on — 640x360 runs as 0.5 for anythin
 
 <!-- players:begin -->
 
-The network's own time a frame, in ms, from the setup window's speed test: the latest report for each GPU and network, from players and from this project's Arc 140V (`notes/players-20261103.md`). Since 0.0.2 the Windows release keeps a game's frames on the GPU, and each frame waits for this time plus a few ms of NR's passes around the network before the game draws its next. The test's round trip, which the setup window also shows, still goes through the CPU and reads higher. The fixed part is what a frame costs whatever its size, fitted over fields up to 0.45 megapixels, the sizes games run at.
+The network's own time a frame, in ms, from the setup window's speed test: the latest report for each GPU and network, from players and from this project's Arc 140V (`notes/players-20261103.md`). Since 0.0.2 the Windows release keeps a game's frames on the GPU, and each frame waits for this time plus a few ms of NR's passes around the network before the game draws its next. The test's round trip, which the setup window also shows, takes that path too since 2026-12-01, from the frame's first submission to its answer, wherever setup's GPU path is on; before, it went through the CPU and read higher. The fixed part is what a frame costs whatever its size, fitted over fields up to 0.45 megapixels, the sizes games run at.
 
 | GPU | network | 640x360, 0.4 | 1280x720, 0.4 | 1920x1080, 0.4 | 1920x1080, 1.0 | fixed + per megapixel, ms | report |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |

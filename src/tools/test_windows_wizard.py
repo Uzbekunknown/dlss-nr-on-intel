@@ -2319,13 +2319,14 @@ class WizardFixture(unittest.TestCase):
         case = {"width": 640, "height": 360, "render_scale": 0.4, "network": [320, 320],
                 "network_ms": 23, "network_fps": 43.5, "round_trip_ms": 26.9,
                 "round_trip_min_ms": 25.0, "round_trip_max_ms": 29.0, "round_trip_fps": 37.2}
-        asked = []
+        asked, paths = [], []
 
         def run(command, timeout=10, env=None, emit=None, cwd=None):
             command = [str(part) for part in command]
             self.assertEqual(command[:3], [str(self.python), "-I", str(script)])
             self.assertEqual(command[command.index("--root") + 1], str(self.root))
             asked.append(command[command.index("--preset") + 1])
+            paths.append(command[command.index("--path") + 1])
             target = Path(command[command.index("--json") + 1])
             target.write_text(json.dumps({"ok": True, "error": None, "device": "Fixture GPU", "model_ready_s": 1.0,
                                           "preset": asked[-1], "blocks": 71 if asked[-1] == "A" else 31,
@@ -2342,6 +2343,8 @@ class WizardFixture(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         # Both networks the release carries, A first, whichever a game would run.
         self.assertEqual(asked, ["A", "B"])
+        # Along the path the profile's games take: on the GPU with setup's GPU path.
+        self.assertEqual(paths, ["gpu", "gpu"] if self.profile.gpu_image_path else ["pipe", "pipe"])
         saved = core._read_json(self.root / core.SPEED_TEST)
         self.assertEqual((saved["device"], saved["preset"]), ("Fixture GPU", "A, B"))
         self.assertEqual(saved["cases"], [dict(case, preset="A"), dict(case, preset="B")])
@@ -2361,6 +2364,13 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(core._read_json(report)["speed_test"]["device"], "Fixture GPU")
         # Run once after a first installation: the next one is not due.
         self.assertFalse(core.install(self.profile)["speed_test_due"])
+        # The path follows the profile's GPU path either way.
+        for gpu, path in ((False, "pipe"), (True, "gpu")):
+            paths.clear()
+            with patch.object(core, "_run", side_effect=run), \
+                    patch.object(core, "_system_metadata", return_value={}):
+                self.assertTrue(core.speed_test(replace(self.profile, gpu_image_path=gpu), preset="A")["ok"])
+            self.assertEqual(paths, [path])
 
     def test_the_speed_test_reads_the_network_off_the_daemons_line(self):
         # The daemon's start-up line as nr_daemon.py prints it, and as it did before 346d300: the

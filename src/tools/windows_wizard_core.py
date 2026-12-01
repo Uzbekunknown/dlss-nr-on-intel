@@ -2793,7 +2793,7 @@ def _speed_summary(profile):
     try:
         measured = _read_json(profile.root / SPEED_TEST, limit=256 * 1024)
         return {"device": measured.get("device"), "created_utc": measured.get("created_utc"),
-                "preset": measured.get("preset"),
+                "preset": measured.get("preset"), "path": measured.get("path"),
                 "cases": [{name: case.get(name) for name in ("preset", "width", "height", "render_scale", "network_ms",
                                                              "network_fps", "round_trip_ms", "round_trip_fps")}
                           for case in measured.get("cases", [])]}
@@ -2814,7 +2814,9 @@ def _daemon_answering(profile):
 
 def speed_test(profile, emit=None, preset=None):
     """NR's own speed on this PC, the daemon alone with no game, at the settings a release starts
-    at: src/bench/speed_test.py with the release's Python. Kept in SPEED_TEST, with the PC, for
+    at and along the path the profile's games take (on the GPU with setup's GPU path, over the
+    daemon's pipe without it; since 2026-12-01, before which it always took the pipe):
+    src/bench/speed_test.py with the release's Python. Kept in SPEED_TEST, with the PC, for
     Save report, so testers' reports say what each GPU does at its best.
 
     `preset` is the network to measure, A or B. Left out, as the window's button leaves it, every
@@ -2855,8 +2857,11 @@ def speed_test(profile, emit=None, preset=None):
         if emit:
             emit(f"Measuring NR's network {name} on this GPU, without a game\n")
         run.unlink(missing_ok=True)
+        # The path a game's frames take: on the GPU where setup's GPU path keeps them there
+        # (layer_environment), over the daemon's pipe where it is off.
         got = _run([profile.python, "-I", script, "--root", profile.root, "--json", run,
-                    "--preset", name], timeout=900, emit=emit, cwd=profile.root)
+                    "--preset", name, "--path", "gpu" if profile.gpu_image_path else "pipe"],
+                   timeout=900, emit=emit, cwd=profile.root)
         try:
             measured = _read_json(run, limit=256 * 1024)
         except (OSError, ValueError):
