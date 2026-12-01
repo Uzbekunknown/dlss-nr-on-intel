@@ -82,9 +82,9 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   it for everything else — but it is no longer the difference between working and crawling.
   This is written from one owner's report and tested by forcing the same path on the
   integrated GPU; it has not been measured on a discrete card.
-- On Linux: Python 3 with NumPy, a C compiler, `glslangValidator` and the Vulkan loader. On
-  Windows the release needs only your DLL: since 0.0.4 it brings its own Python. Building it
-  needs a 64-bit Python, MSVC, CMake and the Vulkan SDK (`tools/build_win.bat`,
+- On Linux: Python 3 with NumPy, a C compiler, CMake 3.21 or newer, `glslangValidator` and the
+  Vulkan loader. On Windows the release needs only your DLL: since 0.0.4 it brings its own
+  Python. Building it needs a 64-bit Python, MSVC, CMake and the Vulkan SDK (`tools/build_win.bat`,
   [docs/WINDOWS.md](WINDOWS.md)). The network's output is the same on both, bit for bit.
 - **ImageMagick** for the still-frame tools, which read and write pictures through
   `magick`. The game path does not touch it.
