@@ -7,7 +7,7 @@ protocol mocks - and need not wait for the ones that do. Each check here has a k
 
 - `cpu`    no device, and its own temporary files and sockets: a pool of --jobs workers,
            running beside the GPU queue.
-- `gpu`    opens the Vulkan device (libxmx, the layer, the probe, gemm_runner): the GPU
+- `gpu`    opens the Vulkan device (libxmx, the layer, the probe): the GPU
            queue, --gpu-jobs at a time. One unless asked, as `make test` always held the
            device and CTest still does: several processes on the iGPU share its memory.
 - `heavy`  a `gpu` check that loads the whole network or starts a daemon: alone on the GPU
@@ -133,11 +133,8 @@ CHECKS = [
     py("src/tools/test_nr_weights.py", kind="cpu"),
     py("src/tools/test_windows_setup.py", kind="alone"),   # runs the real installer on Windows
     py("src/bench/frame_profile.py", "--tables", kind="cpu"),
-    py("src/gpu/test_gemm_int8.py", kind="gpu"),
-    py("src/gpu/test_gemm_int8_staged.py", kind="gpu"),
     py("src/gpu/test_window_block.py", kind="gpu"),
     py("src/gpu/test_global_attention.py", kind="gpu"),
-    py("src/gpu/test_int8_quant.py", kind="gpu"),
     py("src/gpu/test_gemm_residual.py", kind="gpu"),
     py("src/gpu/test_window_residual.py", kind="gpu"),
     py("src/gpu/test_window_attention.py", kind="gpu"),

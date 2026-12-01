@@ -94,8 +94,6 @@ nr_shader(history.spv src/gpu/history.comp)
 nr_shader(gemm_coopmat.spv src/gpu/gemm_coopmat.comp)
 nr_shader(gemm_batched.spv src/gpu/gemm_coopmat_batched.comp)
 nr_shader(gemm_f16acc.spv src/gpu/gemm_coopmat_f16acc.comp)
-nr_shader(gemm_coopmat_int8.spv src/gpu/gemm_coopmat_int8.comp)
-nr_shader(gemm_staged_int8.spv src/gpu/gemm_staged_int8.comp)
 nr_shader(window_attention.spv src/gpu/window_attention.comp)
 nr_shader(window_block.spv src/gpu/window_block.comp)
 nr_shader(window_block_b16.spv src/gpu/window_block.comp -DBITS16=1)
@@ -127,10 +125,6 @@ nr_output(xmx)
 add_executable(coopmat_probe src/probe/coopmat_probe.c)
 target_link_libraries(coopmat_probe PRIVATE nr_vulkan)
 nr_output(coopmat_probe)
-add_executable(gemm_runner src/gpu/gemm_runner.c)
-target_link_libraries(gemm_runner PRIVATE nr_vulkan)
-target_compile_options(gemm_runner PRIVATE -O2)
-nr_output(gemm_runner)
 
 # The Makefile's flags, for the Makefile's reasons: no contraction and no fast maths keep
 # the bytes the NumPy's; -fno-trapping-math lets the fused composition vectorise; OpenMP
@@ -483,8 +477,8 @@ if(NR_BUILD_TESTS)
     nr_test(tools_${name} "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/tools/test_${name}.py")
   endforeach()
   nr_test(profile_tables "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/bench/frame_profile.py" --tables)
-  foreach(name device_pick gemm_contract denorm input_fp16 compact_head gemm_int8 gemm_int8_staged
-      window_block global_attention int8_quant gemm_residual window_residual window_attention
+  foreach(name device_pick gemm_contract denorm input_fp16 compact_head
+      window_block global_attention gemm_residual window_residual window_attention
       gemm_qkv glue ffn_fused staged_partial staged32 staged_packed gemm_e4m3 gemm_by_column
       prefer_tiled epilogue specialization gpu_report_network
       softmax_pack qkv_fusion scratch_arena graph frame_execution resident)

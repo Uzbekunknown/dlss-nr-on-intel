@@ -23,7 +23,7 @@ SHADERS := work/gemm_resident.spv work/gemm_tiled.spv work/gemm_staged.spv \
            work/gemm_staged32.spv work/gemm_staged32_deep.spv work/attention_rows.spv \
            work/resident.spv work/attention.spv \
            work/history.spv work/gemm_coopmat.spv work/gemm_batched.spv \
-           work/gemm_f16acc.spv work/gemm_coopmat_int8.spv work/gemm_staged_int8.spv \
+           work/gemm_f16acc.spv \
            work/window_attention.spv work/window_block.spv work/window_block_b16.spv \
            work/window_layout_probe.spv work/global_attention.spv \
            work/ffn_fused.spv work/image_preprocess.spv work/image_compose.spv work/image_stats.spv \
@@ -47,7 +47,7 @@ else ifeq ($(LAYER32),1)
 LAYER32_TARGET := work/libnr_layer32.so
 endif
 
-all: work/libxmx.so work/libnr_layer.so $(LAYER32_TARGET) work/libnr_image.so work/gemm_runner work/half_probe.spv $(SHADERS) \
+all: work/libxmx.so work/libnr_layer.so $(LAYER32_TARGET) work/libnr_image.so work/half_probe.spv $(SHADERS) \
      work/coopmat_probe work/coopmat_bench8.spv work/coopmat_bench16.spv
 
 work:
@@ -258,12 +258,6 @@ work/attention_ab.spv: src/gpu/attention.comp src/gpu/publish.glsl src/gpu/speci
 	$(GLSL) -DSOFTMAX_AB -o $@ $<
 work/history.spv: src/gpu/history.comp
 	$(GLSL) -o $@ $<
-# Configuration 4, the integer twin. Built always; used only where
-# notes/improve-int8-bottleneck.md measured the trade as worth taking.
-work/gemm_coopmat_int8.spv: src/gpu/gemm_coopmat_int8.comp
-	$(GLSL) -o $@ $<
-work/gemm_staged_int8.spv: src/gpu/gemm_staged_int8.comp
-	$(GLSL) -o $@ $<
 work/window_block.spv: src/gpu/window_block.comp src/gpu/publish.glsl src/gpu/specialize.glsl \
                        src/gpu/cosine_tree.glsl
 	$(GLSL) -o $@ $<
@@ -275,11 +269,6 @@ work/window_layout_probe.spv: src/gpu/window_layout_probe.comp
 work/global_attention.spv: src/gpu/global_attention.comp src/gpu/publish.glsl \
                            src/gpu/specialize.glsl src/gpu/cosine_tree.glsl
 	$(GLSL) -o $@ $<
-
-# The one-shot runner behind test_gemm_int8.py and test_int8_quant.py: its own
-# instance and device per call, and the operand width read from the files.
-work/gemm_runner: src/gpu/gemm_runner.c | work
-	$(CC) $(CFLAGS) -o $@ $< -lvulkan
 
 # A 32-channel block's feed-forward in one pass, the hidden layer kept on chip.
 work/ffn_fused.spv: src/gpu/ffn_fused.comp $(GEMM_GLSL)
