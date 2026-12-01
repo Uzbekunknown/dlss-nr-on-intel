@@ -74,8 +74,8 @@ is deleted here, and its entry keeps the story.
   Python. What each brought is on its release page. Linux has run `make test` green at the code of
   every release, and builds from source there (`docs/DEVS.md`). **0.0.7.5** (`70adb11`, 12-01) is
   a pre-release, not the latest: a test build of `newnr` for #53's OptiScaler custom upscalers
-  (XMX-SR), its ZIP checked on the stand-in as a release's is; Linux's `make test` at its code is
-  still owed.
+  (XMX-SR), its ZIP checked on the stand-in as a release's is. Linux's `make test` ran green on
+  12-01 at `2e6f115`, whose C, shaders and layer are its own (below, 12-01, Linux).
 - **Branches.** `master` (the default) and `alchemist` hold 0.0.7 and the notes to 11-27
   (`f87f199`). `newnr` is ahead of them, and work lands there first:
   - NVIDIA's own DLL as a reference: parity, the activations between its passes, its knobs and
@@ -146,9 +146,6 @@ under that date. A closed item is deleted; its entry keeps the story.
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
 
 **Linux**
-- `make test` in both memory modes and CTest at `newnr`'s head: the daemon's cuts, the two
-  submissions and the C frame changed `nr_daemon.py`, `gpu_image_stats.py`, `gpu_image_pipeline.py`,
-  `xmxres.py` and `libxmx.c` (below, 11-26).
 - Network B in a game: `NR_PRESET=B` beside A, the look and the frame rate (archive, 10-17).
 - B's four full-resolution passes, proposed for the network's speed after the staged GEMM's walk
   (`6ef670e`): not started (archive, 11-04).
@@ -246,6 +243,53 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Linux at `newnr`'s head: the suite, CTest and the shape check green on Mesa; the register hand-offs refused there, and slower if forced (2026-12-01, Linux, branch `newnr`)
+
+The Next on Linux of the entries below, at `2e6f115`. Arc 140V, Mesa 26.2.7, Linux 7.2.15.
+
+- **Green:** `make` with no warning; `make test` 74 of 74 (3 min 26 s) and `XMX_STAGING=1 make
+  test` 74 of 74 (3 min 33 s, the seven GPU suites that print the mode saying `staging=True`);
+  CMake with no warning, CTest 73 of 73. 0.0.7.5's C, shaders and layer are these:
+  `70adb11..2e6f115` changes only Python, tests and docs (the shape check, the speed test).
+- **The shape check (#48) here:** the daemon's start-up check says `matrix shape: float16 8x16x16
+  into float32 exact on 8192 of 8192 values`, with the default kernel, with `XMX_PREFER_TILED=1`
+  and with `XMX_STAGING=1`; the whole check, Python's start and both probes, 0.49 s.
+- **The hand-offs (11-30): Mesa's probe says no, rightly.** `XMX_WINDOW_IN_REGS=1` and
+  `XMX_FFN_IN_REGS=1` stop at init with "failed the driver fragment layout probe". At 32 lanes Mesa
+  keeps an 8x16 float32 accumulator as the probe expects (lane l column l & 15, element e row
+  (l >> 4) + 2e), but an 8x16 A operand and an 8x16 half accumulator in pairs along K: lane l holds
+  columns 2(l & 7) and 2(l & 7) + 1 of rows l >> 3 and (l >> 3) + 4 (a 16x16 B: column l & 15, its
+  rows in pairs). So a float32 result handed on element by element is scrambled: past the probe (a
+  local build, not kept), `test_window_block` differs in 2048 of 2048 values and `test_ffn_fused`
+  in 1914 bytes.
+- **Nor would they pay there.** Forced past the probe, so with wrong values and with no re-layout
+  to pay for: `frame_profile.py --warm 25 --runs 5`, the device's ms, every run its own process, off
+  / on / on with `XMX_WINDOW_BITS16=1`, the order reversed each round, 4 rounds, the clock at 1950
+  MHz while busy, the GPU and CPU quiet (the script is not in the tree):
+
+  | | off | on | on, 16-bit |
+  | --- | --- | --- | --- |
+  | B 320x512 | 14.40-15.23 | 15.80-17.03 | 15.78-16.58 |
+  | B 448x768 | 26.80-26.85 | 30.46-32.26 | 29.90-30.60 |
+  | B 576x1024 | 43.33-43.97 | 49.01-50.01 | 48.42-49.10 |
+  | A 320x512 | 29.88-30.56 | 32.05-34.33 | 32.26-33.26 |
+
+  - Slower in 32 of 32 pairs: B's network 8-15 % by the median, A's 10-11 %.
+  - The window block 38-50 % slower (B 576x1024 11.0 -> 16.2-16.5 ms), in each of its layouts:
+    16.4 ms with 16 KB (`XMX_WINDOW_SLM_MODE=0`), 18.3 with 12, 16.5-16.7 with 8 (two rounds at
+    576x1024). Not spills: Mesa compiles its hand-off builds with none (3-6 without), 207-215 live
+    registers against 263-275, 6-10 % more instructions and -1 to +4 % of the compiler's cycle
+    estimate.
+  - The fused feed-forward level: -8 to +8 % by the median, as far apart as its two identical
+    builds (on, and on with the window block's 16-bit build) read.
+- **So they stay off on Mesa**, as libxmx has them: on by default on Intel's Windows driver alone,
+  the probe not run elsewhere unless asked. A Mesa build re-laying each result through a half
+  accumulator, whose order is the A operand's there, would start from these numbers: not worth it.
+  libxmx's comment and `docs/WINDOWS.md` say so; libxmx builds to the same bytes with the comment.
+- **Not run:** a game on Linux.
+
+**Next on Linux:** nothing owed. **Next on Windows:** nothing for this.
 
 ## The speed test along a game's path on the GPU; the daemon checks NR's matrix shape at start-up (#48) (2026-12-01, branch `newnr`)
 
