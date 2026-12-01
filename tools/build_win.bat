@@ -74,10 +74,15 @@ if not errorlevel 1 set "GENERATOR=Ninja"
 
 rem ---- x64 ----
 rem cl named outright: with MinGW's gcc on PATH too, CMake would otherwise take whichever it
-rem finds first.
+rem finds first. The Python CTest runs the checks with is named outright too where NR_PYTHON
+rem names it, the interpreter with NumPy that deploy.bat and the daemon take: the configure
+rem stops without a Python, and CMake's own search looks only in the registry and on PATH,
+rem where python.exe may be the Store's stub.
 echo [1/2] x64: configuring and building (%GENERATOR%) ...
-cmake -S "%REPO%" -B "%WORK%\cmake-msvc" -G "%GENERATOR%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl >nul
-if errorlevel 1 ( echo ERROR: the x64 configure failed & exit /b 1 )
+set "PYTHON_ARG="
+if defined NR_PYTHON set PYTHON_ARG="-DPython3_EXECUTABLE=%NR_PYTHON%"
+cmake -S "%REPO%" -B "%WORK%\cmake-msvc" -G "%GENERATOR%" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl %PYTHON_ARG% >nul
+if errorlevel 1 ( echo ERROR: the x64 configure failed. With no Python 3 found, set NR_PYTHON. & exit /b 1 )
 cmake --build "%WORK%\cmake-msvc" %TARGETS%
 if errorlevel 1 ( echo ERROR: the x64 build failed & exit /b 1 )
 

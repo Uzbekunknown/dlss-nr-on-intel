@@ -128,7 +128,9 @@ output bit for bit (phase71).
    `VULKAN_SDK`, which CMake reads.
 3. **Visual Studio's C++ tools** (MSVC) with its "C++ CMake tools for Windows" component, which
    brings CMake and Ninja to the developer prompt; a CMake 3.21 or newer of your own on `PATH`
-   does as well. A release is built this way.
+   does as well. A release is built this way. CMake's configure needs a 64-bit Python 3 with
+   NumPy, which CTest runs the checks with: `build_win.bat` hands it the one `NR_PYTHON` names,
+   and without it CMake looks in the registry and on `PATH`.
 4. Optionally **MSYS2**, in its UCRT64 shell, for the same build with gcc:
    `pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,python,python-numpy}`, GCC 12 or newer
    (the native passes' `_Float16`; MSVC converts halves through F16C instead). OpenMP comes as
