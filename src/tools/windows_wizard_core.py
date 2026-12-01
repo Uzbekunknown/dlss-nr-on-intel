@@ -2587,7 +2587,8 @@ def _elevated_game(profile, launch):
 def _new_log_state(complete=True):
     return {"offset": 0, "pending": b"", "identity": None, "prefix": None,
             "processed": 0, "rejected": 0, "errors": 0, "error_tail": deque(maxlen=30),
-            "last_frame": None, "network_shape": None, "half_probe": None, "allocator": False,
+            "last_frame": None, "network_shape": None, "half_probe": None, "shape_probe": None,
+            "allocator": False,
             "model_ready": None, "session": 0, "counts_complete": complete,
             "daemon_session": None, "gpu_fallbacks": []}
 
@@ -2614,6 +2615,11 @@ def _parse_log_line(state, line):
         state["half_probe"] = {"checked": "NOT CHECKED" not in line, "ok": None, "detail": line}
     if "half_round uses" in line and state["half_probe"]:
         state["half_probe"]["detail"] += "\n" + line
+    # NR's matrix shape (nr_daemon.check_device, issue #48): a line when it holds or is not
+    # checked; where it fails, the daemon stops with its FAIL line instead (below).
+    if line.startswith("matrix shape:"):
+        checked = "NOT CHECKED" not in line
+        state["shape_probe"] = {"checked": checked, "ok": True if checked else None, "detail": line}
     if line.startswith("model ready"):
         if state["model_ready"]:
             previous_session = state["session"]
@@ -2636,7 +2642,9 @@ def _parse_log_line(state, line):
     if any(word in line for word in ("frame rejected/failed", "GPU lost", "Traceback", "FAIL:", "ERROR", "unsupported VkFormat")):
         state["errors"] += 1
         state["error_tail"].append(line[:500])
-        if line.startswith("FAIL:") and state["half_probe"]:
+        if line.startswith("FAIL:") and "matrix shape" in line:
+            state["shape_probe"] = {"checked": True, "ok": False, "detail": line}
+        elif line.startswith("FAIL:") and state["half_probe"]:
             state["half_probe"]["ok"] = False
     match = re.match(r"^(\d+)x(\d+)\s+\S+\s+in\s+(\d+(?:\.\d+)?)s\s+change\s+(\S+)", line)
     if match:

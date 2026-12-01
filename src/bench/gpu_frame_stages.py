@@ -453,7 +453,7 @@ def main():
         raise SystemExit("the native CPU image library must be built for a fair baseline")
     if not nr_frame.WEIGHTS.is_file(): raise SystemExit(f"missing weights: {nr_frame.WEIGHTS}")
     # Match daemon startup, before this process creates its resident GPU context.
-    D.check_half_rounding()
+    D.check_device()
     keeping=nr_alloc if os.name=="nt" and nr_alloc.install() else None
     report=dict(metadata=metadata(),plan=plan,allocator_keeps_blocks=bool(keeping),smoke_only=cli.smoke,
         scope="daemon/image processing; synthetic fixture, in-memory control IO, no game/WSI capture",

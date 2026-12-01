@@ -2155,6 +2155,31 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(result["processed"], 0)
         self.assertEqual(result["errors"], 1)
 
+    def test_status_tells_the_matrix_shape_from_the_half_rounding(self):
+        # Issue #48: where NR's matrix shape is computed wrong the daemon stops with that FAIL line,
+        # after the half rounding held, and the window must not blame the rounding.
+        def parsed(*lines):
+            state = core._new_log_state()
+            for line in lines:
+                core._parse_log_line(state, line)
+            return state
+
+        failed = parsed("half rounding: bit-twiddled 0/90368, packHalf2x16 0/90368, float16_t 0/90368",
+                        "FAIL: this GPU computes NR's matrix shape (float16 8x16x16 into float32, 32 lanes) "
+                        "wrong on 8064 of 8192 values of an exact product. The network would draw a wrong "
+                        "picture, so NR does not start here (issue #48). NR_SKIP_SHAPE_CHECK=1 runs it anyway.")
+        self.assertFalse(failed["shape_probe"]["ok"])
+        self.assertIsNone(failed["half_probe"]["ok"])
+        self.assertEqual(failed["errors"], 1)
+        held = parsed("half rounding: bit-twiddled 0/90368",
+                      "matrix shape: float16 8x16x16 into float32 exact on 8192 of 8192 values",
+                      "model ready in 1s")
+        self.assertEqual((held["half_probe"]["ok"], held["shape_probe"]["ok"]), (True, True))
+        skipped = parsed("half rounding: NOT CHECKED (NR_SKIP_HALF_CHECK=1)",
+                         "matrix shape: NOT CHECKED (NR_SKIP_SHAPE_CHECK=1)", "model ready in 1s")
+        self.assertEqual((skipped["shape_probe"]["checked"], skipped["shape_probe"]["ok"]), (False, None))
+        self.assertEqual(skipped["errors"], 0)
+
     def test_gpu_daemon_diagnostics_persist_without_claiming_active_processing(self):
         log = self.root / "work/nr_daemon.log"
         metadata = {"pid": 1234, "python": "3.12", "device": "Intel Arc B580",

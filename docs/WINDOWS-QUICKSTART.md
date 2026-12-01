@@ -229,6 +229,7 @@ motion-vector path.
 | `WinError 126`, or a DLL exists but cannot load | Check its dependencies, including the x64 [Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), `vulkan-1.dll` and the MSVC OpenMP runtime. |
 | `cannot open spv` | Rebuild the shaders in the checkout named by `NR_ROOT`; check build failures. |
 | `model ready` never appears | Read `work\nr_daemon.log`; check weights, Python, DLL dependencies and the half probe. |
+| `FAIL: this GPU computes NR's matrix shape ... wrong` | The driver gets the float16 8x16x16 product the network is written for wrong (issue #48: an Arc A-series card under Mesa), so the daemon does not start. `NR_SKIP_SHAPE_CHECK=1` runs it anyway, with a wrong picture. |
 | Layer loaded, but no processed-frame lines | Check the actual game's Vulkan mode, the inherited launch environment, named-pipe name and trigger file. |
 | `GPU lost`, submit/fence error `-4` | Stop this daemon and restart after checking the driver/build and lowering the test resolution. An exited/lost device cannot recover inside the same daemon process. |
 | Very low FPS | Reduce the game's window resolution first; compare the logged GPU time and whether native image passes loaded. Linux FPS numbers are not a Windows promise. |

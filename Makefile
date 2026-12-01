@@ -30,7 +30,7 @@ SHADERS := work/gemm_resident.spv work/gemm_tiled.spv work/gemm_staged.spv \
            work/image_history.spv work/image_preprocess_f64.spv work/image_compose_f64.spv \
            work/image_history_f64.spv
 
-# half_probe.spv is built by `all` because the daemon needs it: check_half_rounding()
+# half_probe.spv is built by `all` because the daemon needs it: check_device()
 # runs it at start-up and refuses to run the graph if the driver's float16 conversion is
 # not what the build compiled in. It was only reachable through `bench`, so a plain
 # `make` left the daemon to start with the probe skipped.

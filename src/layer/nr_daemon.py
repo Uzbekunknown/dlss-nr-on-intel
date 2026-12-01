@@ -1537,62 +1537,125 @@ def process(connection, backend, args, width, height, vk_format, *, masked=False
         print(args.meter.report(), flush=True)
 
 
-def check_half_rounding(tolerance=0):
-    """Fail loudly if the driver stopped rounding float32 to half where the graph needs it.
+def check_device(tolerance=0):
+    """Fail loudly where this device would not compute the graph as written: the driver
+    stopped rounding float32 to half where the graph needs it, or it gets NR's matrix shape
+    wrong.
 
-    `float(float16_t(x))` is correct only while the compiler keeps the conversion. Mesa
-    folds it away - 360 428 of 360 704 values came back unrounded when this was written
-    (src/bench/half_probe.py) - and every vendor rounding point in publish.glsl then moves,
-    silently, per frame. The graph has been through that once; a driver update must not be
-    able to put it back without anyone noticing.
+    Half rounding. `float(float16_t(x))` is correct only while the compiler keeps the
+    conversion. Mesa folds it away - 360 428 of 360 704 values came back unrounded when this
+    was written (src/bench/half_probe.py) - and every vendor rounding point in publish.glsl
+    then moves, silently, per frame. The graph has been through that once; a driver update
+    must not be able to put it back without anyone noticing. Three spellings are compared
+    against numpy's float16 on values that cover ordinary numbers, half subnormals, overflow
+    and the edges, and the one libxmx compiles into `half_round` for this driver
+    (`xmx_half_by_cast`, `XMX_HALF_ROUND` to override) has to match exactly. It runs on
+    whatever XMX_UNARY_SPV names, the same entry point the graph's own unary passes use, so
+    it exercises the real path rather than a special case.
 
-    Three spellings are compared against numpy's float16 on values that cover ordinary
-    numbers, half subnormals, overflow and the edges, and the one libxmx compiles into
-    `half_round` for this driver (`xmx_half_by_cast`, `XMX_HALF_ROUND` to override) has to
-    match exactly. `NR_SKIP_HALF_CHECK=1` skips it for a machine where the probe
-    itself misbehaves, and says so in the log.
+    The matrix shape (issue #48). Every GEMM and fused kernel multiplies float16 8x16 by 16x16
+    into float32 at 32 lanes. libxmx tries that shape on a device that does not offer it
+    (`shape_unoffered`), since Arc A-series cards compute it exactly on Intel's Windows
+    driver though they offer only 8x8x16; under Mesa an A750 computes it wrong (127 of 128
+    values), and a game there would get a wrong picture without a word. So a GEMM on small
+    integers, whose products and sums are exact, has to come back exactly
+    (`matrix_shape_probe`), on every device.
 
-    Runs on whatever XMX_UNARY_SPV names, the same entry point the graph's own unary
-    passes use, so it exercises the real path rather than a special case.
+    `NR_SKIP_HALF_CHECK=1` and `NR_SKIP_SHAPE_CHECK=1` skip them, for a machine where a probe
+    itself misbehaves, and say so in the log.
     """
-    if os.environ.get("NR_SKIP_HALF_CHECK") == "1":
+    skip_half = os.environ.get("NR_SKIP_HALF_CHECK") == "1"
+    skip_shape = os.environ.get("NR_SKIP_SHAPE_CHECK") == "1"
+    if skip_half:
         print("half rounding: NOT CHECKED (NR_SKIP_HALF_CHECK=1)", flush=True)
-        return
-    spv = str(ROOT / "work" / "half_probe.spv")
-    if not pathlib.Path(spv).exists():
-        # Not fatal: a deployment that left the probe out still runs the graph.
-        print(f"half rounding: NOT CHECKED (no {spv})", flush=True)
+    if skip_shape:
+        print("matrix shape: NOT CHECKED (NR_SKIP_SHAPE_CHECK=1)", flush=True)
+    if skip_half and skip_shape:
         return
     # In a child process, deliberately. libxmx.c keeps its Vulkan state in process
     # globals, so a probe that builds a runtime inside this one resets state the graph is
     # about to build on - on the B580 every frame then comes back NaN (measured here:
     # all-black answers through the daemon, clean with NR_SKIP_HALF_CHECK=1, which is how
-    # this was found). A child keeps the probe's Vulkan lifetime out of the graph's.
+    # this was found). A child keeps the probes' Vulkan lifetime out of the graph's.
     # Its stdin is NUL: a daemon the layer spawned has no valid one, and asking Windows for
     # the parent's then fails with WinError 6 before the probe starts.
     r = subprocess.run(
-        [sys.executable, str(pathlib.Path(__file__).resolve()), "--half-probe"],
+        [sys.executable, str(pathlib.Path(__file__).resolve()), "--device-probe"],
         env={**os.environ, "NR_ROOT": str(ROOT),
              "PYTHONPATH": os.pathsep.join([str(ROOT / "src" / "gpu"),
                                             str(ROOT / "src" / "ref"),
                                             str(ROOT / "src" / "layer")])},
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    for line in (r.stdout or "").splitlines():
-        print(line, flush=True)
+    lines = (r.stdout or "").splitlines()
+    # The probe's own verdict is the reason the daemon stops, where stderr may hold nothing,
+    # and it goes out once: as that reason, since the daemon's stderr is the same log
+    # (nr_layer.c's spawn) and the speed test reports the reason.
+    said = [line for line in lines if line.startswith("FAIL:")] if r.returncode != 0 else []
+    for line in lines:
+        if line not in said:
+            print(line, flush=True)
     if r.returncode != 0:
-        raise SystemExit((r.stderr or "the half-rounding probe failed").strip())
+        raise SystemExit("\n".join(said) or (r.stderr or "").strip() or "the device probe failed")
 
 
-def half_probe_child():
-    """The probe as its own process: compare, print, exit 0 or 1."""
+def matrix_shape_probe(runtime, rows=128, cols=64, inner=256, seed=48):
+    """NR's matrix shape on this device, as the graph's plain GEMMs run it (`Runtime.gemm`:
+    float16 operands, float32 sums; extents that libxmx gives the staged kernel, or the tiled
+    one where `prefer_tiled` asks): small integers, whose products and sums float32 holds
+    exactly, so any difference from numpy's answer is the device's. Prints the verdict;
+    returns 0, or 1 where the device got it wrong."""
+    rng = np.random.default_rng(seed)
+    a = rng.integers(-4, 5, (rows, inner)).astype(np.float16)
+    b = rng.integers(-4, 5, (inner, cols)).astype(np.float16)
+    want = (a.astype(np.float64) @ b.astype(np.float64)).astype(np.float32)
+    left, right = runtime.buffer_from(a, np.float16), runtime.buffer_from(b, np.float16)
+    out = runtime.buffer(rows * cols)
+    runtime.begin()
+    runtime.gemm(left, right, out, rows, cols, inner)
+    runtime.submit()
+    got = out.download(np.float32, rows * cols).reshape(rows, cols)
+    wrong = int(np.count_nonzero(got != want))
+    total = rows * cols
+    unoffered = runtime.shape_unoffered
+    offer =(" (the device does not offer this shape; it is tried, as on Arc A-series)"
+             if unoffered else "")
+    if wrong:
+        print(f"FAIL: this GPU computes NR's matrix shape (float16 8x16x16 into float32, 32 lanes) "
+              f"wrong on {wrong} of {total} values of an exact product{offer}. The network would "
+              "draw a wrong picture, so NR does not start here (issue #48). "
+              "NR_SKIP_SHAPE_CHECK=1 runs it anyway.", flush=True)
+        return 1
+    print(f"matrix shape: float16 8x16x16 into float32 exact on {total} of {total} values{offer}",
+          flush=True)
+    return 0
+
+
+def device_probe_child():
+    """The probes as their own process: half rounding and the matrix shape, in one runtime;
+    print, exit 0 or 1."""
+    skip_half = os.environ.get("NR_SKIP_HALF_CHECK") == "1"
+    skip_shape = os.environ.get("NR_SKIP_SHAPE_CHECK") == "1"
     spv = str(ROOT / "work" / "half_probe.spv")
-    if not pathlib.Path(spv).exists():
+    half = not skip_half and pathlib.Path(spv).exists()
+    if not skip_half and not half:
+        # Not fatal: a deployment that left the probe out still runs the graph.
         print(f"half rounding: NOT CHECKED (no {spv})", flush=True)
+    if not half and skip_shape:
         return 0
     import xmxres
-    os.environ["XMX_UNARY_SPV"] = spv
+    if half:
+        os.environ["XMX_UNARY_SPV"] = spv
     probe = xmxres.Runtime()
+    failed = half_rounding_probe(probe) if half else 0
+    if not skip_shape:
+        failed |= matrix_shape_probe(probe)
+    return failed
+
+
+def half_rounding_probe(probe):
+    """Three spellings of the half rounding against numpy's float16 (`check_device`), on a
+    runtime whose unary passes run the probe shader; print, return 0 or 1."""
     rng = np.random.default_rng(3)
     values = np.concatenate([
         rng.standard_normal(1 << 16).astype(np.float32) * 4.0,      # ordinary
@@ -1760,8 +1823,8 @@ def _end_with_game_posix(pid):
 
 
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] == "--half-probe":
-        sys.exit(half_probe_child())
+    if len(sys.argv) == 2 and sys.argv[1] == "--device-probe":
+        sys.exit(device_probe_child())
 
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1876,7 +1939,7 @@ def run_owned(args):
     # Check the rounding the graph depends on before any frame is processed. Runs first,
     # while XMX_UNARY_SPV can still select the probe shader - the graph's own runtime is
     # built below and picks its shader then.
-    check_half_rounding()
+    check_device()
     backend = nr_frame.ResidentBackend(weights_path)
     # The model this daemon is running, and the one the settings asked for, so a change can be
     # told apart from a repeat. `refresh_model` swaps it; the panel's knob is the only writer.

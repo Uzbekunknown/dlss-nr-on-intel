@@ -59,7 +59,10 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   Battlemage) reports the same six configurations. **Arc A-series (Alchemist, Xe-HPG) is
   experimental**: its matrix units offer 8x8x16 only, so these kernels run there on a shape the
   hardware does not offer. Six A770s computed it exactly (issues #22 to #26 and #28), and one
-  A750 ran at 1-2 fps (#18). A Vulkan device alone is not enough, and the GPU report, which says whether these kernels run
+  A750 ran at 1-2 fps (#18), all on Intel's Windows driver; under Mesa an A750 computes it
+  wrong (#48). So the daemon multiplies a small exact product at start-up and does not start
+  where it comes back wrong (`FAIL: this GPU computes NR's matrix shape ...` in its log;
+  `NR_SKIP_SHAPE_CHECK=1` runs it anyway, with a wrong picture). A Vulkan device alone is not enough, and the GPU report, which says whether these kernels run
   and measures what the matrix units do, needs neither weights nor the rest of the build:
 
   ```sh

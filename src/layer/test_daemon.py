@@ -426,7 +426,72 @@ def model_swap_gpu_tests():
     print('model swap: the engine follows the network, the games imports survive')
 
 
+class FakeShapeRuntime:
+    """`Runtime.gemm`'s operands kept as arrays and the product numpy's, `wrong` values of it
+    off by one, as the driver of issue #48 had them."""
+
+    def __init__(self, wrong=0, unoffered=False):
+        self.wrong = wrong
+        self.shape_unoffered = unoffered
+
+    def buffer_from(self, array, dtype=np.float32):
+        return SimpleNamespace(data=np.ascontiguousarray(array, dtype=dtype))
+
+    def buffer(self, count, dtype=np.float32):
+        holder = SimpleNamespace(data=np.zeros(count, dtype))
+        holder.download = lambda kind, n: holder.data.astype(kind)[:n]
+        return holder
+
+    def begin(self):
+        pass
+
+    def submit(self):
+        return 1
+
+    def gemm(self, a, b, c, rows, cols, inner):
+        product = (a.data.reshape(rows, inner).astype(np.float32)
+                   @ b.data.reshape(inner, cols).astype(np.float32)).reshape(-1)
+        product[:self.wrong] += 1
+        c.data = product
+
+
+def device_probe_tests():
+    """The start-up probes (`check_device`): an exact product passes; one wrong value of it
+    refuses, naming issue #48 and how to run anyway; that verdict is what the daemon exits with;
+    with both probes skipped no child runs."""
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        assert daemon.matrix_shape_probe(FakeShapeRuntime()) == 0
+    assert 'exact on 8192 of 8192' in said.getvalue(), said.getvalue()
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        assert daemon.matrix_shape_probe(FakeShapeRuntime(wrong=1, unoffered=True)) == 1
+    text = said.getvalue()
+    assert text.startswith('FAIL:') and '1 of 8192' in text and '#48' in text, text
+    assert 'does not offer' in text and 'NR_SKIP_SHAPE_CHECK=1' in text, text
+
+    failed = SimpleNamespace(returncode=1, stderr='',
+                             stdout='half rounding: bit-twiddled 0/90368\nFAIL: this GPU computes it wrong\n')
+    with mock.patch.object(daemon.subprocess, 'run', return_value=failed), \
+            contextlib.redirect_stdout(io.StringIO()) as said:
+        try:
+            daemon.check_device()
+        except SystemExit as error:
+            assert str(error) == 'FAIL: this GPU computes it wrong', error
+        else:
+            raise AssertionError('a failed probe did not stop the daemon')
+    # The verdict once, as the reason (stderr is the same log); the probe's other lines as they came.
+    assert 'FAIL' not in said.getvalue() and 'half rounding: bit-twiddled' in said.getvalue(), said.getvalue()
+    with mock.patch.dict(os.environ, {'NR_SKIP_HALF_CHECK': '1', 'NR_SKIP_SHAPE_CHECK': '1'}), \
+            mock.patch.object(daemon.subprocess, 'run') as run, \
+            contextlib.redirect_stdout(io.StringIO()) as said:
+        daemon.check_device()
+    assert not run.called and 'matrix shape: NOT CHECKED' in said.getvalue(), said.getvalue()
+    print('device probes: an exact product passes, a wrong value refuses (#48), its verdict ends the daemon')
+
+
 if __name__ == '__main__':
+    device_probe_tests()
     pipe_handle_tests()
     request_tests()
     resample_tests()
