@@ -121,8 +121,10 @@ graded = style_grade(half(output))            # natural and cinematic only
 result = frame + intensity * mask * (graded - frame)
 ```
 
-Ours extrapolates above an intensity of 1, which the vendor's pass does only when something
-else — a grade, a mask — makes it run. `notes/phase70-post-process.md`.
+Ours extrapolates above an intensity of 1. The vendor's does not: its DLL clamps `Intensity` at
+1, and 1.5 gives 1's output byte for byte, with style 1's grade and with the automatic mask as
+well; a control mask is untested. `notes/phase70-post-process.md` reads the pass,
+`notes/phase74-vendor-parity.md` runs it.
 
 ### The controls
 
@@ -286,7 +288,9 @@ measures this and what to do about it when you have no motion vectors.
   them `hnet-vigilant-squid` until the caller renames them after their weights (`notes/phase72`).
 - **The window shift offset.** Which axes each block shifts is read from the builder
   (section 3); the amount, half a window, is inferred, not read.
-- **Preset B against the vendor's own output.** It has not been compared with NVIDIA's.
+- ~~**Preset B against the vendor's own output.**~~ Compared since 2026-11-21: ours agrees with
+  NVIDIA's B at 0.991-0.997 correlation of the change on 18 frames of three games, against
+  0.86-0.95 with NVIDIA's A in its place as the control (`notes/phase74-vendor-parity.md`).
 
 ## 8. Where the evidence is
 
@@ -305,6 +309,7 @@ measures this and what to do about it when you have no motion vectors.
 | the controls | `notes/phase30-control-atlas.md` |
 | the temporal path | `notes/phase12-temporal.md`, `phase54-flicker-fix.md` |
 | the grade after the network, what the history holds | `notes/phase70-post-process.md` |
+| NVIDIA's own output against ours, its intensity, its passes | `notes/phase74-vendor-parity.md`, `phase75-inside-the-network.md` |
 | why bit-exactness is impossible | `notes/phase9-numerics.md` |
 
 `notes/INDEX.md` maps all of them.

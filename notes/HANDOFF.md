@@ -206,10 +206,6 @@ under that date. A closed item is deleted; its entry keeps the story.
 **NVIDIA's DLL as a reference** (`phase74`, `phase75`, on `newnr`)
 - Left: history with depth and a game's own motion (the Hogwarts recordings), network B's taps,
   and the blocks after the encoder one by one.
-- `docs/ARCHITECTURE.md`'s controls section says the vendor extrapolates above an intensity of 1
-  when a grade or a mask runs its pass (`phase70`). Measured, it does not with style 1's grade nor
-  with the automatic mask (`phase74`); a control mask is untested. The same file says preset B was
-  not compared with NVIDIA's. Both are to be corrected, later.
 - Whether the runner and its tools (`work/vendor/`: `nr_vendor.c`, `run.sh`, `run_set.sh`,
   `compare.py`) go into the repository: later.
 
