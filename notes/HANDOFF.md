@@ -38,12 +38,16 @@ is deleted here, and its entry keeps the story.
 
 - NVIDIA's `nvngx_dlssnr.dll`, and anything taken from it (weights, dumps, captured activations),
   never enters the repository or a release: players supply the DLL. Nothing in `ref/` changes.
+- `CMakeLists.txt` is the one build description, on Linux and Windows: a source, shader, flag or
+  fixture goes there and nowhere else. The Makefile and `tools\build_win.bat` only drive it
+  (`src/tools/build_check.py`).
 - Before a change is done:
-  - Linux: `make test`, and again with `XMX_STAGING=1` (the second memory mode); CMake with no
-    warning, and CTest.
-  - Windows: `tools\build_win.bat` and `src\xess\build_xess.bat` with no warning (MSVC); MinGW
-    CMake and CTest; `src/tools/run_tests.py --only cpu,gpu`, whose four Unix-only cases fail
-    there.
+  - Linux: `make` with no warning, `make test`, and `XMX_STAGING=1 make test-gpu` (the second
+    memory mode changes only what opens the device); CTest (`ctest --test-dir work/cmake`) when
+    `CMakeLists.txt` changes.
+  - Windows: `tools\build_win.bat` (CMake with MSVC, x64 and x86) and `src\xess\build_xess.bat`
+    with no warning; CTest in `work\cmake-msvc`; `src/tools/run_tests.py --only cpu,gpu`, whose
+    four Unix-only cases fail there.
   - A change on a frame's path keeps the same bytes, or says by how much and why not
     (`src/bench/gpu_frame_stages.py` compares the paths).
   - Say what ran on which GPU, driver and system, and what did not run.
@@ -94,7 +98,10 @@ is deleted here, and its entry keeps the story.
   - the speed test along a game's path on the GPU, and the daemon's start-up check of NR's matrix
     shape (#48).
 
-  `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
+  `one-build` (12-01) is `newnr` with INT8 out of the main line and `CMakeLists.txt` the one
+  build, the Makefile and `build_win.bat` driving it; it waits for the Windows side's first
+  build, then merges into `newnr` (below, 12-01, `one-build`). `media` holds the README's
+  pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
   graph with every stage at depth 2, 31 blocks against 71, at 0.54-0.58 of A's time (`phase72`).
   The setup window takes B out of a DLL of 310.9.16 or later, and the panel switches the two in
@@ -131,10 +138,6 @@ under that date. A closed item is deleted; its entry keeps the story.
   first, or to say the clock in the result, so that a report shows it.
 - The render scale's texts for players say a lower scale draws coarser detail; it draws a different
   picture (`phase76`; below, 11-22, later). Whether to say so, and how.
-- From `cleanup` (PR #39, merged 11-11): INT8 out of the main line (libxmx, the shader lists, the
-  release's file lists), one build system instead of three, and the Configure/Restore Steam
-  buttons as a line under Windows (archive, 11-05). With it, the test rules: whether the second
-  memory mode runs as `XMX_STAGING=1 make test-gpu`, and CTest on Linux only when CMake changes.
 - The steady frame's pipe path in C runs for Vulkan and D3D12 clients, motion included (below,
   11-28, night, and 11-29). Python is left for what is not a steady frame: a
   session's start, a settings change, bars that move, a cut only its float64 sum decides, failures.
@@ -156,8 +159,6 @@ under that date. A closed item is deleted; its entry keeps the story.
 - A daemon started by a short-lived process (a launcher that makes a Vulkan instance before the
   game) ends with it, and the game's instance gets none: the layer starts a daemon only in
   `vkCreateInstance`. The same on Windows. Not seen in a game (archive, 10-18).
-- Optional: `build_check.py` could hold `build_win.bat` to the same floor (`/DNR_F16C`,
-  `/fp:precise`, `/openmp`) (archive, 10-07).
 
 **Windows**
 - A DirectX 12 game through the GPU path's two submissions and C frame: only
@@ -211,8 +212,8 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 **Planned, not started** (do not start unasked)
 - A FAQ in the README.
-- INT8 on the bottleneck: the exact kernel exists (`gemm_staged_int8.comp`) and stays out of the
-  graph; `improve-int8` keeps the branch (archive, 09-26 and 11-11). #54 measured an int8 kernel at
+- INT8 on the bottleneck: the exact kernel (`gemm_staged_int8.comp`) is on `improve-int8`, out of
+  the main line since 12-01 (archive, 09-26 and 11-11; below, 12-01, `one-build`). #54 measured an int8 kernel at
   the A-series' own 8x8x32 tile: 2.7x on the bottleneck's 64x1024x4096, the kernel alone
   (reported).
 - The asynchronous live mode (`NR_LAYER_ASYNC=1`) stays off: a frame of latency, and 6-9 frames a
@@ -239,6 +240,64 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## One build description, CMake, on Linux and Windows; INT8 out of the main line; the test rules (2026-12-01, Linux, branch `one-build`)
+
+At the owner's word, two of `cleanup`'s three proposals of 11-05 and the test rules it left open,
+on a branch of `newnr` (`7b2dd30`, which also carries `ARCHITECTURE.md`'s two corrections). Arc
+140V, Mesa 26.2.7, Linux 7.2.15.
+
+- **INT8 out** (`5bcc2ad`): its two kernels, libxmx's `xmx_int8_init`/`xmx_rec_gemm_int8` and
+  `Runtime.gemm_int8`, `int8_quant.py`, `gemm_runner` (only its tests used it), three tests and
+  four integer benches; `improve-int8` has them all. libxmx no longer asks for `shaderInt8` or the
+  two 8-bit access features: no shader it builds uses an 8-bit type. setup.bat's and
+  `windows_wizard_core.SHADERS`' lists lose `gemm_staged_int8.spv`. B's heads at 320x512 the same
+  (`df409ac4`, `b6d9870b`) under Khronos validation, no message.
+- **One build.** `CMakeLists.txt` is the only build description, for Linux, MSVC and MinGW. The
+  Makefile drives it (`make`, `make test`, `test-gpu`; `make layer`, `layer32` and `probe` for the
+  tools that build one piece; `NR_IMAGE_ARCH`, `LAYER32`, `CMAKE_ARGS` passed on). `build_win.bat`
+  finds MSVC and CMake and runs it twice: x64 into `work\cmake-msvc`, and with `NR_LAYER_ONLY` and
+  the x86 tools into `work\cmake-msvc32` (`nr_layer32.dll`, `nr_vulkan_proxy32.dll`).
+  - Taken over from `build_win.bat`: the static runtime (`/MT`); C without NDEBUG, C++ with it;
+    `/std:c11` for libxmx and the probe only; `/utf-8` and `/we4013` for the layer's C,
+    `VK_NO_PROTOTYPES` and ImGui's maths operators for its C++; `nr_image.c` through the C++ front
+    end with `/openmp`, `/fp:precise` and `NR_F16C`; the export lists of libxmx and libnr_image
+    written from their sources at each build (`tools/msvc_exports.cmake`, the PowerShell regex's
+    job, the same 122 and 11 names the Linux libraries export); the layer's and the proxy's
+    `.def`, no `vulkan-1.lib` in either; the menu's objects compiled once, all of them in the
+    layer, a static library for its fixtures; `menu.spv` and `menu_rgb10a2.spv` at vulkan1.0;
+    NR-Setup.exe; the same fixtures.
+  - New with MSVC: the seven fixtures only MinGW built (`test_surface_policy`, `test_gpu_bridge`,
+    `_rpc`, `_rpc_native`, `test_device_teardown`, `test_gpu_only`, `test_gpu_d3d12`), so CTest on
+    MSVC's build registers what MinGW's did; CMake's own `/DWIN32 /D_WINDOWS`. The layer is
+    `nr_layer.dll` with MinGW too (was `libnr_layer.dll`; `test_gpu_present.py`'s default
+    follows). MinGW's build is otherwise as it was.
+  - `build_check.py` checks the one build: every shader the runtime, the layer and a release name
+    is built by CMake from a source that is there, CTest registers `make test`'s scripts, the
+    native passes' flags with gcc and with MSVC (the open item on `build_win.bat`'s floor), and
+    neither the Makefile nor `build_win.bat` compiles anything itself. Nine broken copies, nine
+    failures.
+- **The test rules** (the owner, 12-01; "Rules for every change" above): the second memory mode as
+  `XMX_STAGING=1 make test-gpu`; CTest on Linux when `CMakeLists.txt` changes; on Windows CTest
+  on MSVC's build, and MinGW no longer required.
+- **Checked on Linux:** a build from an empty `work/cmake` in 19 s with no warning; the 29
+  shaders byte for byte what the Makefile built; the libraries the same bytes across this
+  branch's comment edits; `make test` 71 of 71, `XMX_STAGING=1 make test-gpu` 41 of 41 (the seven
+  suites that print the mode saying `staging=True`), CTest 70 of 70; `frame_replay.py`'s heads as
+  before (B 320x512 `df409ac4`/`b6d9870b`, 576x1024 `edcbf478`/`acbd05d9`, A 320x512
+  `3e37b87c`/`29d613d2`). The MSVC branch configured and generated with clang-cl standing in for
+  cl (no Windows SDK here, so nothing compiled): Release's flags per target as above, the x86
+  configure building exactly the two DLLs.
+- **Not run:** anything on Windows. Whether every fixture compiles with MSVC, the DLLs' exports
+  and dependencies against `build_win.bat`'s, and a release from it are the Windows side's.
+
+**Next on Linux:** nothing. **Next on Windows:** on `one-build`, `tools\build_win.bat` with no
+warning (Visual Studio's "C++ CMake tools", or CMake on PATH); then against a build of `newnr`'s
+old `build_win.bat`: `dumpbin /exports` of `libxmx.dll`, `libnr_image.dll`, `nr_layer.dll`,
+`nr_vulkan_proxy.dll` the same names, `dumpbin /dependents` no MSVC runtime DLL; `ctest
+--test-dir work\cmake-msvc`, `build_xess.bat`, `run_tests.py --only cpu,gpu`, `frame_replay.py`'s
+heads, and a release on the stand-in. A fixture MSVC refuses is fixed in its source. Then the
+merge into `newnr` at the owner's word.
 
 ## Linux at `newnr`'s head: the suite, CTest and the shape check green on Mesa; the register hand-offs refused there, and slower if forced (2026-12-01, Linux, branch `newnr`)
 
