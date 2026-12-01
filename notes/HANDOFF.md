@@ -90,7 +90,9 @@ is deleted here, and its entry keeps the story.
     an option;
   - a game's steady frames answered off the pipe in C (`xmx_serve`), Vulkan and D3D12;
   - the window blocks' and fused feed-forwards' matrix steps handed on in registers, on by default
-    on Intel's Windows driver.
+    on Intel's Windows driver;
+  - the speed test along a game's path on the GPU, and the daemon's start-up check of NR's matrix
+    shape (#48).
 
   `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
@@ -107,7 +109,8 @@ is deleted here, and its entry keeps the story.
 - **On players' GPUs** (`notes/players-20261103.md`): a B580 runs network A at 1280x720 and 0.4 in
   8-9 ms, ~3.9x an A770, which pays ~55 us a pass whatever the field. A-series cards compute NR's
   8x16x16 shape exactly on Windows though they do not offer it; under Mesa an A750 computes it
-  wrong (#48). The A-series tiled switch (`XMX_PREFER_TILED`) is slower on all four cards
+  wrong (#48), and since 12-01 the daemon does not start where that shape comes back wrong. The
+  A-series tiled switch (`XMX_PREFER_TILED`) is slower on all four cards
   reported (two A770s, two A750s), so it stays off.
 - **NVIDIA's own output as ground truth** (`notes/phase74-vendor-parity.md`, `phase75`, `phase76`,
   on `newnr`): NVIDIA's DLL runs on an RTX 5060 Ti without a game, on frames we choose; the runner
@@ -123,15 +126,11 @@ Each line says where its evidence is: "below" is a dated entry in this file, "ar
 under that date. A closed item is deleted; its entry keeps the story.
 
 **Not decided yet**
-- A start-up check of NR's matrix shape. Under Mesa an A750 computes the float16 8x16x16 shape
-  wrong (#48), and libxmx tries a shape a device does not offer (`shape_unoffered`) without
-  checking it, so a game there would get a wrong picture without a word. The proposal: check it at
-  start-up, as `xmxres` checks the E4M3 decode, and refuse where it fails (archive, 11-21).
+- The speed test on the GPU path can land in a slow period of Intel's Windows driver for GPU-only
+  work: one run of six read 2-3x slow at render scale 0.4 (below, 12-01). Whether to warm the GPU
+  first, or to say the clock in the result, so that a report shows it.
 - The render scale's texts for players say a lower scale draws coarser detail; it draws a different
   picture (`phase76`; below, 11-22, later). Whether to say so, and how.
-- The speed test runs the CPU path (no `NR_` setting reaches its daemon), while the Windows release
-  keeps a game's frames on the GPU, so at 1920x1080 its round trips read 10-20 ms worse than a game
-  waits for (archive, 11-03 and 11-08). Changing it moves the window's numbers.
 - From `cleanup` (PR #39, merged 11-11): INT8 out of the main line (libxmx, the shader lists, the
   release's file lists), one build system instead of three, and the Configure/Restore Steam
   buttons as a line under Windows (archive, 11-05). With it, the test rules: whether the second
@@ -247,6 +246,93 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The speed test along a game's path on the GPU; the daemon checks NR's matrix shape at start-up (#48) (2026-12-01, branch `newnr`)
+
+Two of the open items, at the maintainers' word: `dec779d` (the shape check) and `7eb9e6f` (the
+speed test). Arc 140V, Intel 101.9150, Windows 11, on battery.
+
+- **The speed test on the GPU path.** The setup window's speed test (`src/bench/speed_test.py`)
+  handed each frame to a daemon over its pipe, and no `NR_` setting reached that daemon: the CPU's
+  path, while a Windows release keeps a game's frames on the GPU (setup's GPU path, `NR_GPU_IMAGE`
+  and `NR_GPU_TRANSPORT`). So at 1920x1080 its round trips read 10-20 ms worse than a game waits
+  for. Now `--path`:
+  - `gpu`, Windows' default: the daemon's pipeline in the test's own process, with the settings a
+    game's daemon starts with. Each frame is put into a device buffer first, untimed, as a game's
+    is already on the GPU, and goes through `GPUImagePipeline.process_device` (the frame in C).
+    The round trip is the frame from its first submission to its answer, and the network's time
+    and the passes' are the pipeline's own. Left out: the 144-byte request a game sends over the
+    pipe and the copy into its swapchain.
+  - `pipe`: as before. The path of a game whose frames cannot stay on the GPU, and Linux's
+    default.
+  - Setup asks for `gpu` where the profile's GPU path is on and `pipe` where it is off
+    (`windows_wizard_core.speed_test`). The result says its `path`, and so does Save report's
+    digest (`player_reports.digest`); none before, when every test took the pipe.
+    `docs/SETTINGS.md` says so (`knob_doc.py`).
+- **Measured**, B, the test's own 15 frames after 5, four runs on each path: two back to back with
+  the order alternated, then each after a minute's idle, the order alternated, and one more on
+  `gpu` after five minutes' idle. Median round trip in ms, the network's own in brackets (each
+  path's own figure: the pipeline's on `gpu`, the daemon's split on `pipe`):
+
+  | | `gpu` | `pipe` |
+  | --- | --- | --- |
+  | 640x360 at 0.4 | 10.1-11.5 (8.5-9.4) | 12.1-13.1 (9) |
+  | 1280x720 at 0.4 | 13.7-16.0 (11.5-13.5) | 21.3-22.7 (12-13) |
+  | 1920x1080 at 0.4 | 28.8-31.3 (25.9-28.0) | 43.7-45.9 (24-25) |
+  | 1920x1080 at 1.0 | 145-155 (138-148) | 169-217 (142-183) |
+
+  - A at 1920x1080 and 0.4: 49.0 (46.1) against 68.2 (46), one run each.
+  - The GPU ran at 1950 MHz while busy in every run after idle, and at 1650 in one of `pipe`'s
+    (Level Zero, 0.1 s samples).
+  - **One run on `gpu` read 2-3x slower** at render scale 0.4, the first of the day's six there
+    (not in the table): B's 320x320 field in 32.5 ms against 8.5-9.4, 1920x1080 at 0.4 in 46.0
+    against 28.8-31.3, and its cases at 1.0 came back to within 10 %. Not the idle before it:
+    the runs after a minute's and five minutes' idle read fast. It looks like the driver's slow
+    state in GPU-only work, which comes in periods (below, 11-22, afternoon) and which the
+    pipe's host path did not show then. A test that lands in one reads slow at 0.4.
+- **The matrix shape at start-up (#48).** Under Mesa an A750 computes the float16 8x16x16 shape
+  wrong (127 of 128 values at 32 lanes; archive, 11-21), and libxmx runs that shape on a device
+  that does not offer it (`shape_unoffered`), so a game there got a wrong picture without a word.
+  - `nr_daemon.check_device` (was `check_half_rounding`) adds a second probe to the child process
+    that checks the half rounding (`--device-probe`, was `--half-probe`). It multiplies small
+    integers, 128x64x256 through `Runtime.gemm`, whose products and sums float32 holds exactly,
+    and compares with numpy, on every device. Those extents take the staged kernel, or the tiled
+    one where `XMX_PREFER_TILED` asks.
+  - One value off and the daemon stops before the model loads. Its reason is the probe's line,
+    `FAIL: this GPU computes NR's matrix shape ... wrong ...`, which names #48 and
+    `NR_SKIP_SHAPE_CHECK=1`. That variable runs it anyway, and the log says so. The line is written
+    once: the daemon's standard error is the same log.
+  - The speed test's GPU path and `gpu_frame_stages.py` run the same check first. Setup's status
+    tells this failure from the rounding's (`shape_probe`). `docs/DEVS.md` and
+    `docs/WINDOWS-QUICKSTART.md` say so.
+  - Here: exact on 8192 of 8192 values, with the default kernel and with `XMX_PREFER_TILED=1`. The
+    child takes 1.46-1.50 s against 1.45-1.46 for the half probe alone (3 rounds).
+- **Checked:**
+  - `test_daemon.py`, new: an exact product passes; one wrong value refuses, naming #48 and the
+    variable; that verdict is the daemon's reason and is not printed twice; with both probes
+    skipped no child starts;
+  - `test_windows_wizard` 113 (1 skipped), new: the shape's FAIL is not taken for the rounding's,
+    and its line is read when it holds and when it is skipped; the speed test's path follows the
+    profile's GPU path;
+  - `test_player_reports` 8 (a digest keeps the path, an older report has none), `test_release`
+    22 (5 skipped);
+  - each new test fails on a broken copy, five mutations: the probe ignoring a wrong value, the
+    verdict printed twice, the verdict lost, the shape's FAIL read as the rounding's, the shape's
+    line not read;
+  - `run_tests.py --only cpu,gpu` 65/71: the five failing as before (Unix socket paths,
+    Linux-built fixtures), and `test_present.py --negative-control`, which fails the same way at
+    `8c680fb` on this machine now (no `AF_UNIX` in Windows' Python, its fixture built on Linux
+    only);
+  - publish_check, claims_check, build_check, knob_doc, `git diff --check`. No C changed, so
+    MSVC's build is `8c680fb`'s and CTest did not run.
+- **Not run:** Linux, where Xe2 offers the shape and the probe should pass; an A-series card
+  under Mesa, where it should refuse (only a stand-in runtime has refused); a B580 or an A-series
+  card on Windows; a game; the setup window itself (its core ran in the suite).
+
+**Next on Linux:** fetch and fast-forward; `make test` in both memory modes (`test_daemon.py`
+changed). The daemon's start-up log should now say `matrix shape: float16 8x16x16 into float32
+exact on 8192 of 8192 values`. **Next on Windows:** nothing for this; the next release carries
+it, and its speed test reads lower round trips than 0.0.7's.
 
 ## `shrink`, the steady frames in C and the register hand-offs on `newnr` together; shrunk frames run in C (2026-12-01, branch `newnr`)
 
