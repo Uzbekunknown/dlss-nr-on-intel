@@ -901,15 +901,77 @@ void main(uint3 id : SV_DispatchThreadID)
 
 RWByteAddressBuffer given : register(u0);      /* the frame NR is given, R8G8B8A8, at this pass's extent */
 
-/* An output pixel's display level, 0-255, as ENCODE gives it to NR: over white, the knee, the
- * sRGB table */
-float3 level_at(uint2 q)
+/* An output pixel's display level, 0-255, as ENCODE gives it to NR: over white, the knee, sRGB. */
+float3 level_from_rgb(float3 rgb, float inv_white)
 {
-    float3 d = max(load_texel(q.y * pitch + q.x * (kind == 0 ? 8 : 4)).rgb, 0) / white;
+    float3 d = max(rgb, 0) * inv_white;
     float lit = dot(d, float3(0.2126, 0.7152, 0.0722));
     if (lit > 0.75)
-        d *= (0.75 + 0.25 * (1 - exp(-(lit - 0.75) / 0.25))) / lit;
-    return float3(srgb_byte(d.r), srgb_byte(d.g), srgb_byte(d.b));
+        d *= (0.75 + 0.25 * (1 - exp(-(lit - 0.75) * 4))) * rcp(lit);
+    d = saturate(d);
+    float3 s = d < 0.0031308 ? d * 12.92 : 1.055 * pow(d, 1 / 2.4) - 0.055;
+    return round(saturate(s) * 255.0);
+}
+
+float3 level_at(uint2 q, float inv_white)
+{
+    return level_from_rgb(load_texel(q.y * pitch + q.x * (kind == 0 ? 8 : 4)).rgb, inv_white);
+}
+
+float3 rgb_r11g11b10(uint v)
+{
+    return float3(f16tof32((v & 0x7FFu) << 4),
+                  f16tof32(((v >> 11) & 0x7FFu) << 4),
+                  f16tof32(((v >> 22) & 0x3FFu) << 5));
+}
+
+float3 rgb_r10g10b10(uint v)
+{
+    return float3(v & 1023u, (v >> 10) & 1023u, (v >> 20) & 1023u) * (1.0 / 1023.0);
+}
+
+/* Fetch four texels `(p00, p10)` on row `p00.y` and `(p01, p11)` on row `p01.y`, coalescing
+ * adjacent horizontal reads with Load4 (RGBA16F) or Load2 (4-byte formats) and switching once. */
+void load_quad(uint2 p00, uint2 p10, uint2 p01, uint2 p11,
+               out float3 c00, out float3 c10, out float3 c01, out float3 c11)
+{
+    uint stride = kind == 0 ? 8u : 4u;
+    uint off0 = p00.y * pitch + p00.x * stride;
+    uint off1 = p01.y * pitch + p01.x * stride;
+    bool horiz = (p10.x == p00.x + 1u) && (p11.x == p01.x + 1u);
+    if (kind == 0) {
+        if (horiz) {
+            uint4 r0 = colour.Load4(off0);
+            uint4 r1 = colour.Load4(off1);
+            c00 = float3(f16tof32(r0.x), f16tof32(r0.x >> 16), f16tof32(r0.y));
+            c10 = float3(f16tof32(r0.z), f16tof32(r0.z >> 16), f16tof32(r0.w));
+            c01 = float3(f16tof32(r1.x), f16tof32(r1.x >> 16), f16tof32(r1.y));
+            c11 = float3(f16tof32(r1.z), f16tof32(r1.z >> 16), f16tof32(r1.w));
+        } else {
+            uint2 r00 = colour.Load2(off0), r10 = colour.Load2(p10.y * pitch + p10.x * 8u);
+            uint2 r01 = colour.Load2(off1), r11 = colour.Load2(p11.y * pitch + p11.x * 8u);
+            c00 = float3(f16tof32(r00.x), f16tof32(r00.x >> 16), f16tof32(r00.y));
+            c10 = float3(f16tof32(r10.x), f16tof32(r10.x >> 16), f16tof32(r10.y));
+            c01 = float3(f16tof32(r01.x), f16tof32(r01.x >> 16), f16tof32(r01.y));
+            c11 = float3(f16tof32(r11.x), f16tof32(r11.x >> 16), f16tof32(r11.y));
+        }
+    } else {
+        uint v00, v10, v01, v11;
+        if (horiz) {
+            uint2 r0 = colour.Load2(off0), r1 = colour.Load2(off1);
+            v00 = r0.x; v10 = r0.y; v01 = r1.x; v11 = r1.y;
+        } else {
+            v00 = colour.Load(off0); v10 = colour.Load(p10.y * pitch + p10.x * 4u);
+            v01 = colour.Load(off1); v11 = colour.Load(p11.y * pitch + p11.x * 4u);
+        }
+        if (kind == 1) {
+            c00 = rgb_r11g11b10(v00); c10 = rgb_r11g11b10(v10);
+            c01 = rgb_r11g11b10(v01); c11 = rgb_r11g11b10(v11);
+        } else {
+            c00 = rgb_r10g10b10(v00); c10 = rgb_r10g10b10(v10);
+            c01 = rgb_r10g10b10(v01); c11 = rgb_r10g10b10(v11);
+        }
+    }
 }
 
 /* `shrink`: the frame NR is given, the upscaler's output (t0, `other_size`, in its own format) made
@@ -923,22 +985,45 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    uint2 size = uint2(width, height);
-    uint2 factor = other_size / size;
-    float3 v = 0;
-    if (all(factor * size == other_size) && all(factor > 1)) {
-        for (uint y = 0; y < factor.y; y++)
-            for (uint x = 0; x < factor.x; x++)
-                v += level_at(id.xy * factor + uint2(x, y));
-        v /= factor.x * factor.y;
+    float inv_white = rcp(white);
+    uint2 p00, p10, p01, p11;
+    float2 w = 0;
+    bool is_2x2 = other_size.x == width * 2u && other_size.y == height * 2u;
+    if (is_2x2) {
+        p00 = id.xy * 2u;
+        p10 = p00 + uint2(1u, 0u);
+        p01 = p00 + uint2(0u, 1u);
+        p11 = p00 + 1u;
     } else {
+        uint2 size = uint2(width, height);
+        uint2 factor = other_size / size;
+        if (all(factor * size == other_size) && all(factor > 1)) {
+            float3 sum = 0;
+            for (uint y = 0; y < factor.y; y++)
+                for (uint x = 0; x < factor.x; x++)
+                    sum += level_at(id.xy * factor + uint2(x, y), inv_white);
+            sum /= factor.x * factor.y;
+            uint3 bw = uint3(min(round(sum), 255));
+            given.Store((id.y * width + id.x) * 4, bw.r | (bw.g << 8) | (bw.b << 16) | 0xFF000000);
+            return;
+        }
         float2 centre = (float2(id.xy) + 0.5) * other_scale - 0.5;
         uint2 low = uint2(clamp(floor(centre), 0, float2(other_size - 1)));
         uint2 high = min(low + 1, other_size - 1);
-        float2 w = saturate(centre - float2(low));
-        v = lerp(lerp(level_at(low), level_at(uint2(low.x, high.y)), w.y),
-                 lerp(level_at(uint2(high.x, low.y)), level_at(high), w.y), w.x);
+        w = saturate(centre - float2(low));
+        p00 = low;
+        p10 = uint2(high.x, low.y);
+        p01 = uint2(low.x, high.y);
+        p11 = high;
     }
+    float3 c00, c10, c01, c11;
+    load_quad(p00, p10, p01, p11, c00, c10, c01, c11);
+    float3 l00 = level_from_rgb(c00, inv_white);
+    float3 l10 = level_from_rgb(c10, inv_white);
+    float3 l01 = level_from_rgb(c01, inv_white);
+    float3 l11 = level_from_rgb(c11, inv_white);
+    float3 v = is_2x2 ? (l00 + l10 + l01 + l11) * 0.25
+                      : lerp(lerp(l00, l01, w.y), lerp(l10, l11, w.y), w.x);
     uint3 b = uint3(min(round(v), 255));
     given.Store((id.y * width + id.x) * 4, b.r | (b.g << 8) | (b.b << 16) | 0xFF000000);
 }
@@ -949,12 +1034,17 @@ void main(uint3 id : SV_DispatchThreadID)
 
 /* NR's answer less what it was given at a pixel of the smaller frame (`other_size`), in display
  * levels over 255: the residual the daemon added to that frame, as it adds its head to a frame */
+float3 residual_raw(uint a, uint g)
+{
+    int3 av = int3(a & 0xFFu, (a >> 8) & 0xFFu, (a >> 16) & 0xFFu);
+    int3 gv = int3(g & 0xFFu, (g >> 8) & 0xFFu, (g >> 16) & 0xFFu);
+    return float3(av - gv);
+}
+
 float3 residual_at(uint2 q)
 {
-    uint p = (q.y * other_size.x + q.x) * 4;
-    uint a = answer.Load(p), g = given.Load(p);
-    return (float3(a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF)
-            - float3(g & 0xFF, (g >> 8) & 0xFF, (g >> 16) & 0xFF)) / 255;
+    uint off = (q.y * other_size.x + q.x) * 4;
+    return residual_raw(answer.Load(off), given.Load(off)) * (1.0 / 255.0);
 }
 
 /* linear [0, 1] to sRGB-encoded and back, the curves of nr_xess.c `srgb8` and `linear8` */
@@ -965,8 +1055,12 @@ float3 srgb_of(float3 v)
 
 float3 linear_from(float3 s)
 {
-    return s < 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+    float3 tail = ((((0.064936041f * s - 0.255962829f) * s + 0.626668284f) * s
+                    + 0.532061019f) * s + 0.031345923f) * s + 0.000959813f;
+    return s < 0.04045 ? s * (1.0 / 12.92) : tail;
 }
+
+groupshared float3 gs_res[100];
 
 /* `shrink`: the upscaler's output (t0, at this pass's extent) with NR's change laid on as mode=after
  * makes it: the daemon adds its residual to the frame in display levels (nr_frame.py `compose`), and
@@ -977,23 +1071,77 @@ float3 linear_from(float3 s)
  * as it was where the daemon did not answer. */
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    if (id.x >= width || id.y >= height)
-        return;
+    bool active = id.x < width && id.y < height;
     uint at = id.y * pitch + id.x * (kind == 0 ? 8 : 4);
-    float4 c = load_texel(at);
-    if (answered_in(other_size.x * other_size.y) && strength > 0) {
-        float2 u = clamp((float2(id.xy) + 0.5) * other_scale - 0.5,
-                         0, float2(other_size - 1));
-        uint2 q = uint2(u);
-        uint2 r = min(q + 1, other_size - 1);
+    float4 c = active ? load_texel(at) : 0;
+    if (!answered_in(other_size.x * other_size.y) || strength <= 0) {
+        if (active)
+            store_texel(at, c);
+        return;
+    }
+
+    uint2 g_min = gid.xy * 8;
+    uint2 g_max = min(g_min + 7, uint2(width - 1, height - 1));
+    uint2 q_min = uint2(clamp((float2(g_min) + 0.5) * other_scale - 0.5, 0, float2(other_size - 1)));
+    uint2 r_max = min(uint2(clamp((float2(g_max) + 0.5) * other_scale - 0.5,
+                                  0, float2(other_size - 1))) + 1, other_size - 1);
+    uint2 tdim = r_max - q_min + 1;
+    bool tiled = all(tdim <= 10);
+
+    float2 u = clamp((float2(id.xy) + 0.5) * other_scale - 0.5, 0, float2(other_size - 1));
+    uint2 q = uint2(u);
+    uint2 r = min(q + 1, other_size - 1);
+
+    float3 residual = 0;
+    bool changed = false;
+    if (tiled) {
+        uint n_tile = tdim.x * tdim.y;
+        for (uint idx = gi; idx < n_tile; idx += 64) {
+            uint ty = idx / tdim.x;
+            uint tx = idx - ty * tdim.x;
+            uint p = ((q_min.y + ty) * other_size.x + (q_min.x + tx)) * 4;
+            uint a = answer.Load(p), g = given.Load(p);
+            gs_res[ty * 10u + tx] = ((a ^ g) & 0x00FFFFFFu) ? residual_raw(a, g) : 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (!active)
+            return;
+        uint2 lq = q - q_min;
+        uint2 lr = r - q_min;
+        float3 r00 = gs_res[lq.y * 10u + lq.x];
+        float3 r10 = gs_res[lq.y * 10u + lr.x];
+        float3 r01 = gs_res[lr.y * 10u + lq.x];
+        float3 r11 = gs_res[lr.y * 10u + lr.x];
+        changed = any(r00 != 0) || any(r10 != 0) || any(r01 != 0) || any(r11 != 0);
+        if (changed) {
+            float2 t = u - float2(q);
+            residual = lerp(lerp(r00, r10, t.x), lerp(r01, r11, t.x), t.y) * (1.0 / 255.0);
+        }
+    } else {
+        if (!active)
+            return;
         float2 t = u - float2(q);
-        float3 residual = lerp(lerp(residual_at(q), residual_at(uint2(r.x, q.y)), t.x),
-                               lerp(residual_at(uint2(q.x, r.y)), residual_at(r), t.x), t.y);
-        float3 shown = srgb_of(saturate(proxy_of(c.rgb)));
-        float3 delta = linear_from(saturate(shown + residual)) - linear_from(shown);
-        c.rgb = max(c.rgb + white * strength * knee_gain(c.rgb) * delta, 0);
+        residual = lerp(lerp(residual_at(q), residual_at(uint2(r.x, q.y)), t.x),
+                        lerp(residual_at(uint2(q.x, r.y)), residual_at(r), t.x), t.y);
+        changed = any(residual != 0);
+    }
+
+    if (changed) {
+        float3 p = max(c.rgb, 0) * rcp(white);
+        float lit = dot(p, float3(0.2126, 0.7152, 0.0722));
+        float gain = 1;
+        if (lit > 0.75) {
+            float rolled = 0.75 + 0.25 * (1 - exp(-(lit - 0.75) * 4));
+            p *= rolled * rcp(lit);
+            gain = lit * rcp(rolled);
+        }
+        p = saturate(p);
+        float3 delta = linear_from(saturate(srgb_of(p) + residual)) - p;
+        c.rgb = max(c.rgb + (white * strength * gain) * delta, 0);
+    } else {
+        c.rgb = max(c.rgb, 0);
     }
     store_texel(at, c);
 }
