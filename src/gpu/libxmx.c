@@ -2202,13 +2202,13 @@ static int record_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K,
 		FAIL("a pooled window residual runs on the 64-row staged kernel", 0);
 	small = small && staged;
 	/* An E4M3 B is read by the staged kernel's packed loader alone, which needs both operands
-	 * aligned, one batch, B not transposed and A not gathered (gemm_staged.comp). Kept by
-	 * column its row stride is K. */
-	if (e4m3_b && !(staged && g.staged_packed && !(bt & 0x400001u) && batch <= 1
+	 * aligned, one batch and B not transposed (gemm_staged.comp, including `window_a`). Kept
+	 * by column its row stride is K. */
+	if (e4m3_b && !(staged && g.staged_packed && !(bt & 1u) && batch <= 1
 			&& !(p.a & 15u) && !(p.b & 7u) && !((lda ? lda : K) & 7u)
 			&& !((ldb ? ldb : (column_b ? K : N)) & 7u)))
 		FAIL("an E4M3 B needs the staged kernel's packed loads: aligned, one batch, "
-		     "not transposed or gathered", 0);
+		     "not transposed", 0);
 	int deep = small && N <= 1024 && K % 64 == 0;
 	VkPipeline pipeline;
 	if (small) {

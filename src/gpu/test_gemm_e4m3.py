@@ -157,6 +157,49 @@ def main():
         finally:
             for buf in buffers:
                 buf.free()
+    win_buffers = []
+    try:
+        height, width, channels = 16, 16, 256
+        heads = channels // 32
+        ph, pw, _ = rt.window_extent(height, width, (-4, -4), 8)
+        win_rows = ph * pw
+        picks = np.concatenate([np.arange(halves.size),
+                                rng.integers(0, halves.size, channels * 3 * channels - halves.size)])
+        w_qkv = halves[rng.permutation(picks)].reshape(channels, 3 * channels)
+        weight_pairs = [(rt.buffer_from(w_qkv, np.float16), rt.buffer_e4m3(w_qkv))]
+        if rt.weights_by_column:
+            weight_pairs.append((rt.weight(w_qkv, by_column=True, e4m3=False),
+                                 rt.weight(w_qkv, by_column=True, e4m3=True)))
+        for b0, b1 in weight_pairs:
+            win_buffers.extend([b0, b1])
+        img32 = rt.buffer_from(rng.normal(0, 1.0, height * width * channels).astype(np.float32))
+        img16 = rt.buffer_from(rng.normal(0, 1.0, height * width * channels).astype(np.float16))
+        w_scale = rt.buffer_from(rng.uniform(0.5, 4.0, heads).astype(np.float32))
+        win_buffers.extend([img32, img16, w_scale])
+        for b_half, b_byte in weight_pairs:
+            for image_half, publish_image, img in ((False, False, img32),
+                                                   (False, True, img32),
+                                                   (True, False, img16)):
+                for mask in (0, 7):
+                    rt.specialize(mask)
+                    outs = []
+                    for b in (b_half, b_byte):
+                        q, k, v = (rt.buffer(win_rows * channels, np.float16) for _ in range(3))
+                        win_buffers.extend([q, k, v])
+                        rt.begin()
+                        rt.gemm_qkv(img, b, q, k, v, w_scale, win_rows, channels, heads, 64,
+                                    window=(height, width, (-4, -4)),
+                                    image_half=image_half, publish_image=publish_image)
+                        rt.submit()
+                        outs.append(np.concatenate([X.host_view(t, np.float16).copy() for t in (q, k, v)]).view(np.uint8))
+                    if not np.array_equal(outs[0], outs[1]):
+                        differ = np.flatnonzero(outs[0] != outs[1]).size
+                        raise AssertionError(f"window_a qkv e4m3 (half={image_half}, pub={publish_image}, spec={mask}): "
+                                             f"{differ} bytes differ")
+                    cases += 1
+    finally:
+        for buf in win_buffers:
+            buf.free()
     rt.specialize(7)
     print(f"GEMM with an E4M3 B: {cases} cases bit-identical to the same values as half, "
           f"all 254 E4M3 values among them; the byte table checked; a transposed B refused")

@@ -28,6 +28,17 @@ import nr_model  # noqa: E402
 import xmxres  # noqa: E402
 
 
+def _wide_e4m3(channels, *, transition=False):
+    mode = os.environ.get("NR_WIDE_E4M3", "512")
+    if mode == "0":
+        return False
+    if mode == "all":
+        return True
+    if transition:
+        return False
+    return channels >= int(mode)
+
+
 class SplitBlockWeights:
     """A split-family block (23-30, 40-47): four layers, sixteen heads, C=512."""
 
@@ -43,15 +54,16 @@ class SplitBlockWeights:
         # Every reader of this family's matrices is a GEMM (512 channels: no fused kernel
         # takes them), so they are kept as the device reads a GEMM's B fastest
         # (xmxres.Runtime.weight).
-        self.first = runtime.weight(weights[f"block{index}.layer0.first_projection_weight"])
+        e4m3_wide = _wide_e4m3(self.channels)
+        self.first = runtime.weight(weights[f"block{index}.layer0.first_projection_weight"], e4m3=e4m3_wide)
         self.expand = runtime.weight(weights[f"block{index}.layer0.group_expand_weight"])
         self.project = runtime.weight(weights[f"block{index}.layer0.group_project_weight"])
-        self.weight3 = runtime.weight(weights[f"block{index}.layer1.weight3"])
+        self.weight3 = runtime.weight(weights[f"block{index}.layer1.weight3"], e4m3=e4m3_wide)
         self.ffn_cos = runtime.buffer_from(weights[f"block{index}.layer1.ffn_cos_skip"])
-        self.qkv = runtime.weight(weights[f"block{index}.layer2.qkv_weight"])
+        self.qkv = runtime.weight(weights[f"block{index}.layer2.qkv_weight"], e4m3=e4m3_wide)
         self.scale = runtime.buffer_from(weights[f"block{index}.layer2.attn_scale"])
         self.bias = runtime.buffer_from(bias)
-        self.out = runtime.weight(self.projection)
+        self.out = runtime.weight(self.projection, e4m3=e4m3_wide)
         self.attn_cos = runtime.buffer_from(weights[f"block{index}.layer3.attn_cos_skip"])
         self.branched = False
         self.split = True
@@ -79,9 +91,11 @@ class BlockWeights:
         gemm_only = self.channels > 32
         col32 = (not gemm_only and runtime.fused_by_column
                  and os.environ.get("NR_C32_BY_COLUMN", "1") != "0")
+        e4m3 = gemm_only and _wide_e4m3(self.channels)
         upload = runtime.weight if gemm_only else (
             lambda array: runtime.weight(array, by_column=col32))
-        take = lambda name: upload(weights[f"{prefix}.{name}"])
+        take = lambda name: (runtime.weight(weights[f"{prefix}.{name}"], e4m3=e4m3)
+                             if gemm_only else upload(weights[f"{prefix}.{name}"]))
         self.qkv = take("qkv_weight")
         self.out = take("projection_weight")
         self.bias = runtime.buffer_from(bias, np.float32)
@@ -689,8 +703,9 @@ class Transition:
         self.kind = kind
         prefix = f"block{index}.layer0"
         if kind in ("down", "up"):
-            self.weight0 = runtime.weight(weights[f"{prefix}.weight0"])
-            self.out_channels = weights[f"{prefix}.weight0"].shape[1]
+            w0 = weights[f"{prefix}.weight0"]
+            self.weight0 = runtime.weight(w0, e4m3=_wide_e4m3(w0.shape[0], transition=True))
+            self.out_channels = w0.shape[1]
         if kind == "up":
             self.sine = runtime.buffer_from(weights[f"{prefix}.sin"])
 
