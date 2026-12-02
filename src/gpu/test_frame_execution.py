@@ -49,7 +49,10 @@ def main():
         np.testing.assert_array_equal(frame.run(features, execution='single'), head)
         assert len(recordings) == 1
         # Both FFN schedules must produce the same complete frame and keep distinct
-        # cached recordings. All 52 grouped blocks together remove 536 dispatches.
+        # cached recordings. With fuse_branched_ffn enabled, the 36 non-split branched
+        # blocks run ffn_fused and only the 16 split C=512 blocks gate on batch_ffn
+        # (16 * 14 = 224 dispatches; all 52 together remove 536 when unfused).
+        expected_saved = 224 if rt.fuse_branched_ffn else 536
         counts = {}
         original_batch = rt.batch_ffn
         for mode in (False, True):
@@ -60,7 +63,7 @@ def main():
             recordings.clear()
             np.testing.assert_array_equal(frame.run(features, execution='replay'), head)
             assert not recordings
-        assert counts[False] - counts[True] == 536, counts
+        assert counts[False] - counts[True] == expected_saved, counts
         rt.batch_ffn = original_batch
         changed = features.copy()
         changed[..., 4:7] *= np.float32(0.75)
