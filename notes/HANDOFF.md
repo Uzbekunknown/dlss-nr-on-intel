@@ -241,6 +241,26 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## Kernel optimisations on Intel Arc 140V (2026-12-03, Windows, branch `newnr`)
+
+Optimisation series based on `one-build` (`32cefa8`), measured on Intel Arc 140V (driver `101.9150`, Windows 11) with paired interleaved runs monitored by `gpu_clock.py`.
+
+- **`gemm_staged` `window_a` (`ccfe8c1`):** hoisted `window_a` coordinates and enabled `STAGED_PACKED` gather in `src/gpu/gemm_staged.comp` (`window gather` `-7.91%`, B `1152x1920` `142.05 -> 139.04 ms`). Tested and reverted `Float4Buf` stores (`138.44 -> 139.53 ms`, most `[staged]` calls have `narrow=true`) and direct accumulator epilogue bypassing SLM (`70.52 -> 73.90 ms`, global `coopMatStore` scatter slower than SLM + `Half4Buf.v4`).
+- **`C=32` by-column weights & fused epilogues (`28b30b2`, `329bceb`, `9dfd313`):** pre-transposed `C=32` fused weights on upload (`141.98 -> 141.34 ms` on B `1152x1920`), coalesced L1 and block-70 residual/head epilogues in `src/gpu/window_block.comp` through SLM (`window block` `29.91 -> 28.92 ms`), and switched `src/gpu/ffn_fused.comp` float32 stores to 16-byte `Vec4Buf` (`ffn fused` `18.34 -> 17.95 ms`, total `136.94 -> 135.85 ms`).
+- **E4M3 weights for `C=512` split blocks (`b1f65ca`):** relaxed `libxmx.c` gather guard (`!(bt & 1u)`) and enabled `NR_WIDE_E4M3="512"` on `SplitBlockWeights` (`-6.0 MB` VRAM on Preset B; B `576x1024` `38.32 -> 37.82 ms`, `-1.30%`; `C<=256` tiers were flat/slower on A `576x1024` due to E4M3 decode ALU).
+- **Fused wide Swin attention (`8377f13`):** added `src/gpu/window_block_wide.comp` (`C=64` with `HEADS=2`, `C=128` with `HEADS=4`, `8 KB` SLM `rows`/`projected`, global L1/L2 `coopMatLoad`, `BITS16` storage, controlled by `NR_FUSE_WIDE_WINDOW_BLOCK`, default `1`). Adds `+0.84 s` one-time `Runtime()` init pipeline compile (`2.84 -> 3.68 s`), saving `-6.35%` on B `1152x1920` (`136.34 -> 127.68 ms`), `-4.12%` on B `576x1024` (`37.23 -> 35.70 ms`), and `-5.37%` on A `576x1024` (`72.20 -> 68.32 ms`).
+- **Host pipe/submit (`skipped`):** measured Submit-1 + wait gap at `0.591 ms` and named-pipe open vs persistent stream at `~92 us`; left `xmx_frame_run` / `xmx_serve` split unchanged given async `Present N+1` and fallback constraints.
+- **XeSS `SHRINK` and `SPREAD` (`cce39ea`):** coalesced `Load4`/`Load2` horizontal fetches, single `kind` branch per pixel, 2x2 division bypass, and ALU sRGB + `rcp(white)` in `SHRINK`; shared `proxy_of`/`knee_gain` `exp`, `linear_from(srgb_of(p)) -> p`, degree-5 minimax `linear_from` polynomial (`max_err 3.24e-5`), `10x10` groupshared residual tile, and early zero-residual skip in `SPREAD`. D3D12 timestamp microbenchmark: `SHRINK` `-1.8%` to `-8.4%` (`2160p->1080p f16` `928.4 -> 878.5 us`), `SPREAD` `-5.1%` to `-9.8%` full-frame (`-16.9%` at `2160p->864p` 25%-edited).
+- **Cumulative A/B (`one-build` `32cefa8` vs `cce39ea`):**
+  - `frame_replay.py`: `bit_identical: true` and matching hashes across branches on A `320x512` (`3e37b87c`/`29d613d2`) and B `576x1024` (`46f995cc`/`1d2f6e14`).
+  - `frame_profile.py` (4 interleaved pairs each): B `1152x1920` `139.71 -> 128.11 ms` (`-8.31%`, wall `147.55 -> 136.04 ms`), B `576x1024` `39.62 -> 36.36 ms` (`-8.24%`), A `576x1024` `76.89 -> 69.44 ms` (`-9.68%`), A `320x512` `24.17 -> 23.34 ms` (`-3.41%`).
+  - `gpu_frame_stages.py --interleaved --warm 16 --samples 16 --case 1280x720@0.4`: `exact_output_parity: true` and matching 16-frame `output_sha256` across branches; `gpu-device-c` median `24.26 -> 24.06 ms` (`network_ms` `22.86 -> 22.47 ms`).
+  - XeSS proxy (`src\xess\build_xess.bat`): `test_nr_xess.exe` (`all passed`) and `test_xess_panel.exe` (`0 failures`).
+
+**Next on Linux:** run `make`, `make test`, and `XMX_STAGING=1 make test-gpu` if validating these kernels on Mesa. **Next on Windows:** review and merge the verified optimisations into `one-build` / `newnr`.
+
+---
+
 ## The one build on Windows: `build_win.bat` through CMake with MSVC, against the old build, and a release from it (2026-12-01, Windows, branch `one-build`)
 
 The Next on Windows of the entry below, at `2c15dad`. Arc 140V, Intel 101.9150, Windows 11, on
