@@ -201,12 +201,30 @@ void main() {
     bool window_a = (operation_flags() & 0x400000u) != 0u;
     bool image_half = (operation_flags() & 0x8000u) != 0u;
     bool image_publish = (operation_flags() & 0x4000u) != 0u;
+    bool window_packed_ok = (uint(uint64_t(pc.a)) & 15u) == 0u && (pc.k & 7u) == 0u;
+
+    const uint STEP = (32u * WARPS) / 4u;
+    const uint A_PER = BM / STEP, B_PER = BK / STEP;
+    uint win_base[A_PER];
+    bool win_in[A_PER];
+    if (window_a && window_packed_ok) {
+        uint pad_top = pc.window_pad >> 16, pad_left = pc.window_pad & 0xffffu;
+        for (uint p = 0u; p < A_PER; p++) {
+            uint token_row = row + lr + p * STEP;
+            uint window = token_row / 64u, token = token_row % 64u;
+            int y = int((window / pc.sc) * 8u + token / 8u) - int(pad_top);
+            int x = int((window % pc.sc) * 8u + token % 8u) - int(pad_left);
+            bool ok = y >= 0 && x >= 0 && y < int(pc.sb) && x < int(pc.sa);
+            win_in[p] = ok;
+            win_base[p] = ok ? (uint(y) * pc.sa + uint(x)) * pc.k : 0u;
+        }
+    }
 
     for (uint k0 = 0; k0 < pc.k; k0 += BK) {
         barrier();
-        /* The common case — A read straight, B not transposed, both aligned — issues every
-         * global load of the step before storing any. The general loaders below keep each
-         * load inside its own `window_a` / `wide_a` branch, and there the compiler waits for
+        /* The common case — A read straight or gathered by window, B not transposed, both aligned
+         * — issues every global load of the step before storing any. The general loaders below keep
+         * each load inside its own `window_a` / `wide_a` branch, and there the compiler waits for
          * one before issuing the next: a step cost two or three memory latencies in a row.
          * Where the machine is full that hides behind other workgroups; where a GEMM has few
          * blocks — the bottleneck's 64x1024x4096 at the live extent makes 32 for 128 places —
@@ -214,34 +232,73 @@ void main() {
          * 3 ms at 720p. Neither more blocks nor a deeper K step touched it: 64x16 blocks
          * doubled the blocks and left the call at 0.275 ms, and BK = 64 halved the steps and
          * made it slower. Same values in the same places, so bit-identical. */
-        if (STAGED_PACKED && !window_a && packed_a_ok && packed_b_ok && !transposed) {
-            const uint STEP = (32u * WARPS) / 4u;
-            const uint A_PER = BM / STEP, B_PER = BK / STEP;
+        if (STAGED_PACKED && !transposed && packed_b_ok && (window_a ? window_packed_ok : packed_a_ok)) {
             uvec4 ra[A_PER * KC], rb[B_PER];
+            vec4 rlo[A_PER * KC], rhi[A_PER * KC];
             uvec2 rb1[B_PER];      // E4M3 B: its bytes, decoded only once all loads are out
-            for (uint p = 0u; p < A_PER; p++)
-                for (uint q = 0u; q < KC; q++) {
-                    uint at = ao + min(row + lr + p * STEP, last) * lda + k0 + q * 32u + lc;
-                    ra[p * KC + q] = a8.v8[at >> 3];
-                }
+            if (!window_a) {
+                for (uint p = 0u; p < A_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint at = ao + min(row + lr + p * STEP, last) * lda + k0 + q * 32u + lc;
+                        ra[p * KC + q] = a8.v8[at >> 3];
+                    }
+            } else if (image_half) {
+                for (uint p = 0u; p < A_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint at = win_base[p] + k0 + q * 32u + lc;
+                        ra[p * KC + q] = win_in[p] ? a8.v8[at >> 3] : uvec4(0u);
+                    }
+            } else {
+                Float4Buf image = Float4Buf(uint64_t(pc.a));
+                for (uint p = 0u; p < A_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint at = win_base[p] + k0 + q * 32u + lc;
+                        rlo[p * KC + q] = win_in[p] ? image.v4[at >> 2] : vec4(0.0);
+                        rhi[p * KC + q] = win_in[p] ? image.v4[(at >> 2) + 1u] : vec4(0.0);
+                    }
+            }
             for (uint p = 0u; p < B_PER; p++) {
                 uint at = by_column ? bo + (col + lr) * ldb + k0 + p * STEP + lc
                                     : bo + (k0 + lr + p * STEP) * ldb + col + lc;
                 if (b_e4m3) rb1[p] = b1.v2[at >> 3];
                 else rb[p] = b8.v8[at >> 3];
             }
-            for (uint p = 0u; p < A_PER; p++)
-                for (uint q = 0u; q < KC; q++) {
-                    uint r = lr + p * STEP, c = q * 32u + lc;
-                    packed_a[(r * SA + c) >> 3] = ra[p * KC + q];
-                }
+            if (!window_a || (image_half && !image_publish)) {
+                for (uint p = 0u; p < A_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint r = lr + p * STEP, c = q * 32u + lc;
+                        packed_a[(r * SA + c) >> 3] = ra[p * KC + q];
+                    }
+            } else {
+                for (uint p = 0u; p < A_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint r = lr + p * STEP, c = q * 32u + lc;
+                        if (!win_in[p]) {
+                            packed_a[(r * SA + c) >> 3] = uvec4(0u);
+                            continue;
+                        }
+                        vec4 lo, hi;
+                        if (image_half) {
+                            lo = vec4(unpackFloat2x16(ra[p * KC + q].x),
+                                      unpackFloat2x16(ra[p * KC + q].y));
+                            hi = vec4(unpackFloat2x16(ra[p * KC + q].z),
+                                      unpackFloat2x16(ra[p * KC + q].w));
+                        } else {
+                            lo = rlo[p * KC + q];
+                            hi = rhi[p * KC + q];
+                        }
+                        if (image_publish)
+                            for (uint e = 0u; e < 4u; e++) { lo[e] = e4m3(lo[e]); hi[e] = e4m3(hi[e]); }
+                        packed_a[(r * SA + c) >> 3] = uvec4(
+                            packFloat2x16(f16vec2(lo.xy)), packFloat2x16(f16vec2(lo.zw)),
+                            packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
+                    }
+            }
             for (uint p = 0u; p < B_PER; p++) {
                 uint to = by_column ? lr * SC + p * STEP + lc : (lr + p * STEP) * SB + lc;
                 packed_b[to >> 3] = b_e4m3 ? e4m3x8_halves(rb1[p]) : rb[p];
             }
         } else if (!window_a && wide_a && wide_b && !transposed) {
-            const uint STEP = (32u * WARPS) / 4u;
-            const uint A_PER = BM / STEP, B_PER = BK / STEP;
             f16vec4 ra[A_PER * KC * 2u], rb[B_PER * 2u];
             for (uint p = 0u; p < A_PER; p++)
                 for (uint q = 0u; q < KC; q++) {
