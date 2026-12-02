@@ -31,6 +31,7 @@ SHADERS = {
     "XMX_ROW_SPV": "attention.spv", "XMX_HISTORY_SPV": "history.spv",
     "XMX_TILED_SPV": "gemm_tiled.spv", "XMX_STAGED_SPV": "gemm_staged.spv",
     "XMX_STAGED32_SPV": "gemm_staged32.spv", "XMX_STAGED32_DEEP_SPV": "gemm_staged32_deep.spv",
+    "XMX_STAGED_WIDE_SPV": "gemm_staged_wide.spv",
     "XMX_ROWS_SPV": "attention_rows.spv", "XMX_WINDOW_BLOCK_SPV": "window_block.spv",
     "XMX_GLOBAL_ATTENTION_SPV": "global_attention.spv",
     "XMX_FFN_SPV": "ffn_fused.spv", "XMX_WINDOW_SPV": "window_attention.spv",

@@ -35,6 +35,7 @@ def main():
             'GEMM': 'gemm_resident', 'UNARY': 'resident', 'ROW': 'attention',
             'HISTORY': 'history', 'TILED': 'gemm_tiled', 'STAGED': 'gemm_staged',
             'STAGED32': 'gemm_staged32', 'STAGED32_DEEP': 'gemm_staged32_deep',
+            'STAGED_WIDE': 'gemm_staged_wide',
             'ROWS': 'attention_rows', 'WINDOW': 'window_attention',
             'WINDOW_BLOCK': 'window_block', 'GLOBAL_ATTENTION': 'global_attention',
             'FFN': 'ffn_fused',

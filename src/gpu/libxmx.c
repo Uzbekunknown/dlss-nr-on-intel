@@ -43,17 +43,19 @@ static struct {
 	VkPipeline rffn;          /* the fused feed-forward, built on first use */
 	/* the staged kernel on 32-row blocks, with a 32- and a 64-deep K step */
 	VkPipeline rstaged32[2];
+	VkPipeline rstaged_wide;  /* 128x64 staged kernel for deep-K wide GEMMs */
 	VkPipeline rrows;         /* the whole-row softmax on 256 lanes */
 	VkPipeline rblock;        /* a 32-channel window block's attention half, built on first use */
 	VkPipeline rblock_wide[2]; /* 64- and 128-channel window blocks' attention halves (heads 2 and 4) */
 	VkPipeline rglobal;       /* a bottleneck block's attention in one pass, likewise */
-	char *rpaths[14];
+	char *rpaths[15];
 	unsigned specialize;
 	unsigned tiling, tilem, tilen;
 	int syncing;
 	unsigned staging;
 	unsigned staged_partial;  /* the staged kernel takes M that is not whole 64-row blocks */
 	unsigned staged32;        /* M of 32 or fewer takes the 32-row staged build */
+	unsigned staged_wide;     /* deep-K GEMMs with N multiple of 64 take 128x64 staged build */
 	unsigned staged32_calls;  /* how many GEMMs it has recorded: tests check the routing */
 	unsigned staged_calls;    /* GEMMs recorded on the staged kernel, either build: the same */
 	VkCommandBuffer rcb; VkFence rfence; int recording, recorded, rready;
@@ -103,7 +105,7 @@ static struct {
 	struct buf stage;
 } g;
 
-#define MAX_SPECIALIZED 256
+#define MAX_SPECIALIZED 512
 static struct {
 	unsigned family, flags;
 	VkPipeline pipeline;
@@ -648,6 +650,15 @@ int xmx_staged32_init(const char *shallow, const char *deep)
 			return -1;
 		}
 	}
+	return 0;
+}
+
+/* 128x64 staged build path; pipeline compiles lazily on first deep-K wide dispatch. */
+int xmx_staged_wide_init(const char *path)
+{
+	if (!g.rready) FAIL("resident runtime not initialised", 0);
+	free(g.rpaths[14]);
+	if (!(g.rpaths[14] = strdup(path))) FAIL("pipeline path allocation", 0);
 	return 0;
 }
 
@@ -1608,6 +1619,8 @@ int xmx_res_init(const char *gemm_spv, const char *unary_spv, const char *row_sp
 	/* the 32-row staged builds, once `xmx_staged32_init` has them; 0 is the comparison */
 	const char *s32 = getenv("XMX_STAGED32");
 	g.staged32 = s32 ? (unsigned)atoi(s32) : 1;
+	const char *sw = getenv("XMX_STAGED_WIDE");
+	g.staged_wide = sw ? (unsigned)atoi(sw) : 1;
 	VkCommandBufferAllocateInfo cba = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 					    .commandPool = g.cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 					    .commandBufferCount = 1 };
@@ -2211,11 +2224,18 @@ static int record_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K,
 		FAIL("an E4M3 B needs the staged kernel's packed loads: aligned, one batch, "
 		     "not transposed", 0);
 	int deep = small && N <= 1024 && K % 64 == 0;
+	int wide = staged && !small && g.staged_wide && g.rpaths[14]
+		   && M >= 128u && N % 64u == 0u && K >= 256u
+		   && (((M + 127u) / 128u) * (N / 64u)) >= 48u
+		   && !(bt & 0x800000u) && (!(bt & 0x100000u) || N % 192u == 0u);
+	if (wide && !g.rstaged_wide && build_pipeline(g.rpaths[14], g.rpl, &g.rstaged_wide))
+		return -1;
 	VkPipeline pipeline;
 	if (small) {
 		if (resident_pipeline(6 + deep, bt, g.rstaged32[deep], &pipeline)) return -1;
-	} else if (resident_pipeline(staged ? 2 : (tiled ? 1 : 0), bt,
-				     staged ? g.rstaged : (tiled ? g.rtiled : g.rgemm), &pipeline)) {
+	} else if (resident_pipeline(staged ? (wide ? 14 : 2) : (tiled ? 1 : 0), bt,
+				     staged ? (wide ? g.rstaged_wide : g.rstaged)
+					    : (tiled ? g.rtiled : g.rgemm), &pipeline)) {
 		return -1;
 	}
 	vkCmdBindPipeline(g.rcb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -2223,8 +2243,9 @@ static int record_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K,
 	g.staged32_calls += small;
 	g.staged_calls += staged;
 	if (staged) {
-		unsigned rows = small ? 32u : 64u;
-		vkCmdDispatch(g.rcb, N / 32, (M + rows - 1) / rows, batch ? batch : 1);
+		unsigned rows = small ? 32u : (wide ? 128u : 64u);
+		unsigned cols = wide ? 64u : 32u;
+		vkCmdDispatch(g.rcb, N / cols, (M + rows - 1) / rows, batch ? batch : 1);
 	} else {
 		if (tiled) vkCmdDispatch(g.rcb, N / g.tilen, M / g.tilem, batch ? batch : 1);
 		else       vkCmdDispatch(g.rcb, (N + 15) / 16, (M + 7) / 8, batch ? batch : 1);

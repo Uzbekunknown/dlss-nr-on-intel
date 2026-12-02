@@ -32,20 +32,23 @@
  * is normalised in place, in `stage`, and the publish happens in the store loop. */
 void qkv_epilogue(uint row, uint col, uint lane, uint lanes) {
     uint channels = pc.n / 3u, tokens = pc.image_h, heads = pc.image_w;
-    uint part = col / channels, head = (col % channels) / 32u;
-    /* Q and K: one invocation per row, as the row pass does — the reciprocal norm through
+    uint part = col / channels;
+    const uint HPG = BN / 32u;
+    /* Q and K: one invocation per row-head, as the row pass does — the reciprocal norm through
      * the fragment tree, then the row scaled by it (and Q by its head's scale). */
     if (part < 2u) {
         bool vit = (operation_flags() & 0x2000u) != 0u;
-        float scale = part == 0u ? half_round(FloatBuf(pc.qkv_scale).v[head]) : 1.0;
-        for (uint r = lane; r < BM; r += lanes) {
+        for (uint rh = lane; rh < BM * HPG; rh += lanes) {
+            uint r = rh / HPG, hs = rh % HPG;
+            uint head = ((col % channels) / 32u) + hs;
+            float scale = part == 0u ? half_round(FloatBuf(pc.qkv_scale).v[head]) : 1.0;
             float h[32];
-            for (uint i = 0u; i < 32u; i++) h[i] = half_round(float(stage[r * BN + i]));
+            for (uint i = 0u; i < 32u; i++) h[i] = half_round(float(stage[r * BN + hs * 32u + i]));
             float reciprocal = vit ? vit_reciprocal(h) : cosine_reciprocal(h);
             for (uint i = 0u; i < 32u; i++) {
                 float value = hmul(h[i], reciprocal);
                 if (part == 0u) value = hmul(vit ? hmul(value, VIT_ROOT) : value, scale);
-                stage[r * BN + i] = QKV_STAGE(value);   // a half value: exact in either type
+                stage[r * BN + hs * 32u + i] = QKV_STAGE(value);   // a half value: exact in either type
             }
         }
         qkv_barrier();
@@ -58,7 +61,9 @@ void qkv_epilogue(uint row, uint col, uint lane, uint lanes) {
     for (uint e = lane * 4u; e < BM * BN; e += lanes * 4u) {
         uint r = row + e / BN, window = r / tokens, token = r % tokens;
         if (r >= pc.m) continue;                 // a partial last block's rows past M
-        uint at = ((window * heads + head) * tokens + token) * 32u + e % BN;
+        uint col_in_block = e % BN;
+        uint head = ((col + col_in_block) % channels) / 32u;
+        uint at = ((window * heads + head) * tokens + token) * 32u + (col_in_block & 31u);
         vec4 out4;
         for (uint i = 0u; i < 4u; i++) out4[i] = e4m3(float(stage[e + i]));
         if (wide) {

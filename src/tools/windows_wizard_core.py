@@ -34,7 +34,7 @@ LIBRARIES = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll")
 SHADERS = frozenset((
     "attention.spv", "attention_rows.spv", "ffn_fused.spv", "gemm_batched.spv",
     "gemm_coopmat.spv", "gemm_resident.spv", "gemm_staged.spv", "gemm_staged32.spv",
-    "gemm_staged32_deep.spv", "gemm_tiled.spv",
+    "gemm_staged32_deep.spv", "gemm_staged_wide.spv", "gemm_tiled.spv",
     "global_attention.spv", "half_probe.spv", "history.spv", "resident.spv",
     "window_attention.spv", "window_block.spv", "image_preprocess.spv",
     "image_compose.spv", "image_stats.spv", "image_history.spv",

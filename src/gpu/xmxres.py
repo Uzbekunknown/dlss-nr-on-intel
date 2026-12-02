@@ -126,6 +126,7 @@ def _load():
             ("xmx_prefer_tiled_set", [ctypes.c_uint]),
             ("xmx_shape_unoffered", []),
             ("xmx_staged32_init", [ctypes.c_char_p, ctypes.c_char_p]),
+            ("xmx_staged_wide_init", [ctypes.c_char_p]),
             ("xmx_rows_init", [ctypes.c_char_p]),
             ("xmx_specialized_count", []),
             ("xmx_specialization", []),
@@ -224,6 +225,9 @@ def _load():
                                    ("XMX_STAGED32_DEEP_SPV", "gemm_staged32_deep.spv"))]
     if lib.xmx_staged32_init(*[p.encode() for p in small]) != 0:
         raise failure(lib, "xmx_staged32_init")
+    wide = os.environ.get("XMX_STAGED_WIDE_SPV") or str(ROOT / "work" / "gemm_staged_wide.spv")
+    if lib.xmx_staged_wide_init(wide.encode()) != 0:
+        raise failure(lib, "xmx_staged_wide_init")
     rows = os.environ.get("XMX_ROWS_SPV") or str(ROOT / "work" / "attention_rows.spv")
     if lib.xmx_rows_init(rows.encode()) != 0:
         raise failure(lib, "xmx_rows_init")

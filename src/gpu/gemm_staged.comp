@@ -29,7 +29,13 @@
 #include "publish.glsl"
 
 const uint TM = 8, TN = 16, TK = 16;
-const uint WARPS = 4;
+#ifndef STAGED_WARPS
+#define STAGED_WARPS 4
+#endif
+#ifndef STAGED_WARPS_N
+#define STAGED_WARPS_N 1
+#endif
+const uint WARPS = STAGED_WARPS, WARPS_N = STAGED_WARPS_N, WARPS_M = WARPS / WARPS_N;
 /* STAGED_BK: the K step. 32 everywhere by default; the deep variant (gemm_staged_deep.spv)
  * takes a longer one for small-M, deep-K GEMMs, whose time is the number of trips round
  * the K loop, not rows. The loaders cover it 32 columns at a time, and the fragment loop
@@ -45,15 +51,19 @@ const uint WARPS = 4;
 #ifndef STAGED_BM
 #define STAGED_BM 64
 #endif
-const uint BM = STAGED_BM, BN = 32, BK = STAGED_BK;   // the block this workgroup computes
+#ifndef STAGED_BN
+#define STAGED_BN 32
+#endif
+const uint BM = STAGED_BM, BN = STAGED_BN, BK = STAGED_BK;   // the block this workgroup computes
 const uint KC = BK / 32;                   // 32-column chunks of an A row per K step
-const uint WM = BM / WARPS, WN = BN;       // and the slice one subgroup takes
+const uint WM = BM / WARPS_M, WN = BN / WARPS_N;       // and the slice one subgroup takes
 const uint RM = WM / TM, RN = WN / TN;
 
 /* A pad of eight halves keeps successive rows off the same shared-memory banks. SC is the
  * B tile's stride when it is kept by column (0x8000000): BN columns of BK halves and the pad,
  * which is no more than the BK rows of SB it takes otherwise. */
 const uint SA = BK + 8, SB = BN + 8, SC = BK + 8;
+const uint B_SLM = (BK * SB > BN * SC) ? (BK * SB) : (BN * SC);
 
 layout(local_size_x = 32 * WARPS) in;
 
@@ -119,13 +129,13 @@ layout(push_constant, scalar) uniform Push {
  * of them. 90 -> 71 ms of a 720p frame, bit-identical. notes/improve-shared-memory.md. */
 layout(scalar) shared Operands {
     float16_t buf_a[BM * SA];
-    float16_t buf_b[BK * SB];
+    float16_t buf_b[B_SLM];
 };
 /* The same operand bytes as above, eight halves per vector. SA and SB are multiples
  * of eight, so both arrays retain exactly the half view's size and byte offset. */
 layout(scalar) shared PackedOperands {
     uvec4 packed_a[BM * SA / 8u];
-    uvec4 packed_b[BK * SB / 8u];
+    uvec4 packed_b[B_SLM / 8u];
 };
 layout(scalar) shared Staging {
     float stage[BM * BN];
@@ -162,6 +172,7 @@ void main() {
     uint ldc = pc.ldc != 0u ? pc.ldc : pc.n;
 
     uint thread = gl_LocalInvocationID.x, warp = thread / 32u;
+    uint warp_m = warp / WARPS_N, warp_n = warp % WARPS_N;
     /* Four threads to a row of the tile, eight halves each: sixteen bytes per thread
      * and sixty-four contiguous bytes per row, which is what makes the global read
      * coalesce. */
@@ -203,8 +214,14 @@ void main() {
     bool image_publish = (operation_flags() & 0x4000u) != 0u;
     bool window_packed_ok = (uint(uint64_t(pc.a)) & 15u) == 0u && (pc.k & 7u) == 0u;
 
-    const uint STEP = (32u * WARPS) / 4u;
-    const uint A_PER = BM / STEP, B_PER = BK / STEP;
+    const uint THREADS = 32u * WARPS;
+    const uint STEP = THREADS / 4u;
+    const uint A_PER = BM / STEP;
+    const uint B_COL_PER = (BN > STEP) ? (BN / STEP) : 1u;
+    const uint B_ROW_STEP = THREADS / (BN / 8u);
+    const uint B_ROW_PER = BK / B_ROW_STEP;
+    const uint B_VEC = (B_COL_PER * KC > B_ROW_PER) ? (B_COL_PER * KC) : B_ROW_PER;
+    uint b_lr = thread / (BN / 8u), b_lc = (thread % (BN / 8u)) * 8u;
     uint win_base[A_PER];
     bool win_in[A_PER];
     if (window_a && window_packed_ok) {
@@ -233,9 +250,9 @@ void main() {
          * doubled the blocks and left the call at 0.275 ms, and BK = 64 halved the steps and
          * made it slower. Same values in the same places, so bit-identical. */
         if (STAGED_PACKED && !transposed && packed_b_ok && (window_a ? window_packed_ok : packed_a_ok)) {
-            uvec4 ra[A_PER * KC], rb[B_PER];
+            uvec4 ra[A_PER * KC], rb[B_VEC];
             vec4 rlo[A_PER * KC], rhi[A_PER * KC];
-            uvec2 rb1[B_PER];      // E4M3 B: its bytes, decoded only once all loads are out
+            uvec2 rb1[B_VEC];      // E4M3 B: its bytes, decoded only once all loads are out
             if (!window_a) {
                 for (uint p = 0u; p < A_PER; p++)
                     for (uint q = 0u; q < KC; q++) {
@@ -257,11 +274,19 @@ void main() {
                         rhi[p * KC + q] = win_in[p] ? image.v4[(at >> 2) + 1u] : vec4(0.0);
                     }
             }
-            for (uint p = 0u; p < B_PER; p++) {
-                uint at = by_column ? bo + (col + lr) * ldb + k0 + p * STEP + lc
-                                    : bo + (k0 + lr + p * STEP) * ldb + col + lc;
-                if (b_e4m3) rb1[p] = b1.v2[at >> 3];
-                else rb[p] = b8.v8[at >> 3];
+            if (by_column) {
+                for (uint p = 0u; p < B_COL_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint at = bo + (col + lr + p * STEP) * ldb + k0 + q * 32u + lc;
+                        if (b_e4m3) rb1[p * KC + q] = b1.v2[at >> 3];
+                        else rb[p * KC + q] = b8.v8[at >> 3];
+                    }
+            } else {
+                for (uint p = 0u; p < B_ROW_PER; p++) {
+                    uint at = bo + (k0 + b_lr + p * B_ROW_STEP) * ldb + col + b_lc;
+                    if (b_e4m3) rb1[p] = b1.v2[at >> 3];
+                    else rb[p] = b8.v8[at >> 3];
+                }
             }
             if (!window_a || (image_half && !image_publish)) {
                 for (uint p = 0u; p < A_PER; p++)
@@ -294,20 +319,28 @@ void main() {
                             packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
                     }
             }
-            for (uint p = 0u; p < B_PER; p++) {
-                uint to = by_column ? lr * SC + p * STEP + lc : (lr + p * STEP) * SB + lc;
-                packed_b[to >> 3] = b_e4m3 ? e4m3x8_halves(rb1[p]) : rb[p];
+            if (by_column) {
+                for (uint p = 0u; p < B_COL_PER; p++)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint to = (lr + p * STEP) * SC + q * 32u + lc;
+                        packed_b[to >> 3] = b_e4m3 ? e4m3x8_halves(rb1[p * KC + q]) : rb[p * KC + q];
+                    }
+            } else {
+                for (uint p = 0u; p < B_ROW_PER; p++) {
+                    uint to = (b_lr + p * B_ROW_STEP) * SB + b_lc;
+                    packed_b[to >> 3] = b_e4m3 ? e4m3x8_halves(rb1[p]) : rb[p];
+                }
             }
         } else if (!window_a && wide_a && wide_b && !transposed) {
-            f16vec4 ra[A_PER * KC * 2u], rb[B_PER * 2u];
+            f16vec4 ra[A_PER * KC * 2u], rb[B_ROW_PER * 2u];
             for (uint p = 0u; p < A_PER; p++)
                 for (uint q = 0u; q < KC; q++) {
                     uint at = ao + min(row + lr + p * STEP, last) * lda + k0 + q * 32u + lc;
                     ra[2u * (p * KC + q)] = a4.v4[at >> 2];
                     ra[2u * (p * KC + q) + 1u] = a4.v4[(at >> 2) + 1u];
                 }
-            for (uint p = 0u; p < B_PER; p++) {
-                uint at = bo + (k0 + lr + p * STEP) * ldb + col + lc;
+            for (uint p = 0u; p < B_ROW_PER; p++) {
+                uint at = bo + (k0 + b_lr + p * B_ROW_STEP) * ldb + col + b_lc;
                 rb[2u * p] = b4.v4[at >> 2];
                 rb[2u * p + 1u] = b4.v4[(at >> 2) + 1u];
             }
@@ -317,10 +350,10 @@ void main() {
                     for (uint e = 0; e < 4u; e++) buf_a[r * SA + c + e] = ra[2u * i][e];
                     for (uint e = 0; e < 4u; e++) buf_a[r * SA + c + 4u + e] = ra[2u * i + 1u][e];
                 }
-            for (uint p = 0u; p < B_PER; p++) {
-                uint kk = lr + p * STEP;
-                for (uint e = 0; e < 4u; e++) buf_b[kk * SB + lc + e] = rb[2u * p][e];
-                for (uint e = 0; e < 4u; e++) buf_b[kk * SB + lc + 4u + e] = rb[2u * p + 1u][e];
+            for (uint p = 0u; p < B_ROW_PER; p++) {
+                uint kk = b_lr + p * B_ROW_STEP;
+                for (uint e = 0; e < 4u; e++) buf_b[kk * SB + b_lc + e] = rb[2u * p][e];
+                for (uint e = 0; e < 4u; e++) buf_b[kk * SB + b_lc + 4u + e] = rb[2u * p + 1u][e];
             }
         } else {
             for (uint q = 0u; q < KC; q++)
@@ -360,12 +393,13 @@ void main() {
                 }
             }
             if (by_column) {
-                /* thread lr's column, eight K a load, into the tile by column */
-                for (uint q = 0u; q < KC; q++) {
-                    uint at = bo + (col + lr) * ldb + k0 + q * 32u + lc;
-                    packed_b[(lr * SC + q * 32u + lc) >> 3] =
-                        b_e4m3 ? e4m3x8_halves(b1.v2[at >> 3]) : b8.v8[at >> 3];
-                }
+                /* thread lr's column(s), eight K a load, into the tile by column */
+                for (uint c_b = lr; c_b < BN; c_b += STEP)
+                    for (uint q = 0u; q < KC; q++) {
+                        uint at = bo + (col + c_b) * ldb + k0 + q * 32u + lc;
+                        packed_b[(c_b * SC + q * 32u + lc) >> 3] =
+                            b_e4m3 ? e4m3x8_halves(b1.v2[at >> 3]) : b8.v8[at >> 3];
+                    }
             } else if (transposed) {
                 for (uint q = 0u; q < KC; q++)
                 for (uint nn = lr; nn < BN; nn += (32u * WARPS) / 4u) {
@@ -381,14 +415,14 @@ void main() {
                     }
                 }
             } else {
-                for (uint kk = lr; kk < BK; kk += (32u * WARPS) / 4u) {
-                    uint at = bo + (k0 + kk) * ldb + col + lc;
+                for (uint kk = b_lr; kk < BK; kk += B_ROW_STEP) {
+                    uint at = bo + (k0 + kk) * ldb + col + b_lc;
                     if (wide_b) {
                         f16vec4 lo = b4.v4[at >> 2], hi = b4.v4[(at >> 2) + 1u];
-                        for (uint e = 0; e < 4u; e++) buf_b[kk * SB + lc + e] = lo[e];
-                        for (uint e = 0; e < 4u; e++) buf_b[kk * SB + lc + 4u + e] = hi[e];
+                        for (uint e = 0; e < 4u; e++) buf_b[kk * SB + b_lc + e] = lo[e];
+                        for (uint e = 0; e < 4u; e++) buf_b[kk * SB + b_lc + 4u + e] = hi[e];
                     } else {
-                        for (uint e = 0; e < 8u; e++) buf_b[kk * SB + lc + e] = pc.b.v[at + e];
+                        for (uint e = 0; e < 8u; e++) buf_b[kk * SB + b_lc + e] = pc.b.v[at + e];
                     }
                 }
             }
@@ -397,14 +431,14 @@ void main() {
 
         for (uint kk = 0; kk < BK; kk += TK) {
             for (uint i = 0; i < RM; i++)
-                coopMatLoad(fa[i], buf_a, (warp * WM + i * TM) * SA + kk, SA,
+                coopMatLoad(fa[i], buf_a, (warp_m * WM + i * TM) * SA + kk, SA,
                             gl_CooperativeMatrixLayoutRowMajor);
             for (uint j = 0; j < RN; j++) {
                 if (by_column)
-                    coopMatLoad(fb[j], buf_b, j * TN * SC + kk, SC,
+                    coopMatLoad(fb[j], buf_b, (warp_n * WN + j * TN) * SC + kk, SC,
                                 gl_CooperativeMatrixLayoutColumnMajor);
                 else
-                    coopMatLoad(fb[j], buf_b, kk * SB + j * TN, SB,
+                    coopMatLoad(fb[j], buf_b, kk * SB + warp_n * WN + j * TN, SB,
                                 gl_CooperativeMatrixLayoutRowMajor);
             }
             for (uint i = 0; i < RM; i++)
@@ -421,7 +455,7 @@ void main() {
         for (uint i = 0; i < RM; i++)
             for (uint j = 0; j < RN; j++)
                 coopMatStore(acc[i][j], pc.c.v,
-                             co + (row + warp * WM + i * TM) * ldc + col + j * TN, ldc,
+                             co + (row + warp_m * WM + i * TM) * ldc + col + warp_n * WN + j * TN, ldc,
                              gl_CooperativeMatrixLayoutRowMajor);
         return;
     }
@@ -437,7 +471,7 @@ void main() {
     barrier();
     for (uint i = 0; i < RM; i++)
         for (uint j = 0; j < RN; j++)
-            coopMatStore(acc[i][j], stage, (warp * WM + i * TM) * BN + j * TN, BN,
+            coopMatStore(acc[i][j], stage, (warp_m * WM + i * TM) * BN + warp_n * WN + j * TN, BN,
                          gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     /* Bit 0x100000: the QKV projection's epilogue (qkv_epilogue.glsl). */
@@ -473,7 +507,10 @@ void main() {
             continue;
         }
         if (!narrow) {
-            for (uint i = 0; i < 4u; ++i) pc.c.v[at + i] = out4[i];
+            if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
+                Float4Buf(uint64_t(pc.c)).v4[at >> 2] = out4;
+            else
+                for (uint i = 0; i < 4u; ++i) pc.c.v[at + i] = out4[i];
         } else if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 7u) == 0u) {
             Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
         } else {

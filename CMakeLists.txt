@@ -240,6 +240,7 @@ nr_shader(gemm_staged.spv src/gpu/gemm_staged.comp)
 # 32-row blocks for a bottleneck of 32 tokens or fewer, with a 32- and a 64-deep K step
 nr_shader(gemm_staged32.spv src/gpu/gemm_staged.comp -DSTAGED_BM=32)
 nr_shader(gemm_staged32_deep.spv src/gpu/gemm_staged.comp -DSTAGED_BM=32 -DSTAGED_BK=64)
+nr_shader(gemm_staged_wide.spv src/gpu/gemm_staged.comp -DSTAGED_BM=128 -DSTAGED_BN=64 -DSTAGED_WARPS=8 -DSTAGED_WARPS_N=2)
 # the whole-row softmax on 256 lanes (attention.comp, softmax_rows)
 nr_shader(attention_rows.spv src/gpu/attention.comp -DROW_LANES=256)
 nr_shader(resident.spv src/gpu/resident.comp)
