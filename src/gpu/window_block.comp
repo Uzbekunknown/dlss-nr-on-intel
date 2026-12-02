@@ -642,33 +642,40 @@ void main() {
     bool narrow = (operation_flags() & 0x1000u) != 0u;
     bool pooling = (operation_flags() & 0x800000u) != 0u;
     bool head = (operation_flags() & 0x1000000u) != 0u;
-    if (IN_REGS && !pooling) {
+    if (IN_REGS && !pooling && head) {
+        uint scratch_head = HEAD_BASE_U32 + 256u + sub * 128u;
+        uint t_h = local / 4u;
+        int x_h = x0 + int(t_h);
+        bool in_h = row_in && x_h >= 0 && x_h < int(pc.image_w);
         coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> block_out[2];
+        barrier();
         for (uint j = 0u; j < 2u; j++) {
-            uint c = j * 16u + (local & 15u);
-            float cos_val = FloatBuf(pc.residual_cos).v[c];
-            for (uint e = 0u; e < 4u; e++) {
-                uint t = (local >> 4u) + 2u * e;
-                int x = x0 + int(t);
-                float16_t out16 = float16_t(0.0);
-                if (row_in && x >= 0 && x < int(pc.image_w)) {
-                    uint at = (uint(y) * pc.image_w + uint(x)) * 32u + c;
-                    float skip = image_half() ? float(HalfBuf(uint64_t(pc.a)).v[at])
-                                              : FloatBuf(uint64_t(pc.a)).v[at];
-                    precise float total = fma(skip, cos_val, projected[j][e]);
-                    float pub = publish(epilogue, total);
-                    if (head) {
-                        out16 = float16_t(pub);
-                    } else if (narrow) {
-                        HalfBuf(uint64_t(pc.c)).v[at] = float16_t(pub);
-                    } else {
-                        FloatBuf(uint64_t(pc.c)).v[at] = pub;
-                    }
+            coopMatStore(projected[j], f32, scratch_head, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            uint c_h = j * 16u + (local % 4u) * 4u;
+            f16vec4 out16 = f16vec4(0.0);
+            if (in_h) {
+                uint at = (uint(y) * pc.image_w + uint(x_h)) * 32u + c_h;
+                vec4 skip = image4(at);
+                vec4 cosine = Vec4Buf(pc.residual_cos).v4[c_h >> 2];
+                vec4 branch = v4[(scratch_head >> 2) + local];
+                vec4 out4;
+                for (uint i = 0u; i < 4u; i++) {
+                    precise float total = fma(skip[i], cosine[i], branch[i]);
+                    out4[i] = publish(epilogue, total);
                 }
-                if (head) block_out[j][e] = out16;
+                out16 = f16vec4(out4);
             }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            h4[(scratch_head * 2u + local * 4u) >> 2] = out16;
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            coopMatLoad(block_out[j], h16, scratch_head * 2u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
         }
-        if (!head) return;
         coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> head_acc =
             coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
         for (uint kk = 0u; kk < 2u; kk++) {
@@ -676,23 +683,20 @@ void main() {
             coopMatLoad(w, h16, HEAD_BASE_HALVES + kk * 16u * 16u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             head_acc = coopMatMulAdd(block_out[kk], w, head_acc);
         }
+        coopMatStore(head_acc, f32, scratch_head, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
         if ((operation_flags() & 0x2000000u) == 0u) {
-            if ((local & 15u) < 4u) {
-                uint c = local & 3u;
-                for (uint e = 0u; e < 4u; e++) {
-                    uint t = (local >> 4u) + 2u * e;
-                    int x = x0 + int(t);
-                    if (row_in && x >= 0 && x < int(pc.image_w))
-                        pc.c.v[(uint(y) * pc.image_w + uint(x)) * 4u + c] = head_acc[e];
-                }
-            }
+            if (in_h)
+                pc.c.v[(uint(y) * pc.image_w + uint(x_h)) * 4u + (local % 4u)] =
+                    f32[scratch_head + t_h * 16u + (local % 4u)];
         } else {
-            uint c = local & 15u;
-            for (uint e = 0u; e < 4u; e++) {
-                uint t = (local >> 4u) + 2u * e;
+            for (uint e = local * 4u; e < 128u; e += 128u) {
+                uint t = e / 16u, c = e % 16u;
                 int x = x0 + int(t);
                 if (row_in && x >= 0 && x < int(pc.image_w))
-                    pc.c.v[(uint(y) * pc.image_w + uint(x)) * 16u + c] = head_acc[e];
+                    Vec4Buf(uint64_t(pc.c)).v4[((uint(y) * pc.image_w + uint(x)) * 16u + c) >> 2] =
+                        v4[(scratch_head + t * 16u + c) >> 2];
             }
         }
         return;
