@@ -132,6 +132,19 @@ bool stemming() { return (operation_flags() & 0x2000000u) != 0u; }
 /* Flag 0x8000000: expand and projection arrive pre-transposed by column in global memory. */
 bool weights_by_column() { return (operation_flags() & 0x8000000u) != 0u; }
 
+void store_out4(uint at, bool narrow_out, vec4 out4) {
+    if (!narrow_out) {
+        if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
+            Vec4Buf(uint64_t(pc.c)).v4[at >> 2] = out4;
+        else
+            for (uint q = 0u; q < 4u; q++) pc.c.v[at + q] = out4[q];
+    } else if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 7u) == 0u) {
+        Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
+    } else {
+        for (uint q = 0u; q < 4u; q++) HalfBuf(uint64_t(pc.c)).v[at + q] = float16_t(out4[q]);
+    }
+}
+
 /* Four channels of the merge at one pixel, as `UPSAMPLE_MERGE` makes each: the scale
  * rounded on its own, then the skip's fused multiply-add. `c` is a multiple of four. */
 vec4 merged4(uint pixel, uint c) {
@@ -450,14 +463,7 @@ void main() {
                         out4[q] = publish(epilogue, total);
                     }
                     uint at = pix * ldc + group * OUT + c;
-                    if (!narrow_out) {
-                        for (uint q = 0u; q < 4u; q++) pc.c.v[at + q] = out4[q];
-                    } else if ((uint(uint64_t(pc.c)) & 7u) == 0u) {
-                        Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
-                    } else {
-                        for (uint q = 0u; q < 4u; q++)
-                            HalfBuf(uint64_t(pc.c)).v[at + q] = float16_t(out4[q]);
-                    }
+                    store_out4(at, narrow_out, out4);
                 }
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
@@ -494,14 +500,7 @@ void main() {
                     uint at = (row + e / TN) * ldc + group * OUT + j * TN + e % TN;
                     vec4 out4 = vec4(f32[stage + e], f32[stage + e + 1u],
                                      f32[stage + e + 2u], f32[stage + e + 3u]);
-                    if (!narrow_out) {
-                        for (uint q = 0u; q < 4u; q++) pc.c.v[at + q] = out4[q];
-                    } else if ((uint(uint64_t(pc.c)) & 7u) == 0u) {
-                        Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
-                    } else {
-                        for (uint q = 0u; q < 4u; q++)
-                            HalfBuf(uint64_t(pc.c)).v[at + q] = float16_t(out4[q]);
-                    }
+                    store_out4(at, narrow_out, out4);
                 }
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
@@ -518,14 +517,7 @@ void main() {
                     vec4 out4;
                     for (uint q = 0u; q < 4u; q++)
                         out4[q] = publish(epilogue, add_gemm_residual(f32[stage + e + q], at + q));
-                    if (!narrow_out) {
-                        for (uint q = 0u; q < 4u; q++) pc.c.v[at + q] = out4[q];
-                    } else if ((uint(uint64_t(pc.c)) & 7u) == 0u) {
-                        Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
-                    } else {
-                        for (uint q = 0u; q < 4u; q++)
-                            HalfBuf(uint64_t(pc.c)).v[at + q] = float16_t(out4[q]);
-                    }
+                    store_out4(at, narrow_out, out4);
                 }
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
