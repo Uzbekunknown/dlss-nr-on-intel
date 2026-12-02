@@ -98,7 +98,8 @@ def host_checks():
                 "fuse_stem_ffn", "fuse_pool", "fuse_window_block", "fuse_head",
                 "fuse_global_attention")
     rt = object.__new__(xmxres.Runtime)
-    seen = bytearray(1 << 22)
+    rt.fuse_wide_window_block = ()
+    seen = bytearray(1 << 23)
     walked = 0
 
     def walk(level):
@@ -117,6 +118,13 @@ def host_checks():
         rt.lib = SimpleNamespace(xmx_specialization=lambda: mask)
         walk(0)
     assert walked == 8 << len(switches), walked
+    for wide in ((2,), (4,), (2, 4)):
+        rt.fuse_wide_window_block = wide
+        for mask in range(8):
+            rt.lib = SimpleNamespace(xmx_specialization=lambda: mask)
+            key = rt.graph_key()
+            assert not seen[key >> 3] & (1 << (key & 7)), f"graph key collides: {key:#x}"
+            seen[key >> 3] |= 1 << (key & 7)
     # Exercise the production recorders too, not just the batching helper. Multiplicity
     # is the current 71-block model's grouped FFN inventory; no weights are needed.
     savings = 0

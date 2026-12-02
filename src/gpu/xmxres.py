@@ -945,8 +945,8 @@ class Runtime:
                 | (int(self.fuse_window_block) << 21)
                 | (int(self.fuse_head) << 22)
                 | (int(self.fuse_global_attention) << 23)
-                | ((1 if 2 in self.fuse_wide_window_block else 0) << 24)
-                | ((1 if 4 in self.fuse_wide_window_block else 0) << 25))
+                | ((1 if 2 in getattr(self, "fuse_wide_window_block", ()) else 0) << 24)
+                | ((1 if 4 in getattr(self, "fuse_wide_window_block", ()) else 0) << 25))
 
     def scratch_key(self):
         """What decides which scratch a frame's recording touches: the switches, not the
