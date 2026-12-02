@@ -542,11 +542,17 @@ def record_split_feed_forward(runtime, w, s, source, source_half=False):
 
 
 def can_fuse_window_block(runtime, w, s):
-    """Whether this block's attention half runs as one pass a window (window_block.comp)."""
-    return (w.channels == 32 and w.heads == 1 and s.tokens == 64 and runtime.fuse_window_block
+    """Whether this block's attention half runs as one pass a window (window_block.comp or
+    window_block_wide.comp)."""
+    if not (s.tokens == 64 and runtime.fuse_window_block
             and runtime.qkv_epilogue and runtime.fuse_partition
             and runtime.fuse_window_attention and runtime.fuse_attention_merge
-            and runtime.fuse_window_residual)
+            and runtime.fuse_window_residual):
+        return False
+    if w.channels == 32 and w.heads == 1:
+        return True
+    return (not getattr(w, "split", False) and w.heads in (2, 4)
+            and w.channels == w.heads * 32 and runtime.window_block_wide_ok(w.heads))
 
 
 def record_window_attention(runtime, w, s, source, target=None, publish=0,
@@ -565,7 +571,7 @@ def record_window_attention(runtime, w, s, source, target=None, publish=0,
     channels, heads, tokens = w.channels, w.heads, s.tokens
     if ((target is not None or pool is not None or head is not None)
             and can_fuse_window_block(runtime, w, s)):
-        # the three fused passes below in one, a window a workgroup (window_block.comp);
+        # the three fused passes below in one, a window a workgroup (window_block*.comp);
         # only on top of them, so that turning one of them off still compares its own path
         if head is not None:
             weights, head_target, columns = head
@@ -577,6 +583,11 @@ def record_window_attention(runtime, w, s, source, target=None, publish=0,
             runtime.window_block(source, w.qkv, w.out, published, w.bias, w.attn_cos, w.scale,
                                  s.height, s.width, w.origin, narrow=True,
                                  image_half=source_half, pooled=pooled)
+        elif heads in (2, 4):
+            runtime.window_block_wide(source, w.qkv, w.out, target, w.bias, w.attn_cos,
+                                      w.scale, heads, s.height, s.width, w.origin,
+                                      epilogue=publish, narrow=target_half,
+                                      image_half=source_half, publish_image=not source_half)
         else:
             runtime.window_block(source, w.qkv, w.out, target, w.bias, w.attn_cos, w.scale,
                                  s.height, s.width, w.origin, epilogue=publish,

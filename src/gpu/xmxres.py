@@ -147,7 +147,10 @@ def _load():
             ("xmx_rec_ffn_stem", [ctypes.c_int] * 6 + [ctypes.c_uint] * 2),
             ("xmx_rec_gemm_window_residual_pool", [ctypes.c_int] * 6 + [ctypes.c_uint] * 8),
             ("xmx_window_block_init", [ctypes.c_char_p]),
+            ("xmx_window_block_wide_init", [ctypes.c_char_p, ctypes.c_char_p]),
+            ("xmx_window_block_wide_ok", []),
             ("xmx_rec_window_block", [ctypes.c_int] * 8 + [ctypes.c_uint] * 6),
+            ("xmx_rec_window_block_wide", [ctypes.c_int] * 7 + [ctypes.c_uint] * 7),
             ("xmx_global_attention_init", [ctypes.c_char_p]),
             ("xmx_rec_global_attention", [ctypes.c_int] * 4 + [ctypes.c_uint] * 3),
             ("xmx_rec_unary2", [ctypes.c_uint] + [ctypes.c_int] * 5
@@ -900,6 +903,13 @@ class Runtime:
         # A 32-channel window block's QKV projection, attention and output projection in
         # one pass a window, nothing in between leaving the workgroup.
         self.fuse_window_block = os.environ.get("NR_FUSE_WINDOW_BLOCK", "1") != "0"
+        wide_mode = os.environ.get("NR_FUSE_WIDE_WINDOW_BLOCK", "1")
+        self.fuse_wide_window_block = (
+            frozenset((2, 4)) if wide_mode == "1" else
+            frozenset((2,)) if wide_mode == "64" else
+            frozenset((4,)) if wide_mode == "128" else
+            frozenset()
+        )
         # Block 70's output straight into the compact head inside that pass, never stored.
         self.fuse_head = os.environ.get("NR_FUSE_HEAD", "1") != "0"
         # A bottleneck block's QK^T, softmax, PV and head merge in one pass, no score stored.
@@ -934,7 +944,9 @@ class Runtime:
                 | (int(self.fuse_pool) << 20)
                 | (int(self.fuse_window_block) << 21)
                 | (int(self.fuse_head) << 22)
-                | (int(self.fuse_global_attention) << 23))
+                | (int(self.fuse_global_attention) << 23)
+                | ((1 if 2 in self.fuse_wide_window_block else 0) << 24)
+                | ((1 if 4 in self.fuse_wide_window_block else 0) << 25))
 
     def scratch_key(self):
         """What decides which scratch a frame's recording touches: the switches, not the
@@ -1383,6 +1395,56 @@ class Runtime:
                                          height, width, pw // 8, (top << 16) | left,
                                          flags) != 0:
             raise RuntimeError("xmx_rec_window_block: " + self.lib.xmx_error().decode())
+        self.recorded += 1
+        return self
+
+    def _init_wide_window_block(self):
+        p64 = os.environ.get("XMX_WINDOW_BLOCK64_SPV") or str(ROOT / "work" / "window_block64.spv")
+        p128 = os.environ.get("XMX_WINDOW_BLOCK128_SPV") or str(ROOT / "work" / "window_block128.spv")
+        if self.lib.xmx_window_block_wide_init(p64.encode(), p128.encode()) != 0:
+            raise RuntimeError("wide window block pipeline: " + self.lib.xmx_error().decode())
+
+    def window_block_wide_ok(self, heads):
+        if heads not in self.fuse_wide_window_block:
+            return False
+        self._init_wide_window_block()
+        return bool(self.lib.xmx_window_block_wide_ok())
+
+    def window_block_wide(self, image, qkv, projection, target, bias, cosine, scale, heads,
+                          height, width, origin=(0, 0), epilogue=0, narrow=False,
+                          image_half=False, publish_image=False):
+        """64- or 128-channel window block attention half in one pass (window_block_wide.comp)."""
+        if heads not in (2, 4):
+            raise ValueError("wide window block supports heads 2 (C=64) or 4 (C=128)")
+        channels = heads * 32
+        ph, pw, (top, left) = self.window_extent(height, width, origin, 8)
+        windows = (ph // 8) * (pw // 8)
+        if height <= 0 or width <= 0 or not windows:
+            raise ValueError("a window block needs a positive extent")
+        if target.id in {image.id, qkv.id, projection.id, bias.id, cosine.id, scale.id}:
+            raise ValueError("the window block's target must not alias its inputs")
+        pixels = height * width
+        output = pixels * channels * (2 if narrow else 4)
+        for buf, needed in ((image, pixels * channels * (2 if image_half else 4)),
+                            (qkv, channels * 3 * channels * 2),
+                            (projection, channels * channels * 2),
+                            (bias, heads * 64 * 64 * 4),
+                            (cosine, channels * 4),
+                            (scale, heads * 4),
+                            (target, output)):
+            if buf.nbytes < needed:
+                raise ValueError("wide window block buffer is too small")
+        self._init_wide_window_block()
+        if not self.lib.xmx_window_block_wide_ok():
+            raise RuntimeError("wide window block requires subgroup-32 IN_REGS layout")
+        flags = (_publish(epilogue, narrow)
+                 | (0x4000 if publish_image else 0)
+                 | (0x8000 if image_half else 0))
+        if self.lib.xmx_rec_window_block_wide(image.id, qkv.id, projection.id, target.id,
+                                              bias.id, cosine.id, scale.id, heads, windows,
+                                              height, width, pw // 8, (top << 16) | left,
+                                              flags) != 0:
+            raise RuntimeError("xmx_rec_window_block_wide: " + self.lib.xmx_error().decode())
         self.recorded += 1
         return self
 

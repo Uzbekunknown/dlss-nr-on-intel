@@ -1,0 +1,403 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+/*
+ * window_block_wide — a 64- or 128-channel window block's attention half in one pass.
+ *
+ * Loops sequentially over the block's 32-channel heads (`HEADS = 2` for C=64, `4` for
+ * C=128), keeping only one head's K and V in 8 KB of shared memory (`u32[2048]`) at a
+ * time, loading pre-transposed weights straight through L1/L2 cache, and accumulating the
+ * head outputs directly into the output projection accumulators in `K` order, then
+ * emitting the coalesced residual and publish in 32-channel slices.
+ *
+ * Requires subgroup size 32 and matching 8x16 Accumulator/A register layout (probed via
+ * `window_layout_probe.spv`).
+ */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shared_memory_block : require
+
+#ifndef HEADS
+#define HEADS 2u
+#endif
+#ifndef BITS16
+#define BITS16 0
+#endif
+#if BITS16
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
+#include "publish.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer HalfBuf  { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer FloatBuf { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8)  buffer Half4Buf { f16vec4 v4[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Vec4Buf  { vec4 v4[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Uvec4Buf { uvec4 v[]; };
+
+layout(push_constant, scalar) uniform Push {
+    HalfBuf a, b; FloatBuf c, d;
+    uint m, n, k, batch;
+    uint sa, sb, sc, flags;
+    uint64_t projection;                       // offset 64: output projection (C x C)
+    uint64_t pooled;                           // unused in wide blocks
+    uint lda, ldb, ldc, spare;
+    uint64_t residual_cos;                     // per-channel residual cosine (C floats)
+    uint image_h, image_w, window_cols, window_pad;
+    uint64_t qkv_scale;                        // per-head query scale (HEADS floats)
+} pc;
+
+#include "specialize.glsl"
+#include "cosine_tree.glsl"
+
+layout(constant_id = 4) const bool FUSED_BY_COLUMN = false;   /* libxmx, xmx_fused_by_column */
+
+const uint C = HEADS * 32u;
+const uint C16 = HEADS * 2u;
+const uint SLM_U32_LEN = 2048u;
+const uint VALUES = 2048u;                     // V offset in halves (`[2048..4096)`)
+const uint VALUES_U32 = 1024u;                 // V offset in u32 (`[1024..2048)`)
+const uint WINDOW_BLOCK = 4u;                  // row-family profile kind
+
+layout(scalar) shared AsHalf  { float16_t h16[SLM_U32_LEN * 2u]; };
+layout(scalar) shared AsFloat { float f32[SLM_U32_LEN]; };
+layout(scalar) shared AsUint  { uint u32[SLM_U32_LEN]; };
+layout(scalar) shared AsVec4  { vec4 v4[SLM_U32_LEN / 4u]; };
+layout(scalar) shared AsHalf4 { f16vec4 h4[SLM_U32_LEN / 2u]; };
+
+bool image_half()        { return (operation_flags() & 0x8000u) != 0u; }
+bool image_publish()     { return (operation_flags() & 0x4000u) != 0u; }
+bool weights_by_column() { return (operation_flags() & 0x8000000u) != 0u; }
+
+vec4 image4(uint at) {
+    return image_half() ? vec4(Half4Buf(uint64_t(pc.a)).v4[at >> 2])
+                        : Vec4Buf(uint64_t(pc.a)).v4[at >> 2];
+}
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> load_qkv_w(
+        uint part, uint h, uint kk, uint j) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> w;
+    uint col = part * C + h * 32u + j * 16u;
+    if (weights_by_column())
+        coopMatLoad(w, pc.b.v, col * C + kk * 16u, C,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+    else
+        coopMatLoad(w, pc.b.v, kk * 16u * (3u * C) + col, 3u * C,
+                    gl_CooperativeMatrixLayoutRowMajor);
+    return w;
+}
+
+coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> load_out_w(
+        uint h, uint kk, uint oc) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> w;
+    uint k0 = h * 32u + kk * 16u, col = oc * 16u;
+    if (weights_by_column())
+        coopMatLoad(w, HalfBuf(pc.projection).v, col * C + k0, C,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+    else
+        coopMatLoad(w, HalfBuf(pc.projection).v, k0 * C + col, C,
+                    gl_CooperativeMatrixLayoutRowMajor);
+    return w;
+}
+
+uint pack_f16x2(float16_t lo, float16_t hi) {
+#if BITS16
+    return uint(float16BitsToUint16(lo)) | (uint(float16BitsToUint16(hi)) << 16u);
+#else
+    return packHalf2x16(vec2(float(lo), float(hi)));
+#endif
+}
+
+uint shuffle_pair_u32(float16_t a, float16_t b, uint mask, bool take_hi) {
+    uint own = pack_f16x2(a, b);
+    uint peer = subgroupShuffleXor(own, mask);
+    return take_hi ? ((peer >> 16u) | (own & 0xffff0000u)) : ((own & 0xffffu) | (peer << 16u));
+}
+
+vec2 unpack_f16x2(uint w) {
+#if BITS16
+    return vec2(float(uint16BitsToFloat16(uint16_t(w & 0xffffu))),
+                float(uint16BitsToFloat16(uint16_t(w >> 16u))));
+#else
+    return unpackHalf2x16(w);
+#endif
+}
+
+float16_t weight_scalar(float logit) {
+    precise float scaled = half_round(logit) * 0.044921875;
+    scaled += 1.30078125;
+    float affine = clamp(scaled, 1.03125, 1.5693359375);
+#if BITS16
+    uint16_t bits = float16BitsToUint16(float16_t(affine));
+    return uint16BitsToFloat16(uint16_t((bits << 5us) + 0x8000us));
+#else
+    uint b = packHalf2x16(vec2(affine, 0.0));
+    return float16_t(unpackHalf2x16(((b << 5u) + 0x8000u) & 0xffffu).x);
+#endif
+}
+
+void main() {
+    uint window = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    if (window >= pc.m) return;                  // uniform across the workgroup
+    uint sub = gl_SubgroupID, local = gl_SubgroupInvocationID;
+    uint row = sub * 8u;
+
+    uint top = pc.window_pad >> 16, left = pc.window_pad & 0xffffu;
+    int y = int((window / pc.window_cols) * 8u + sub) - int(top);
+    int x0 = int((window % pc.window_cols) * 8u) - int(left);
+    bool row_in = y >= 0 && y < int(pc.image_h);
+
+    /* Gather the subgroup's 8 x C window row into register fragments in 64-channel slices
+     * so all 8 subgroups together never exceed 8 KB of SLM. */
+    coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> rows[C16];
+    {
+        uint t = local / 4u, c0 = (local % 4u) * 16u;
+        int x = x0 + int(t);
+        bool in_bounds = row_in && x >= 0 && x < int(pc.image_w);
+        bool pub = image_publish();
+        for (uint slice = 0u; slice < HEADS / 2u; slice++) {
+            uint at_base = (uint(y) * pc.image_w + uint(x)) * C + slice * 64u + c0;
+            uint dst_base = (sub * 512u + t * 64u + c0) >> 2;
+            for (uint q = 0u; q < 4u; q++) {
+                f16vec4 h4v = f16vec4(0.0);
+                if (in_bounds) {
+                    vec4 v = image4(at_base + q * 4u);
+                    if (pub)
+                        for (uint i = 0u; i < 4u; i++) v[i] = e4m3(v[i]);
+                    h4v = f16vec4(v);
+                }
+                h4[dst_base + q] = h4v;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint kk = 0u; kk < 4u; kk++)
+                coopMatLoad(rows[slice * 4u + kk], h16, sub * 512u + kk * 16u, 64u,
+                            gl_CooperativeMatrixLayoutRowMajor);
+            if (slice + 1u < HEADS / 2u) {
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+        }
+    }
+    barrier();
+
+    coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> projected[C16];
+    for (uint oc = 0u; oc < C16; oc++)
+        projected[oc] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+
+    bool odd = (local & 1u) != 0u;
+    uint col_pair = (local & 14u) >> 1u;
+
+    for (uint h = 0u; h < HEADS; h++) {
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> query[2];
+        float qkv_scale = half_round(FloatBuf(pc.qkv_scale).v[h]);
+        for (uint part = 0u; part < 3u; part++) {
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[2];
+            for (uint j = 0u; j < 2u; j++)
+                acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            for (uint kk = 0u; kk < C16; kk++)
+                for (uint j = 0u; j < 2u; j++)
+                    acc[j] = coopMatMulAdd(rows[kk], load_qkv_w(part, h, kk, j), acc[j]);
+
+            if (part == 0u) {
+                for (uint e = 0u; e < 4u; e++) {
+                    float h0 = half_round(acc[0][e]);
+                    float h1 = half_round(acc[1][e]);
+                    float h0_other = subgroupShuffleXor(h0, 8u);
+                    float h1_other = subgroupShuffleXor(h1, 8u);
+                    float first  = hfma(h0_other, h0_other, hmul(h0, h0));
+                    float second = hfma(h1_other, h1_other, hmul(h1, h1));
+                    float partial = hadd(first, second);
+                    float two  = hadd(partial, subgroupShuffleXor(partial, 4u));
+                    float one0 = hadd(two, subgroupShuffleXor(two, 2u));
+                    float one1 = subgroupShuffleXor(one0, 1u);
+                    float norm = max(hadd(one0, one1), half_round(COSINE_NORM_FLOOR));
+                    float rcp = subgroupShuffle(half_round(inversesqrt(norm)), local & 16u);
+                    float v0 = hmul(hmul(h0, rcp), qkv_scale);
+                    float v1 = hmul(hmul(h1, rcp), qkv_scale);
+                    query[0][e] = float16_t(e4m3(v0));
+                    query[1][e] = float16_t(e4m3(v1));
+                }
+            } else if (part == 1u) {
+                float16_t kh[2][4];
+                for (uint e = 0u; e < 4u; e++) {
+                    float h0 = half_round(acc[0][e]);
+                    float h1 = half_round(acc[1][e]);
+                    float h0_other = subgroupShuffleXor(h0, 8u);
+                    float h1_other = subgroupShuffleXor(h1, 8u);
+                    float first  = hfma(h0_other, h0_other, hmul(h0, h0));
+                    float second = hfma(h1_other, h1_other, hmul(h1, h1));
+                    float partial = hadd(first, second);
+                    float two  = hadd(partial, subgroupShuffleXor(partial, 4u));
+                    float one0 = hadd(two, subgroupShuffleXor(two, 2u));
+                    float one1 = subgroupShuffleXor(one0, 1u);
+                    float norm = max(hadd(one0, one1), half_round(COSINE_NORM_FLOOR));
+                    float rcp = subgroupShuffle(half_round(inversesqrt(norm)), local & 16u);
+                    kh[0][e] = float16_t(e4m3(hmul(h0, rcp)));
+                    kh[1][e] = float16_t(e4m3(hmul(h1, rcp)));
+                }
+                if (h > 0u) barrier();
+                for (uint j = 0u; j < 2u; j++) {
+                    for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
+                        uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
+                        u32[row_g * 16u + j * 8u + col_pair] = shuffle_pair_u32(
+                            kh[j][e0], kh[j][e0 + 1u], 1u, odd);
+                    }
+                }
+            } else {
+                float16_t vh[2][4];
+                for (uint j = 0u; j < 2u; j++)
+                    for (uint e = 0u; e < 4u; e++)
+                        vh[j][e] = float16_t(e4m3(acc[j][e]));
+                if (!FUSED_BY_COLUMN) {
+                    for (uint j = 0u; j < 2u; j++) {
+                        for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
+                            uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
+                            u32[VALUES_U32 + row_g * 16u + j * 8u + col_pair] = shuffle_pair_u32(
+                                vh[j][e0], vh[j][e0 + 1u], 1u, odd);
+                        }
+                    }
+                } else {
+                    bool hi_half = local >= 16u;
+                    uint col = local & 15u;
+                    for (uint j = 0u; j < 2u; j++) {
+                        uint ch = j * 16u + col;
+                        for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
+                            uint row_pair_g = sub * 4u + e0 + uint(hi_half);
+                            u32[VALUES_U32 + ch * 32u + row_pair_g] = shuffle_pair_u32(
+                                vh[j][e0], vh[j][e0 + 1u], 16u, hi_half);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+
+        /* QK^T + bias -> softmax (reusing [0..1024) in two 32-key half-passes) */
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> p_mat[4];
+        {
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> acc[4];
+            for (uint j = 0u; j < 4u; j++)
+                acc[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            for (uint c = 0u; c < 32u; c += 16u) {
+                for (uint j = 0u; j < 4u; j++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> key;
+                    coopMatLoad(key, h16, j * 16u * 32u + c, 32u,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    acc[j] = coopMatMulAdd(query[c / 16u], key, acc[j]);
+                }
+            }
+            uint head_bias = h * 4096u + row * 64u;
+            for (uint j = 0u; j < 4u; j++) {
+                coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> b;
+                coopMatLoad(b, pc.d.v, head_bias + j * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+                acc[j] = acc[j] + b;
+            }
+
+            float16_t w[4][4];
+            for (uint k = 0u; k < 4u; k++)
+                for (uint e = 0u; e < 4u; e++)
+                    w[k][e] = weight_scalar(acc[k][e]);
+            barrier();
+
+            precise float total = 0.0;
+            uint r = sub * 32u + local;
+            for (uint hp = 0u; hp < 2u; hp++) {
+                for (uint kk = 0u; kk < 2u; kk++) {
+                    uint k = hp * 2u + kk;
+                    for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
+                        uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
+                        u32[row_g * 16u + kk * 8u + col_pair] = shuffle_pair_u32(
+                            w[k][e0], w[k][e0 + 1u], 1u, odd);
+                    }
+                }
+                barrier();
+                if (sub < 2u) {
+                    for (uint q = 0u; q < 16u; q++) {
+                        vec2 two = unpack_f16x2(u32[r * 16u + q]);
+                        total += two.x;
+                        total += two.y;
+                    }
+                }
+                if (hp == 0u) barrier();
+                else {
+                    if (sub < 2u) f32[r * 16u] = half_round(1.0 / half_round(total));
+                    barrier();
+                }
+            }
+            for (uint e = 0u; e < 4u; e++) {
+                float inv_s = f32[(row + (local >> 4u) + 2u * e) * 16u];
+                for (uint k = 0u; k < 4u; k++) {
+                    precise float scaled = float(w[k][e]) * inv_s;
+                    p_mat[k][e] = float16_t(e4m3(half_round(scaled)));
+                }
+            }
+        }
+
+        /* PV -> attended_h (e4m3) -> accumulate into projected[0..C16-1] */
+        coopmat<float16_t, gl_ScopeSubgroup, 8, 16, gl_MatrixUseA> attended[2];
+        {
+            coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator> context[2];
+            for (uint j = 0u; j < 2u; j++)
+                context[j] = coopmat<float, gl_ScopeSubgroup, 8, 16, gl_MatrixUseAccumulator>(0.0);
+            for (uint c = 0u; c < 64u; c += 16u) {
+                for (uint j = 0u; j < 2u; j++) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> v;
+                    if (FUSED_BY_COLUMN)
+                        coopMatLoad(v, h16, VALUES + (j * 16u) * 64u + c, 64u,
+                                    gl_CooperativeMatrixLayoutColumnMajor);
+                    else
+                        coopMatLoad(v, h16, VALUES + c * 32u + j * 16u, 32u,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                    context[j] = coopMatMulAdd(p_mat[c / 16u], v, context[j]);
+                }
+            }
+            for (uint j = 0u; j < 2u; j++)
+                for (uint e = 0u; e < 4u; e++)
+                    attended[j][e] = float16_t(e4m3(context[j][e]));
+        }
+
+        for (uint kk = 0u; kk < 2u; kk++)
+            for (uint oc = 0u; oc < C16; oc++)
+                projected[oc] = coopMatMulAdd(attended[kk], load_out_w(h, kk, oc), projected[oc]);
+    }
+
+    /* Coalesced residual + publish in 32-channel slices through [256 * sub .. +255] */
+    barrier();
+    uint epilogue = (operation_flags() >> 8) & 0xFu;
+    bool narrow = (operation_flags() & 0x1000u) != 0u;
+    for (uint slice = 0u; slice < HEADS; slice++) {
+        for (uint j = 0u; j < 2u; j++)
+            coopMatStore(projected[slice * 2u + j], f32, 256u * sub + j * 16u, 32u,
+                         gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint e = local * 4u; e < 256u; e += 128u) {
+            uint t = e / 32u, c = slice * 32u + e % 32u;
+            int x = x0 + int(t);
+            if (!row_in || x < 0 || x >= int(pc.image_w)) continue;
+            uint at = (uint(y) * pc.image_w + uint(x)) * C + c;
+            vec4 skip = image4(at);
+            vec4 cosine = Vec4Buf(pc.residual_cos).v4[c >> 2];
+            vec4 out4;
+            for (uint i = 0u; i < 4u; i++) {
+                precise float total = fma(skip[i], cosine[i], f32[256u * sub + e + i]);
+                out4[i] = publish(epilogue, total);
+            }
+            if (narrow) Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
+            else        Vec4Buf(uint64_t(pc.c)).v4[at >> 2] = out4;
+        }
+        if (slice + 1u < HEADS) {
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

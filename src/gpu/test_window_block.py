@@ -237,15 +237,16 @@ def main():
     pooled_cases = pool_cases(rt, rng)
     head_count = head_cases(rt, rng)
     col_cases = by_column_cases(rt, rng) if rt.fused_by_column else 0
+    wide_count = wide_cases(rt, rng)
     before = rt.graph_key()
     rt.fuse_window_block = not rt.fuse_window_block
     assert rt.graph_key() != before, "the window block's switch must change the graph key"
     middle = rt.graph_key()
     rt.fuse_head = not rt.fuse_head
     assert rt.graph_key() not in (before, middle), "the head's switch must change the graph key"
-    print(f"window block: {cases} cases, {pooled_cases} pooled, {head_count} with the head and "
-          f"{col_cases} by-column bit-identical to the passes they replace, graph key OK; "
-          f"staging={rt.staging}")
+    print(f"window block: {cases} cases, {pooled_cases} pooled, {head_count} with the head, "
+          f"{col_cases} by-column and {wide_count} wide bit-identical to the passes they replace, "
+          f"graph key OK; staging={rt.staging}")
 
 
 def by_column_cases(rt, rng):
@@ -307,6 +308,79 @@ def by_column_cases(rt, rng):
     finally:
         for b in buffers:
             b.free()
+    return cases
+
+
+def wide_cases(rt, rng):
+    """64- and 128-channel window blocks (heads 2 and 4) against the three passes they replace."""
+    if not (rt.window_block_wide_ok(2) and rt.window_block_wide_ok(4)):
+        return 0
+    cases = 0
+    for heads in (2, 4):
+        channels = heads * 32
+        for height, width, origin in ((16, 16, (0, 0)), (20, 36, (-4, -4))):
+            ph, pw, _ = rt.window_extent(height, width, origin)
+            windows = (ph // 8) * (pw // 8)
+            rows, pixels = windows * 64, height * width
+            buffers = []
+            keep = lambda b: (buffers.append(b), b)[1]
+            try:
+                img32 = keep(rt.buffer_from(rng.normal(0, 1.0, pixels * channels).astype(np.float32)))
+                img16 = keep(rt.buffer_from(rng.normal(0, 1.0, pixels * channels).astype(np.float16)))
+                qkv_arr = rng.normal(0, 0.25, (channels, 3 * channels)).astype(np.float16)
+                proj_arr = rng.normal(0, 0.25, (channels, channels)).astype(np.float16)
+                weight_pairs = [(keep(rt.buffer_from(qkv_arr, np.float16)),
+                                 keep(rt.buffer_from(proj_arr, np.float16)))]
+                if rt.fused_by_column:
+                    weight_pairs.append((keep(rt.weight(qkv_arr, by_column=True)),
+                                         keep(rt.weight(proj_arr, by_column=True))))
+                bias = keep(rt.buffer_from(rng.normal(0, 1.0, heads * 64 * 64).astype(np.float32)))
+                cosine = keep(rt.buffer_from(rng.uniform(-1.5, 1.5, channels).astype(np.float32)))
+                scale = keep(rt.buffer_from(rng.uniform(2.0, 20.0, heads).astype(np.float32)))
+                q, k, v = (keep(rt.buffer(rows * channels, np.float16)) for _ in range(3))
+                attended = keep(rt.buffer(rows * channels, np.float16))
+                for qkv_w, proj_w in weight_pairs:
+                    for image, image_half, pub in ((img32, False, True),
+                                                   (img16, True, False),
+                                                   (img16, True, True)):
+                        for epilogue, narrow in ((0, False), (X.EPI_E4M3, True)):
+                            dtype = np.float16 if narrow else np.float32
+                            for mask in (0, 7):
+                                rt.specialize(mask)
+                                want = keep(rt.buffer(pixels * channels + GUARD, dtype))
+                                got = keep(rt.buffer(pixels * channels + GUARD, dtype))
+                                for b in (want, got):
+                                    X.host_write(b, np.full(pixels * channels + GUARD, fill(dtype), dtype))
+                                rt.begin()
+                                rt.gemm_qkv(image, qkv_w, q, k, v, scale, rows, channels, heads, 64,
+                                            window=(height, width, origin), image_half=image_half,
+                                            publish_image=pub)
+                                rt.window_attention(q, k, v, attended, windows * heads, heads,
+                                                    bias=bias, merged=True)
+                                rt.gemm_residual(attended, proj_w, image, cosine, want, rows,
+                                                 channels, channels, reverse=(height, width, 8, origin),
+                                                 epilogue=epilogue, narrow=narrow, skip_half=image_half)
+                                rt.window_block_wide(image, qkv_w, proj_w, got, bias, cosine, scale,
+                                                     heads, height, width, origin, epilogue=epilogue,
+                                                     narrow=narrow, image_half=image_half,
+                                                     publish_image=pub)
+                                rt.submit()
+                                g, w_ = X.host_view(got, dtype), X.host_view(want, dtype)
+                                n = pixels * channels
+                                if not np.array_equal(g[:n].view(np.uint8), w_[:n].view(np.uint8)):
+                                    bad = np.flatnonzero(g[:n].view(np.uint16 if narrow else np.uint32)
+                                                         != w_[:n].view(np.uint16 if narrow else np.uint32))
+                                    raise AssertionError(
+                                        f"wide C={channels} {height}x{width} origin={origin} "
+                                        f"half={image_half} pub={pub} epi={epilogue} narrow={narrow} "
+                                        f"mask={mask}: {bad.size} elements differ; first at {bad[0]} "
+                                        f"got={g[bad[0]]} want={w_[bad[0]]}")
+                                assert filled(g[n:], dtype).all(), f"wide C={channels}: wrote past target"
+                                cases += 1
+            finally:
+                for b in buffers:
+                    b.free()
+    rt.specialize(7)
     return cases
 
 

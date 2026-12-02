@@ -254,6 +254,10 @@ nr_shader(window_attention.spv src/gpu/window_attention.comp)
 # 16-bit build, and the probe libxmx runs before handing its matrix steps on in registers.
 nr_shader(window_block.spv src/gpu/window_block.comp)
 nr_shader(window_block_b16.spv src/gpu/window_block.comp -DBITS16=1)
+nr_shader(window_block64.spv src/gpu/window_block_wide.comp -DHEADS=2u)
+nr_shader(window_block64_b16.spv src/gpu/window_block_wide.comp -DHEADS=2u -DBITS16=1)
+nr_shader(window_block128.spv src/gpu/window_block_wide.comp -DHEADS=4u)
+nr_shader(window_block128_b16.spv src/gpu/window_block_wide.comp -DHEADS=4u -DBITS16=1)
 nr_shader(window_layout_probe.spv src/gpu/window_layout_probe.comp)
 nr_shader(global_attention.spv src/gpu/global_attention.comp)
 # A 32-channel block's feed-forward in one pass, the hidden layer kept on chip.

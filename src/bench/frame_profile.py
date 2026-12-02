@@ -108,6 +108,9 @@ def _describe(name, args):
     if name == "xmx_rec_window_block":
         return "window block %d windows%s%s" % (args[8], ", half image" if args[13] & 0x8000 else "",
                                                 ", pooled" if args[13] & 0x800000 else "")
+    if name == "xmx_rec_window_block_wide":
+        return "window block %d windows, %dch%s" % (args[8], args[7] * 32,
+                                                    ", half image" if args[13] & 0x8000 else "")
     if name == "xmx_rec_gemm_dual":
         return "gemm+half copy %dx%dx%d" % args[4:7]
     if name == "xmx_rec_unary2":

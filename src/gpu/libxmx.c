@@ -45,8 +45,9 @@ static struct {
 	VkPipeline rstaged32[2];
 	VkPipeline rrows;         /* the whole-row softmax on 256 lanes */
 	VkPipeline rblock;        /* a 32-channel window block's attention half, built on first use */
+	VkPipeline rblock_wide[2]; /* 64- and 128-channel window blocks' attention halves (heads 2 and 4) */
 	VkPipeline rglobal;       /* a bottleneck block's attention in one pass, likewise */
-	char *rpaths[12];
+	char *rpaths[14];
 	unsigned specialize;
 	unsigned tiling, tilem, tilen;
 	int syncing;
@@ -2583,43 +2584,62 @@ static int ensure_window_layout_probed(const char *sibling_path, int explicit_in
 	return 0;
 }
 
-int xmx_window_block_init(const char *path)
+static int resolve_window_in_regs(const char *path, const char *who)
 {
-	if (!g.rready) FAIL("resident runtime not initialised", 0);
-	if (g.rblock) return 0;
-	const char *chosen = path;
-	char b16_buf[1024];
 	int explicit_in_regs = g.window_in_regs;
-	if (ensure_window_layout_probed(path, explicit_in_regs,
-					"XMX_WINDOW_IN_REGS=1 requires subgroupSizeControl for 32 lanes",
-					"XMX_WINDOW_IN_REGS=1 requires window_layout_probe.spv beside window_block.spv"))
+	char msg_pin[128], msg_spv[160];
+	snprintf(msg_pin, sizeof msg_pin, "XMX_WINDOW_IN_REGS=1 requires subgroupSizeControl for 32 lanes");
+	snprintf(msg_spv, sizeof msg_spv, "XMX_WINDOW_IN_REGS=1 requires window_layout_probe.spv beside %s", who);
+	if (ensure_window_layout_probed(path, explicit_in_regs, msg_pin, msg_spv))
 		return -1;
 	if (explicit_in_regs < 0)
 		g.window_in_regs = (g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && (g.pin32 & 1)
 			   && g.window_layout_ok) ? 1 : 0;
 	else if (explicit_in_regs == 1 && !((g.pin32 & 1) && g.window_layout_ok))
 		FAIL("XMX_WINDOW_IN_REGS=1 failed the driver fragment layout probe", 0);
+	return 0;
+}
+
+static int resolve_window_b16(const char *path, const char *b16_name, const char *env_name,
+			      char *buf, size_t buf_size, const char **out)
+{
+	const char *env_spv = getenv(env_name);
+	*out = path;
+	if (g.window_bits16 != 0 && !(env_spv && *env_spv)
+	    && !sibling_spv_path(path, b16_name, buf, buf_size)) {
+		FILE *bf = fopen(buf, "rb");
+		if (bf) {
+			fclose(bf);
+			g.window_bits16 = 1;
+			*out = buf;
+			return 0;
+		} else if (g.window_bits16 == 1) {
+			FAIL("XMX_WINDOW_BITS16=1 requested, but _b16 shader was not found", 0);
+		} else {
+			g.window_bits16 = 0;
+		}
+	} else if (g.window_bits16 < 0 && !(env_spv && *env_spv)) {
+		g.window_bits16 = 0;
+	}
+	return 0;
+}
+
+int xmx_window_block_init(const char *path)
+{
+	if (!g.rready) FAIL("resident runtime not initialised", 0);
+	if (g.rblock) return 0;
+	char b16_buf[1024];
+	if (resolve_window_in_regs(path, "window_block.spv"))
+		return -1;
 	if (g.window_slm_mode < 0)
 		g.window_slm_mode = g.window_in_regs ? 2 : 0;
 	if (g.window_slm_mode > 0 && !g.window_in_regs)
 		FAIL("XMX_WINDOW_SLM_MODE > 0 requires XMX_WINDOW_IN_REGS=1", 0);
 
-	const char *env_spv = getenv("XMX_WINDOW_BLOCK_SPV");
-	if (g.window_bits16 != 0 && !(env_spv && *env_spv)
-	    && !sibling_spv_path(path, "window_block_b16.spv", b16_buf, sizeof b16_buf)) {
-		FILE *bf = fopen(b16_buf, "rb");
-		if (bf) {
-			fclose(bf);
-			chosen = b16_buf;
-			g.window_bits16 = 1;
-		} else if (g.window_bits16 == 1) {
-			FAIL("XMX_WINDOW_BITS16=1 requested, but window_block_b16.spv was not found", 0);
-		} else {
-			g.window_bits16 = 0;
-		}
-	} else if (g.window_bits16 < 0) {
-		g.window_bits16 = 0;
-	}
+	const char *chosen = NULL;
+	if (resolve_window_b16(path, "window_block_b16.spv", "XMX_WINDOW_BLOCK_SPV",
+			       b16_buf, sizeof b16_buf, &chosen))
+		return -1;
 
 	free(g.rpaths[10]);
 	if (!(g.rpaths[10] = strdup(chosen))) FAIL("pipeline path allocation", 0);
@@ -2674,6 +2694,73 @@ int xmx_rec_window_block(int image, int qkv, int projection, int target, int bia
 	vkCmdDispatch(g.rcb, windows < 65535u ? windows : 65535u, (windows + 65534u) / 65535u, 1);
 	barrier();
 	stamp(PK_ROW, 4);        /* WINDOW_BLOCK, as window_block.comp names it */
+	g.recorded++;
+	return 0;
+}
+
+int xmx_window_block_wide_init(const char *path64, const char *path128)
+{
+	if (!g.rready) FAIL("resident runtime not initialised", 0);
+	if (resolve_window_in_regs(path64, "window_block64.spv"))
+		return -1;
+	if (g.window_in_regs <= 0) return 0;
+	const char *paths[2] = { path64, path128 };
+	const char *b16_names[2] = { "window_block64_b16.spv", "window_block128_b16.spv" };
+	const char *env_names[2] = { "XMX_WINDOW_BLOCK64_SPV", "XMX_WINDOW_BLOCK128_SPV" };
+	char b16_buf[2][1024];
+	for (unsigned i = 0; i < 2; i++) {
+		if (g.rblock_wide[i]) continue;
+		const char *chosen = NULL;
+		if (resolve_window_b16(paths[i], b16_names[i], env_names[i],
+				       b16_buf[i], sizeof b16_buf[i], &chosen))
+			return -1;
+		free(g.rpaths[12 + i]);
+		if (!(g.rpaths[12 + i] = strdup(chosen))) FAIL("pipeline path allocation", 0);
+		if (build_pipeline(chosen, g.rpl, &g.rblock_wide[i])) return -1;
+	}
+	return 0;
+}
+
+int xmx_window_block_wide_ok(void)
+{
+	return (g.window_in_regs > 0 && g.rblock_wide[0] && g.rblock_wide[1]) ? 1 : 0;
+}
+
+int xmx_rec_window_block_wide(int image, int qkv, int projection, int target, int bias,
+			      int cosine, int scale, unsigned heads, unsigned windows,
+			      unsigned height, unsigned width, unsigned across, unsigned pad,
+			      unsigned flags)
+{
+	if (heads != 2u && heads != 4u) FAIL("wide window block takes 2 or 4 heads", 0);
+	unsigned slot = heads == 2u ? 0u : 1u;
+	if (!g.recording || !g.rblock_wide[slot] || g.window_in_regs <= 0)
+		FAIL("wide window block not ready for recording", 0);
+	if (!windows || !height || !width || !across || windows % across)
+		FAIL("invalid wide window block geometry", 0);
+	if (flags & ~0xdf00u)
+		FAIL("wide window block takes publish, narrow, publish_image or image_half", 0);
+	int col_w = check_fused_weights_by_column(qkv, projection,
+			"window block weights must share layout",
+			"window block does not take E4M3 weights");
+	if (col_w < 0) return -1;
+	if (col_w) flags |= 0x8000000u;
+	unsigned channels = heads * 32u;
+	struct push p = { .a = addr_of(image), .b = addr_any(qkv), .c = addr_of(target),
+			  .d = addr_of(bias), .m = windows, .n = channels, .k = channels,
+			  .batch = 1u, .flags = flags, .residual_cos = addr_of(cosine),
+			  .image_h = height, .image_w = width, .window_cols = across,
+			  .window_pad = pad, .qkv_scale = addr_of(scale) };
+	uint64_t weights = addr_any(projection);
+	memcpy(&p.p0, &weights, sizeof weights);
+	if (!p.a || !p.b || !p.c || !p.d || !weights || !p.residual_cos || !p.qkv_scale)
+		FAIL("wide window block operand is not a live buffer", 0);
+	VkPipeline pipeline;
+	if (resident_pipeline(12u + slot, flags, g.rblock_wide[slot], &pipeline)) return -1;
+	vkCmdBindPipeline(g.rcb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	vkCmdPushConstants(g.rcb, g.rpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+	vkCmdDispatch(g.rcb, windows < 65535u ? windows : 65535u, (windows + 65534u) / 65535u, 1);
+	barrier();
+	stamp(PK_ROW, 4);
 	g.recorded++;
 	return 0;
 }
