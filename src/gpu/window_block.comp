@@ -99,6 +99,46 @@ layout(constant_id = 4) const bool FUSED_BY_COLUMN = false;   /* libxmx, xmx_fus
 const uint WINDOW_BLOCK = 4u; // row-family profile kind: attention.comp owns 0-2 and 6, window attention 3
 
 bool image_half() { return (operation_flags() & 0x8000u) != 0u; }
+bool weights_by_column() { return (operation_flags() & 0x8000000u) != 0u; }
+
+/* Load 32x96 QKV weights into SLM u4[0..383] (column-major when FUSED_BY_COLUMN). */
+void load_qkv_weights() {
+    if (!FUSED_BY_COLUMN || weights_by_column()) {
+        u4[gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[gl_LocalInvocationIndex];
+        if (gl_LocalInvocationIndex < 128u)
+            u4[256u + gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[256u + gl_LocalInvocationIndex];
+    } else if (gl_LocalInvocationIndex < 192u) {
+        uint l = gl_LocalInvocationIndex;
+        uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
+        uvec4 upper = Uvec4Buf(uint64_t(pc.b)).v[(k * 96u + n0) >> 3];
+        uvec4 lower = Uvec4Buf(uint64_t(pc.b)).v[((k + 1u) * 96u + n0) >> 3];
+        for (uint e = 0u; e < 8u; e++) {
+            uint shift = 16u * (e & 1u);
+            u32[((n0 + e) * 32u + k) >> 1] =
+                ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
+        }
+    }
+}
+
+/* Load 32x32 output projection weights (and optional block-70 head weights) into SLM. */
+void load_out_head_weights() {
+    if (!FUSED_BY_COLUMN || weights_by_column()) {
+        if (gl_LocalInvocationIndex < 128u)
+            u4[(OUT_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.projection).v[gl_LocalInvocationIndex];
+    } else if (gl_LocalInvocationIndex < 64u) {
+        uint l = gl_LocalInvocationIndex;
+        uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
+        uvec4 upper = Uvec4Buf(pc.projection).v[(k * 32u + n0) >> 3];
+        uvec4 lower = Uvec4Buf(pc.projection).v[((k + 1u) * 32u + n0) >> 3];
+        for (uint e = 0u; e < 8u; e++) {
+            uint shift = 16u * (e & 1u);
+            u32[(OUT_BASE_HALVES + (n0 + e) * 32u + k) >> 1] =
+                ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
+        }
+    }
+    if ((operation_flags() & 0x1000000u) != 0u && gl_LocalInvocationIndex < 64u)
+        u4[(HEAD_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.pooled).v[gl_LocalInvocationIndex];
+}
 
 uint pack_f16x2(float16_t lo, float16_t hi) {
 #if BITS16
@@ -172,23 +212,7 @@ void main() {
      * concurrently. */
     uint gather_u32 = (!IN_REGS || SLM_MODE == 0u) ? scratch
                     : (SLM_MODE == 1u ? (1536u + 128u * sub) : (128u * sub));
-    if (!(IN_REGS && SLM_MODE == 2u)) {
-        if (!FUSED_BY_COLUMN) {
-            u4[gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[gl_LocalInvocationIndex];
-            if (gl_LocalInvocationIndex < 128u)
-                u4[256u + gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[256u + gl_LocalInvocationIndex];
-        } else if (gl_LocalInvocationIndex < 192u) {
-            uint l = gl_LocalInvocationIndex;
-            uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
-            uvec4 upper = Uvec4Buf(uint64_t(pc.b)).v[(k * 96u + n0) >> 3];
-            uvec4 lower = Uvec4Buf(uint64_t(pc.b)).v[((k + 1u) * 96u + n0) >> 3];
-            for (uint e = 0u; e < 8u; e++) {
-                uint shift = 16u * (e & 1u);
-                u32[((n0 + e) * 32u + k) >> 1] =
-                    ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
-            }
-        }
-    }
+    if (!(IN_REGS && SLM_MODE == 2u)) load_qkv_weights();
 
     /* The row, gathered: a lane eight channels of one token, published to E4M3 as the
      * projection's loader publishes them — the projection reads the feed-forward output
@@ -219,21 +243,7 @@ void main() {
                     gl_CooperativeMatrixLayoutRowMajor);
     if (IN_REGS && SLM_MODE == 2u) {
         barrier();
-        if (!FUSED_BY_COLUMN) {
-            u4[gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[gl_LocalInvocationIndex];
-            if (gl_LocalInvocationIndex < 128u)
-                u4[256u + gl_LocalInvocationIndex] = Uvec4Buf(uint64_t(pc.b)).v[256u + gl_LocalInvocationIndex];
-        } else if (gl_LocalInvocationIndex < 192u) {
-            uint l = gl_LocalInvocationIndex;
-            uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
-            uvec4 upper = Uvec4Buf(uint64_t(pc.b)).v[(k * 96u + n0) >> 3];
-            uvec4 lower = Uvec4Buf(uint64_t(pc.b)).v[((k + 1u) * 96u + n0) >> 3];
-            for (uint e = 0u; e < 8u; e++) {
-                uint shift = 16u * (e & 1u);
-                u32[((n0 + e) * 32u + k) >> 1] =
-                    ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
-            }
-        }
+        load_qkv_weights();
         barrier();
     }
 
@@ -508,26 +518,9 @@ void main() {
                     p_mat[k][e] = float16_t(e4m3(half_round(scaled)));
                 }
             }
-            if (SLM_MODE != 0u) {
-                barrier();                       // every subgroup finished reading inv_s before out_proj overwrites [0..768)
-                if (!FUSED_BY_COLUMN) {
-                    if (gl_LocalInvocationIndex < 128u)
-                        u4[(OUT_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.projection).v[gl_LocalInvocationIndex];
-                } else if (gl_LocalInvocationIndex < 64u) {
-                    uint l = gl_LocalInvocationIndex;
-                    uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
-                    uvec4 upper = Uvec4Buf(pc.projection).v[(k * 32u + n0) >> 3];
-                    uvec4 lower = Uvec4Buf(pc.projection).v[((k + 1u) * 32u + n0) >> 3];
-                    for (uint e = 0u; e < 8u; e++) {
-                        uint shift = 16u * (e & 1u);
-                        u32[(OUT_BASE_HALVES + (n0 + e) * 32u + k) >> 1] =
-                            ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
-                    }
-                }
-                if ((operation_flags() & 0x1000000u) != 0u && gl_LocalInvocationIndex < 64u)
-                    u4[(HEAD_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.pooled).v[gl_LocalInvocationIndex];
-                barrier();
-            }
+            barrier();                           // every subgroup finished reading K and inv_s before out_proj overwrites them
+            load_out_head_weights();
+            barrier();
         } else {
             uint kept[8];
             for (uint half_keys = 0u; half_keys < 2u; half_keys++) {
@@ -550,22 +543,7 @@ void main() {
                         kept[half_keys * 4u + t];
                 }
             barrier();
-            if (!FUSED_BY_COLUMN) {
-                if (gl_LocalInvocationIndex < 128u)
-                    u4[64u + gl_LocalInvocationIndex] = Uvec4Buf(pc.projection).v[gl_LocalInvocationIndex];
-            } else if (gl_LocalInvocationIndex < 64u) {
-                uint l = gl_LocalInvocationIndex;
-                uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
-                uvec4 upper = Uvec4Buf(pc.projection).v[(k * 32u + n0) >> 3];
-                uvec4 lower = Uvec4Buf(pc.projection).v[((k + 1u) * 32u + n0) >> 3];
-                for (uint e = 0u; e < 8u; e++) {
-                    uint shift = 16u * (e & 1u);
-                    u32[(512u + (n0 + e) * 32u + k) >> 1] =
-                        ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
-                }
-            }
-            if ((operation_flags() & 0x1000000u) != 0u && gl_LocalInvocationIndex < 64u)
-                u4[192u + gl_LocalInvocationIndex] = Uvec4Buf(pc.pooled).v[gl_LocalInvocationIndex];
+            load_out_head_weights();
             if (sub < 2u) {
                 uint r = sub * 32u + local;
                 uint weights_at = (2048u + 256u * (r / 8u)) / 4u + (r % 8u) * 8u;

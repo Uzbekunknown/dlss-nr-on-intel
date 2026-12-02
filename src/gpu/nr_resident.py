@@ -14,6 +14,7 @@ concatenation, no strided elementwise kernel.
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 
@@ -73,11 +74,13 @@ class BlockWeights:
 
         # A block wider than 32 channels gives its matrices to GEMMs alone, so they are kept
         # as the device reads a GEMM's B fastest (xmxres.Runtime.weight). A 32-channel
-        # block's go to the fused kernels too (ffn_fused.comp, window_block.comp), which
-        # read them by row, as half.
+        # block's go to the fused kernels too (ffn_fused.comp, window_block.comp), which on
+        # FUSED_BY_COLUMN devices also read them faster pre-transposed by column.
         gemm_only = self.channels > 32
+        col32 = (not gemm_only and runtime.fused_by_column
+                 and os.environ.get("NR_C32_BY_COLUMN", "1") != "0")
         upload = runtime.weight if gemm_only else (
-            lambda array: runtime.buffer_from(array, np.float16))
+            lambda array: runtime.weight(array, by_column=col32))
         take = lambda name: upload(weights[f"{prefix}.{name}"])
         self.qkv = take("qkv_weight")
         self.out = take("projection_weight")

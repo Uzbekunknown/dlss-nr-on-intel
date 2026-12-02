@@ -1883,6 +1883,20 @@ static VkDeviceAddress addr_of(int id)
 	       ? rbufs[id].addr : 0;
 }
 
+/* Fused kernels accept weight matrices either row-major or pre-transposed by column
+ * (`xmx_buf_mark_by_column`), provided both weight operands share one layout and neither is
+ * E4M3. By-column fused weights require `FUSED_BY_COLUMN` so the fragment loads match. */
+static int check_fused_weights_by_column(int w0, int w1, const char *err_mismatch, const char *err_e4m3)
+{
+	if (w0 < 0 || w0 >= MAX_RBUF || !rbufs[w0].live || w1 < 0 || w1 >= MAX_RBUF || !rbufs[w1].live)
+		return 0;
+	if (rbufs[w0].e4m3 || rbufs[w1].e4m3) FAIL(err_e4m3, 0);
+	if (rbufs[w0].by_column != rbufs[w1].by_column) FAIL(err_mismatch, 0);
+	if (rbufs[w0].by_column && !g.fused_by_column)
+		FAIL("by-column fused weights require XMX_FUSED_BY_COLUMN=1", 0);
+	return rbufs[w0].by_column ? 1 : 0;
+}
+
 /* Close a pass with a timestamp. Bottom-of-pipe, so it lands after the dispatch has
  * finished rather than after it was issued. Costs one query per pass and nothing at all
  * when profiling is off, which is why it can live on the hot path. */
@@ -2635,14 +2649,19 @@ int xmx_rec_window_block(int image, int qkv, int projection, int target, int bia
 	if ((flags & 0x800000u) && (pooled < 0 || (flags & 0x1f00u) || height % 2u || width % 2u
 				    || (pad >> 16) % 2u || (pad & 0xffffu) % 2u))
 		FAIL("a pooled window block needs its pool, no publish, even extents and pads", 0);
-	struct push p = { .a = addr_of(image), .b = addr_of(qkv), .c = addr_of(target),
+	int col_w = check_fused_weights_by_column(qkv, projection,
+			"window block weights must share layout",
+			"window block does not take E4M3 weights");
+	if (col_w < 0) return -1;
+	if (col_w) flags |= 0x8000000u;
+	struct push p = { .a = addr_of(image), .b = addr_any(qkv), .c = addr_of(target),
 			  .d = addr_of(bias), .m = windows, .n = 32u, .k = 32u, .batch = 1u,
 			  .flags = flags, .residual_cos = addr_of(cosine), .image_h = height,
 			  .image_w = width, .window_cols = across, .window_pad = pad,
 			  .qkv_scale = addr_of(scale) };
 	/* the shader reads p0-p1 and p2-p3 as 64-bit addresses: the output projection and
 	 * the pool */
-	uint64_t weights = addr_of(projection), pool = pooled >= 0 ? addr_of(pooled) : 0;
+	uint64_t weights = addr_any(projection), pool = pooled >= 0 ? addr_of(pooled) : 0;
 	memcpy(&p.p0, &weights, sizeof weights);
 	memcpy(&p.p2, &pool, sizeof pool);
 	if (!p.a || !p.b || !p.c || !p.d || !weights || !p.residual_cos || !p.qkv_scale
@@ -2724,14 +2743,19 @@ int xmx_rec_ffn(int a, int expand, int projection, int out, int skip, int cosine
 	if (residual && (groups != 1u || cin != 32u || skip < 0 || cosine < 0))
 		FAIL("the fused residual is for one group of 32 channels, with skip and cosine", 0);
 	if (!residual && (flags & 0x40000u)) FAIL("a half skip without a residual", 0);
+	int col_w = check_fused_weights_by_column(expand, projection,
+			"fused feed-forward weights must share layout",
+			"fused feed-forward does not take E4M3 weights");
+	if (col_w < 0) return -1;
 	/* the narrow blocks' shape: both weight matrices fit the workgroup's shared memory */
 	int staged = cin == 32u && hidden == 128u;
-	struct push p = { .a = addr_of(a), .b = addr_of(expand), .c = addr_of(out),
+	struct push p = { .a = addr_of(a), .b = addr_any(expand), .c = addr_of(out),
 			  .m = M, .n = cin, .k = hidden, .batch = groups,
 			  .sa = cin * hidden, .sb = hidden * 32u,
 			  .ldc = groups > 1u ? groups * 32u : 0u,
-			  .flags = flags | (residual ? 0x20000u : 0u) | (staged ? 0x800000u : 0u),
-			  .qkv_scale = addr_of(projection) };
+			  .flags = flags | (residual ? 0x20000u : 0u) | (staged ? 0x800000u : 0u)
+				   | (col_w ? 0x8000000u : 0u),
+			  .qkv_scale = addr_any(projection) };
 	if (residual) { p.d = addr_of(skip); p.residual_cos = addr_of(cosine); }
 	if (!p.a || !p.b || !p.c || !p.qkv_scale || (residual && (!p.d || !p.residual_cos)))
 		FAIL("fused feed-forward operand is not a live buffer", 0);
@@ -2762,11 +2786,16 @@ int xmx_rec_ffn_merge(int source, int skip, int sincos, int expand, int projecti
 		FAIL("the merged feed-forward needs an even extent in 16-row blocks", 0);
 	if (flags & ~0x1f00u)
 		FAIL("the merged feed-forward takes an epilogue and a half output only", 0);
-	struct push p = { .a = addr_of(source), .b = addr_of(expand), .c = addr_of(out),
+	int col_w = check_fused_weights_by_column(expand, projection,
+			"fused feed-forward weights must share layout",
+			"fused feed-forward does not take E4M3 weights");
+	if (col_w < 0) return -1;
+	struct push p = { .a = addr_of(source), .b = addr_any(expand), .c = addr_of(out),
 			  .d = addr_of(skip), .m = M, .n = 32u, .k = 128u, .batch = 1u,
 			  .sa = 32u * 128u, .sb = 128u * 32u, .lda = width, .ldb = source_width,
-			  .flags = flags | 0x20000u | 0x800000u | 0x1000000u,
-			  .residual_cos = addr_of(cosine), .qkv_scale = addr_of(projection) };
+			  .flags = flags | 0x20000u | 0x800000u | 0x1000000u
+				   | (col_w ? 0x8000000u : 0u),
+			  .residual_cos = addr_of(cosine), .qkv_scale = addr_any(projection) };
 	/* the shader reads p0 and p1 as one 64-bit address, the merge's sin-cos table */
 	uint64_t table = addr_of(sincos);
 	memcpy(&p.p0, &table, sizeof table);
@@ -2793,11 +2822,16 @@ int xmx_rec_ffn_stem(int features, int adapter, int expand, int projection, int 
 	if (!M || M % 16u) FAIL("the stem feed-forward needs 16-row blocks", 0);
 	if (flags & ~0x1f00u)
 		FAIL("the stem feed-forward takes an epilogue and a half output only", 0);
-	struct push p = { .a = addr_of(features), .b = addr_of(expand), .c = addr_of(out),
+	int col_w = check_fused_weights_by_column(expand, projection,
+			"fused feed-forward weights must share layout",
+			"fused feed-forward does not take E4M3 weights");
+	if (col_w < 0) return -1;
+	struct push p = { .a = addr_of(features), .b = addr_any(expand), .c = addr_of(out),
 			  .m = M, .n = 32u, .k = 128u, .batch = 1u,
 			  .sa = 32u * 128u, .sb = 128u * 32u,
-			  .flags = flags | 0x20000u | 0x800000u | 0x2000000u,
-			  .residual_cos = addr_of(cosine), .qkv_scale = addr_of(projection) };
+			  .flags = flags | 0x20000u | 0x800000u | 0x2000000u
+				   | (col_w ? 0x8000000u : 0u),
+			  .residual_cos = addr_of(cosine), .qkv_scale = addr_any(projection) };
 	/* the shader reads p0 and p1 as one 64-bit address, the adapter */
 	uint64_t weights = addr_of(adapter);
 	memcpy(&p.p0, &weights, sizeof weights);

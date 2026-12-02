@@ -236,14 +236,78 @@ def main():
                     b.free()
     pooled_cases = pool_cases(rt, rng)
     head_count = head_cases(rt, rng)
+    col_cases = by_column_cases(rt, rng) if rt.fused_by_column else 0
     before = rt.graph_key()
     rt.fuse_window_block = not rt.fuse_window_block
     assert rt.graph_key() != before, "the window block's switch must change the graph key"
     middle = rt.graph_key()
     rt.fuse_head = not rt.fuse_head
     assert rt.graph_key() not in (before, middle), "the head's switch must change the graph key"
-    print(f"window block: {cases} cases, {pooled_cases} pooled and {head_count} with the head "
-          f"bit-identical to the passes they replace, graph key OK; staging={rt.staging}")
+    print(f"window block: {cases} cases, {pooled_cases} pooled, {head_count} with the head and "
+          f"{col_cases} by-column bit-identical to the passes they replace, graph key OK; "
+          f"staging={rt.staging}")
+
+
+def by_column_cases(rt, rng):
+    """Pre-transposed by-column weights against row-major weights on FUSED_BY_COLUMN devices."""
+    height, width, origin, cases = 20, 36, (-4, -4), 0
+    pixels = height * width
+    qkv_arr = rng.normal(0, 0.25, (32, 96)).astype(np.float16)
+    proj_arr = rng.normal(0, 0.25, (32, 32)).astype(np.float16)
+    buffers = []
+
+    def keep(b):
+        buffers.append(b)
+        return b
+    try:
+        qkv_row = keep(rt.buffer_from(qkv_arr, np.float16))
+        proj_row = keep(rt.buffer_from(proj_arr, np.float16))
+        qkv_col = keep(rt.weight(qkv_arr, by_column=True))
+        proj_col = keep(rt.weight(proj_arr, by_column=True))
+        img32 = keep(rt.buffer_from(rng.normal(0, 1.0, pixels * 32).astype(np.float32)))
+        img16 = keep(rt.buffer_from(rng.normal(0, 1.0, pixels * 32).astype(np.float16)))
+        bias = keep(rt.buffer_from(rng.normal(0, 1.0, 64 * 64).astype(np.float32)))
+        cosine = keep(rt.buffer_from(rng.uniform(-1.5, 1.5, 32).astype(np.float32)))
+        scale = keep(rt.buffer_from(rng.uniform(2.0, 20.0, 1).astype(np.float32)))
+        head_w = keep(rt.buffer_from(rng.normal(0, 0.25, 32 * 16).astype(np.float16)))
+        for mask in (0, 7):
+            rt.specialize(mask)
+            for image, image_half in ((img32, False), (img16, True)):
+                want = keep(rt.buffer(pixels * 32, np.float16))
+                got = keep(rt.buffer(pixels * 32, np.float16))
+                rt.begin()
+                rt.window_block(image, qkv_row, proj_row, want, bias, cosine, scale, height, width,
+                                origin, epilogue=X.EPI_E4M3, narrow=True, image_half=image_half)
+                rt.window_block(image, qkv_col, proj_col, got, bias, cosine, scale, height, width,
+                                origin, epilogue=X.EPI_E4M3, narrow=True, image_half=image_half)
+                rt.submit()
+                assert np.array_equal(X.host_view(want, np.uint16), X.host_view(got, np.uint16)), \
+                    f"by-column mismatch (image_half={image_half}, mask={mask})"
+                cases += 1
+            want_h = keep(rt.buffer(pixels * 16, np.float32))
+            got_h = keep(rt.buffer(pixels * 16, np.float32))
+            rt.begin()
+            rt.window_block(img16, qkv_row, proj_row, want_h, bias, cosine, scale, height, width,
+                            origin, image_half=True, head=head_w, head_columns=16)
+            rt.window_block(img16, qkv_col, proj_col, got_h, bias, cosine, scale, height, width,
+                            origin, image_half=True, head=head_w, head_columns=16)
+            rt.submit()
+            assert np.array_equal(X.host_view(want_h, np.uint32), X.host_view(got_h, np.uint32)), \
+                f"by-column head mismatch (mask={mask})"
+            cases += 1
+        rt.begin()
+        try:
+            rt.window_block(img16, qkv_col, proj_row, want, bias, cosine, scale, height, width,
+                            origin, epilogue=X.EPI_E4M3, narrow=True, image_half=True)
+        except RuntimeError:
+            rt.lib.xmx_abort()
+        else:
+            rt.lib.xmx_abort()
+            raise AssertionError("mismatched weight layout accepted")
+    finally:
+        for b in buffers:
+            b.free()
+    return cases
 
 
 if __name__ == "__main__":

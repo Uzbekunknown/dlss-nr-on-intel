@@ -93,11 +93,12 @@ def main():
             for b in buffers:
                 b.free()
     branched = branched_cases(rt, rng)
+    col_cases = by_column_cases(rt, rng) if rt.fused_by_column else 0
     before = rt.graph_key()
     rt.fuse_ffn = not rt.fuse_ffn
     assert rt.graph_key() != before
-    print(f"fused feed-forward: {cases} narrow and {branched} branched cases bit-exact, both "
-          f"projection paths, guards and graph key OK; staging={rt.staging}")
+    print(f"fused feed-forward: {cases} narrow, {branched} branched and {col_cases} by-column "
+          f"cases bit-exact, both projection paths, guards and graph key OK; staging={rt.staging}")
 
 
 def branched_cases(rt, rng):
@@ -145,6 +146,47 @@ def branched_cases(rt, rng):
                     assert filled(g[rows * channels:], np.float16).all(), "guard overwritten"
                     assert not filled(g[:rows * channels], np.float16).any(), "left unwritten"
                     cases += 1
+        finally:
+            for b in buffers:
+                b.free()
+    return cases
+
+
+def by_column_cases(rt, rng):
+    """Pre-transposed by-column weights (staged 128 and non-staged 64 hidden) against row-major."""
+    cases = 0
+    for rows, channels, hidden in ((64, 32, 128), (80, 32, 64), (64, 64, 128)):
+        groups = channels // 32
+        exp_shape = (groups, channels, hidden) if groups > 1 else (channels, hidden)
+        proj_shape = (groups, hidden, 32) if groups > 1 else (hidden, 32)
+        exp_arr = rng.normal(0, 0.25, exp_shape).astype(np.float16)
+        proj_arr = rng.normal(0, 0.1, proj_shape).astype(np.float16)
+        buffers = []
+
+        def keep(b):
+            buffers.append(b)
+            return b
+        try:
+            a = keep(rt.buffer_from(rng.normal(0, 1.0, rows * channels).astype(np.float16)))
+            exp_r = keep(rt.buffer_from(exp_arr, np.float16))
+            proj_r = keep(rt.buffer_from(proj_arr, np.float16))
+            exp_c = keep(rt.weight(exp_arr, by_column=True))
+            proj_c = keep(rt.weight(proj_arr, by_column=True))
+            skip = keep(rt.buffer_from(rng.normal(0, 1.0, rows * channels).astype(np.float16))) if groups == 1 else None
+            cos = keep(rt.buffer_from(rng.uniform(-1.5, 1.5, channels).astype(np.float32))) if groups == 1 else None
+            for mask in (0, 7):
+                rt.specialize(mask)
+                want = keep(rt.buffer(rows * channels, np.float16))
+                got = keep(rt.buffer(rows * channels, np.float16))
+                rt.begin()
+                rt.ffn_fused(a, exp_r, proj_r, want, rows, channels, hidden, groups=groups,
+                             skip=skip, cosine=cos, epilogue=X.EPI_E4M3, narrow=True, skip_half=skip is not None)
+                rt.ffn_fused(a, exp_c, proj_c, got, rows, channels, hidden, groups=groups,
+                             skip=skip, cosine=cos, epilogue=X.EPI_E4M3, narrow=True, skip_half=skip is not None)
+                rt.submit()
+                assert np.array_equal(X.host_view(want, np.uint16), X.host_view(got, np.uint16)), \
+                    f"by-column mismatch {rows}x{channels}x{hidden} mask={mask}"
+                cases += 1
         finally:
             for b in buffers:
                 b.free()

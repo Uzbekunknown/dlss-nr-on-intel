@@ -129,6 +129,9 @@ bool merging() { return (operation_flags() & 0x1000000u) != 0u; }
 /* Flag 0x2000000: the input is block 0's stem, made here. */
 bool stemming() { return (operation_flags() & 0x2000000u) != 0u; }
 
+/* Flag 0x8000000: expand and projection arrive pre-transposed by column in global memory. */
+bool weights_by_column() { return (operation_flags() & 0x8000000u) != 0u; }
+
 /* Four channels of the merge at one pixel, as `UPSAMPLE_MERGE` makes each: the scale
  * rounded on its own, then the skip's fused multiply-add. `c` is a multiple of four. */
 vec4 merged4(uint pixel, uint c) {
@@ -144,8 +147,9 @@ void main() {
     uint group = gl_WorkGroupID.y;
     uint expand_base = group * pc.sa, project_base = group * pc.sb;
     HalfBuf projection = HalfBuf(pc.projection);
-    if (staged() && !FUSED_BY_COLUMN) {
-        /* By row, as they are in memory: the expand's 8 KB, then the projection's. */
+    if (staged() && (!FUSED_BY_COLUMN || weights_by_column())) {
+        /* Contiguous 128-bit load into SLM: row-major when !FUSED_BY_COLUMN, or already
+         * pre-transposed by-column when `weights_by_column()` (`0x8000000`). */
         uint lane = gl_LocalInvocationIndex;
         u4[lane] = Uvec4Buf(uint64_t(pc.b) + uint64_t(expand_base) * 2ul).u4[lane];
         u4[512u + lane] = Uvec4Buf(pc.projection + uint64_t(project_base) * 2ul).u4[lane];
@@ -287,6 +291,9 @@ void main() {
                 else if (staged())
                     coopMatLoad(w[j], h16, kk * width + chunk + j * TN, width,
                                 gl_CooperativeMatrixLayoutRowMajor);
+                else if (weights_by_column())
+                    coopMatLoad(w[j], pc.b.v, expand_base + (chunk + j * TN) * cin + kk, cin,
+                                gl_CooperativeMatrixLayoutColumnMajor);
                 else
                     coopMatLoad(w[j], pc.b.v, expand_base + kk * width + chunk + j * TN, width,
                                 gl_CooperativeMatrixLayoutRowMajor);
@@ -309,6 +316,9 @@ void main() {
                     else if (staged())
                         coopMatLoad(p[j], h16, PROJECTION + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
+                    else if (weights_by_column())
+                        coopMatLoad(p[j], projection.v, project_base + (j * TN) * width + chunk + kk * TK,
+                                    width, gl_CooperativeMatrixLayoutColumnMajor);
                     else
                         coopMatLoad(p[j], projection.v, project_base + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
@@ -344,6 +354,9 @@ void main() {
                     else if (staged())
                         coopMatLoad(p[j], h16, PROJECTION + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
+                    else if (weights_by_column())
+                        coopMatLoad(p[j], projection.v, project_base + (j * TN) * width + chunk + kk * TK,
+                                    width, gl_CooperativeMatrixLayoutColumnMajor);
                     else
                         coopMatLoad(p[j], projection.v, project_base + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
