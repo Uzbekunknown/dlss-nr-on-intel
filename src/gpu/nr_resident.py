@@ -109,8 +109,13 @@ class BlockWeights:
                 weights[f"{prefix}.ffn_expand_weight"],
                 weights[f"{prefix}.ffn_branch_projection_weight"])
             self.groups = expansion.shape[0]
-            self.expand = upload(expansion)
-            self.branch = upload(branch)
+            if runtime.fuse_branched_ffn:
+                by_col = runtime.fused_by_column
+                self.expand = runtime.weight(expansion, by_column=by_col)
+                self.branch = runtime.weight(branch, by_column=by_col)
+            else:
+                self.expand = upload(expansion)
+                self.branch = upload(branch)
             self.ffn_out = take("ffn_output_projection_weight")
         else:
             self.groups = 0
@@ -482,15 +487,20 @@ def record_feed_forward(runtime, w, s, source, source_half=False, source16=None,
     if not source_half and source16 is None:
         runtime.e4m3_half(source, s.value16, pixels * channels)
     if w.branched:
-        # Each group's expand, then each group's projection. All the groups in one fused
-        # pass (NR_FUSE_BRANCHED_FFN, removed on 2026-11-04) was measured and not kept:
-        # slower at every extent but 720p (archive, HANDOFF until 2026-10-07).
-        _ffn_groups(runtime, value16, w.expand, s.hidden16, pixels, 128, channels,
-                    w.groups, leading=(0, 0, s.hidden_width),
-                    strides=(0, channels * 128, 128), epilogue=xmxres.EPI_GATE_E4M3)
-        _ffn_groups(runtime, s.hidden16, w.branch, s.heads16, pixels, 32, 128,
-                    w.groups, leading=(s.hidden_width, 0, channels),
-                    strides=(128, 128 * 32, 32), epilogue=xmxres.EPI_E4M3)
+        # Each group's expand, then each group's projection: with IN_REGS, DIRECT_EPI,
+        # pre-transposed by-column weights, full C=64 staging and chunked C=128/256 SLM
+        # staging, one fused pass beats the two grouped GEMMs across extents.
+        if runtime.fuse_branched_ffn and pixels % 16 == 0:
+            runtime.ffn_fused(value16, w.expand, w.branch, s.heads16, pixels,
+                              channels, 128, groups=w.groups,
+                              epilogue=xmxres.EPI_E4M3, narrow=True)
+        else:
+            _ffn_groups(runtime, value16, w.expand, s.hidden16, pixels, 128, channels,
+                        w.groups, leading=(0, 0, s.hidden_width),
+                        strides=(0, channels * 128, 128), epilogue=xmxres.EPI_GATE_E4M3)
+            _ffn_groups(runtime, s.hidden16, w.branch, s.heads16, pixels, 32, 128,
+                        w.groups, leading=(s.hidden_width, 0, channels),
+                        strides=(128, 128 * 32, 32), epilogue=xmxres.EPI_E4M3)
         # the fused multi-head kernels publish the residual before attention reads it,
         # which the residual now does on its way out — as half, which holds it exactly
         record_project_residual(runtime, s.heads16, w.ffn_out, s.branch, source, w.ffn_cos,

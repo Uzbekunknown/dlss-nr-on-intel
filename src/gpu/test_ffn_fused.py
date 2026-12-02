@@ -155,7 +155,8 @@ def branched_cases(rt, rng):
 def by_column_cases(rt, rng):
     """Pre-transposed by-column weights (staged 128 and non-staged 64 hidden) against row-major."""
     cases = 0
-    for rows, channels, hidden in ((64, 32, 128), (80, 32, 64), (64, 64, 128)):
+    for rows, channels, hidden in ((64, 32, 128), (80, 32, 64), (64, 64, 128),
+                                 (48, 128, 128), (80, 256, 128)):
         groups = channels // 32
         exp_shape = (groups, channels, hidden) if groups > 1 else (channels, hidden)
         proj_shape = (groups, hidden, 32) if groups > 1 else (hidden, 32)

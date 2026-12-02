@@ -120,8 +120,14 @@ layout(scalar) shared AsUvec4 { uvec4     u4[2048]; };
 layout(scalar) shared AsHalf4 { f16vec4   h4[4096]; };
 const uint PROJECTION = 4096u;             // where the projection's weights start, in halves
 
-/* Flag 0x800000: one group of 32 channels and 128 hidden, its weights in shared memory. */
+/* Flag 0x800000: weights in SLM once (C=32 or C=64 with 0x400000). */
 bool staged() { return (operation_flags() & 0x800000u) != 0u; }
+bool staged64() { return (operation_flags() & 0x400000u) != 0u; }
+
+/* Flags 0x10000000 / 0x20000000: C=128 / C=256 weights staged per 32-column hidden chunk. */
+bool chunk128() { return (operation_flags() & 0x10000000u) != 0u; }
+bool chunk256() { return (operation_flags() & 0x20000000u) != 0u; }
+bool chunk_staged() { return chunk128() || chunk256(); }
 
 /* Flag 0x1000000: the input is block 70's merge, made here. */
 bool merging() { return (operation_flags() & 0x1000000u) != 0u; }
@@ -164,8 +170,15 @@ void main() {
         /* Contiguous 128-bit load into SLM: row-major when !FUSED_BY_COLUMN, or already
          * pre-transposed by-column when `weights_by_column()` (`0x8000000`). */
         uint lane = gl_LocalInvocationIndex;
-        u4[lane] = Uvec4Buf(uint64_t(pc.b) + uint64_t(expand_base) * 2ul).u4[lane];
-        u4[512u + lane] = Uvec4Buf(pc.projection + uint64_t(project_base) * 2ul).u4[lane];
+        Uvec4Buf exp_b = Uvec4Buf(uint64_t(pc.b) + uint64_t(expand_base) * 2ul);
+        Uvec4Buf proj_b = Uvec4Buf(pc.projection + uint64_t(project_base) * 2ul);
+        u4[lane] = exp_b.u4[lane];
+        if (staged64()) {
+            u4[512u + lane] = exp_b.u4[512u + lane];
+            u4[1024u + lane] = proj_b.u4[lane];
+        } else {
+            u4[512u + lane] = proj_b.u4[lane];
+        }
         barrier();
     } else if (staged()) {
         /* By column, the bits moved as they are: a lane takes eight columns of two adjacent
@@ -193,9 +206,13 @@ void main() {
     }
     uint sub = gl_SubgroupID;
     uint row = gl_WorkGroupID.x * (ROWS * SUBGROUPS) + sub * ROWS;
-    if (row >= pc.m) return;
-    // the staged shape as constants, so a specialised pipeline unrolls both K loops
-    uint cin = staged() ? 32u : pc.n, width = staged() ? 128u : pc.k;
+    bool active_sub = row < pc.m;
+    if (!chunk_staged() && !active_sub) return;
+    // staged/chunk shapes resolve cin and width from SPECIALIZED_FLAGS so K loops unroll
+    uint cin = staged() ? (staged64() ? 64u : 32u)
+                        : (chunk128() ? 128u : (chunk256() ? 256u : pc.n));
+    uint width = (staged() || chunk_staged()) ? 128u : pc.k;
+    uint proj_slm = cin * width;
     uint ldc = pc.ldc != 0u ? pc.ldc : OUT;
     uint lane = gl_SubgroupInvocationID;
     uint hidden = 8192u + 512u * sub;          // this subgroup's kilobyte, in halves
@@ -316,6 +333,22 @@ void main() {
     }
 
     for (uint chunk = 0u; chunk < width; chunk += CHUNK) {
+        uint slot_u4 = (chunk128() && (chunk & 32u) != 0u) ? 640u : 0u;
+        uint slot_h = slot_u4 * 8u;
+        uint chunk_proj_slm = slot_h + cin * 32u;
+        if (chunk_staged()) {
+            uint wg_lane = gl_LocalInvocationIndex;
+            Uvec4Buf exp_b = Uvec4Buf(uint64_t(pc.b) + uint64_t(expand_base) * 2ul);
+            Uvec4Buf proj_b = Uvec4Buf(pc.projection + uint64_t(project_base) * 2ul);
+            uint exp_off = (chunk * cin) >> 3;
+            u4[slot_u4 + wg_lane] = exp_b.u4[exp_off + wg_lane];
+            if (chunk256())
+                u4[slot_u4 + 512u + wg_lane] = exp_b.u4[exp_off + 512u + wg_lane];
+            if (wg_lane < 128u)
+                u4[slot_u4 + cin * 4u + wg_lane] = proj_b.u4[(wg_lane >> 2) * 16u + (chunk >> 3) + (wg_lane & 3u)];
+            barrier();
+        }
+        if (active_sub) {
         // the expand's 16x32 block for these hidden columns: K = 32 in two steps
         coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> h[2][2];
         for (uint i = 0; i < 2u; i++)
@@ -341,7 +374,10 @@ void main() {
             }
             coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> w[2];
             for (uint j = 0; j < 2u; j++) {
-                if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 32
+                if (chunk_staged())
+                    coopMatLoad(w[j], h16, slot_h + (j * TN) * cin + kk, cin,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                else if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 32
                     coopMatLoad(w[j], h16, (chunk + j * TN) * cin + kk, cin,
                                 gl_CooperativeMatrixLayoutColumnMajor);
                 else if (staged())
@@ -366,11 +402,14 @@ void main() {
                         g[i][e] = float16_t(publish(EPI_GATE_E4M3, h[i][kk][e]));
                 coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> p[2];
                 for (uint j = 0; j < 2u; j++) {
-                    if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 128
-                        coopMatLoad(p[j], h16, PROJECTION + (j * TN) * width + chunk + kk * TK,
+                    if (chunk_staged())
+                        coopMatLoad(p[j], h16, chunk_proj_slm + (j * TN) * 32u + kk * TK,
+                                    32u, gl_CooperativeMatrixLayoutColumnMajor);
+                    else if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 128
+                        coopMatLoad(p[j], h16, proj_slm + (j * TN) * width + chunk + kk * TK,
                                     width, gl_CooperativeMatrixLayoutColumnMajor);
                     else if (staged())
-                        coopMatLoad(p[j], h16, PROJECTION + (chunk + kk * TK) * OUT + j * TN,
+                        coopMatLoad(p[j], h16, proj_slm + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
                     else if (weights_by_column())
                         coopMatLoad(p[j], projection.v, project_base + (j * TN) * width + chunk + kk * TK,
@@ -404,11 +443,14 @@ void main() {
                                 gl_CooperativeMatrixLayoutRowMajor);
                 coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> p[2];
                 for (uint j = 0; j < 2u; j++) {
-                    if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 128
-                        coopMatLoad(p[j], h16, PROJECTION + (j * TN) * width + chunk + kk * TK,
+                    if (chunk_staged())
+                        coopMatLoad(p[j], h16, chunk_proj_slm + (j * TN) * 32u + kk * TK,
+                                    32u, gl_CooperativeMatrixLayoutColumnMajor);
+                    else if (staged() && FUSED_BY_COLUMN)  // column n's K values at n * 128
+                        coopMatLoad(p[j], h16, proj_slm + (j * TN) * width + chunk + kk * TK,
                                     width, gl_CooperativeMatrixLayoutColumnMajor);
                     else if (staged())
-                        coopMatLoad(p[j], h16, PROJECTION + (chunk + kk * TK) * OUT + j * TN,
+                        coopMatLoad(p[j], h16, proj_slm + (chunk + kk * TK) * OUT + j * TN,
                                     OUT, gl_CooperativeMatrixLayoutRowMajor);
                     else if (weights_by_column())
                         coopMatLoad(p[j], projection.v, project_base + (j * TN) * width + chunk + kk * TK,
@@ -424,7 +466,10 @@ void main() {
             subgroupMemoryBarrierShared();          // the next chunk overwrites the hidden chunk
             subgroupBarrier();
         }
+        }
+        if (chunk256() && chunk < 96u) barrier();
     }
+    if (!active_sub) return;
 
     // The residual and the publish, 16 columns at a time through the same kilobyte, exactly
     // as the projection GEMM's residual epilogue finishes each element.

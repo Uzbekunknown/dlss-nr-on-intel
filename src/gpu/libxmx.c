@@ -2834,14 +2834,22 @@ int xmx_rec_ffn(int a, int expand, int projection, int out, int skip, int cosine
 			"fused feed-forward weights must share layout",
 			"fused feed-forward does not take E4M3 weights");
 	if (col_w < 0) return -1;
-	/* the narrow blocks' shape: both weight matrices fit the workgroup's shared memory */
-	int staged = cin == 32u && hidden == 128u;
+	/* the narrow blocks' shape, C=64 fully SLM-staged, or C=128/256 chunk-staged per 32 hidden */
+	int branched_opt = hidden == 128u && col_w && g.ffn_in_regs && g.ffn_direct_epi && !residual;
+	int staged32 = cin == 32u && hidden == 128u;
+	int staged64 = cin == 64u && branched_opt;
+	int chunk128 = cin == 128u && branched_opt && g.fused_by_column;
+	int chunk256 = cin == 256u && branched_opt && g.fused_by_column;
 	struct push p = { .a = addr_of(a), .b = addr_any(expand), .c = addr_of(out),
 			  .m = M, .n = cin, .k = hidden, .batch = groups,
 			  .sa = cin * hidden, .sb = hidden * 32u,
 			  .ldc = groups > 1u ? groups * 32u : 0u,
-			  .flags = flags | (residual ? 0x20000u : 0u) | (staged ? 0x800000u : 0u)
-				   | (col_w ? 0x8000000u : 0u),
+			  .flags = flags | (residual ? 0x20000u : 0u)
+				   | ((staged32 || staged64) ? 0x800000u : 0u)
+				   | (staged64 ? 0x400000u : 0u)
+				   | (col_w ? 0x8000000u : 0u)
+				   | (chunk128 ? 0x10000000u : 0u)
+				   | (chunk256 ? 0x20000000u : 0u),
 			  .qkv_scale = addr_any(projection) };
 	if (residual) { p.d = addr_of(skip); p.residual_cos = addr_of(cosine); }
 	if (!p.a || !p.b || !p.c || !p.qkv_scale || (residual && (!p.d || !p.residual_cos)))
