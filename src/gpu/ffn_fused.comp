@@ -211,6 +211,8 @@ void main() {
     // since the hidden layer stays in registers and never touches it).
     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> held[2][2];
     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> features[2];
+    vec4 merged_keep[2][2];
+    float merged_dir[2][2][4];
     if (!IN_REGS && stemming()) {
         for (uint i = 0; i < 2u; i++)
             coopMatLoad(features[i], pc.a.v, (row + i * TM) * 16u, 16u,
@@ -218,20 +220,61 @@ void main() {
     }
     if (merging() || stemming()) {
         if (merging()) {
-            // a lane a half row: sixteen channels, four at a time
-            uint r = lane >> 1, c0 = (lane & 1u) * 16u;
-            uint pixel = row + r;
-            uint x = pixel % pc.lda, y = pixel / pc.lda;
-            uint above_base = ((y / 2u) * pc.ldb + x / 2u) * 32u + c0;
             Vec4Buf sincos = Vec4Buf(pc.aux);
-            for (uint q = 0; q < 16u; q += 4u) {
-                uint cq = c0 + q;
-                precise vec4 scaled = vec4(Half4Buf(uint64_t(pc.a)).v4[(above_base + q) >> 2])
-                                    * sincos.v4[cq >> 2];
-                vec4 merged = fma(vec4(Half4Buf(uint64_t(pc.d)).v4[(pixel * 32u + cq) >> 2]),
-                                  sincos.v4[(32u + cq) >> 2], scaled);
-                for (uint e = 0u; e < 4u; e++) merged[e] = e4m3(merged[e]);
-                h4[(hidden + r * 32u + cq) >> 2] = f16vec4(merged);
+            if (IN_REGS && DIRECT_EPI) {
+                uint col_in = lane & 15u, r_in = lane >> 4u;
+                float sin0 = FloatBuf(pc.aux).v[col_in], cos0 = FloatBuf(pc.aux).v[32u + col_in];
+                float sin1 = FloatBuf(pc.aux).v[16u + col_in], cos1 = FloatBuf(pc.aux).v[48u + col_in];
+                for (uint i = 0u; i < 2u; i++) {
+                    for (uint e = 0u; e < 4u; e++) {
+                        uint r_local = i * TM + r_in + 2u * e;
+                        uint pix = row + r_local;
+                        uint x = pix % pc.lda, y = pix / pc.lda;
+                        uint abv = ((y / 2u) * pc.ldb + x / 2u) * 32u;
+                        for (uint j = 0u; j < 2u; j++) {
+                            uint c = j * TN + col_in;
+                            float sv = (j == 0u) ? sin0 : sin1;
+                            float cv = (j == 0u) ? cos0 : cos1;
+                            precise float scaled = float(pc.a.v[abv + c]) * sv;
+                            float merged = fma(float(HalfBuf(uint64_t(pc.d)).v[pix * 32u + c]),
+                                               cv, scaled);
+                            merged_dir[i][j][e] = merged;
+                            h16[hidden + r_local * 32u + c] = float16_t(e4m3(merged));
+                        }
+                    }
+                }
+            } else if (IN_REGS) {
+                uint r0 = lane >> 2u, ch4 = (lane & 3u) * 4u;
+                for (uint n = 0u; n < 2u; n++) {
+                    uint pix = row + n * 8u + r0;
+                    uint x = pix % pc.lda, y = pix / pc.lda;
+                    uint abv = ((y / 2u) * pc.ldb + x / 2u) * 32u;
+                    for (uint j = 0u; j < 2u; j++) {
+                        uint c = j * TN + ch4;
+                        precise vec4 scaled = vec4(Half4Buf(uint64_t(pc.a)).v4[(abv + c) >> 2])
+                                            * sincos.v4[c >> 2];
+                        vec4 merged = fma(vec4(Half4Buf(uint64_t(pc.d)).v4[(pix * 32u + c) >> 2]),
+                                          sincos.v4[(32u + c) >> 2], scaled);
+                        merged_keep[n][j] = merged;
+                        for (uint e = 0u; e < 4u; e++) merged[e] = e4m3(merged[e]);
+                        h4[(hidden + (n * 8u + r0) * 32u + c) >> 2] = f16vec4(merged);
+                    }
+                }
+            } else {
+                // a lane a half row: sixteen channels, four at a time
+                uint r = lane >> 1, c0 = (lane & 1u) * 16u;
+                uint pixel = row + r;
+                uint x = pixel % pc.lda, y = pixel / pc.lda;
+                uint above_base = ((y / 2u) * pc.ldb + x / 2u) * 32u + c0;
+                for (uint q = 0; q < 16u; q += 4u) {
+                    uint cq = c0 + q;
+                    precise vec4 scaled = vec4(Half4Buf(uint64_t(pc.a)).v4[(above_base + q) >> 2])
+                                        * sincos.v4[cq >> 2];
+                    vec4 merged = fma(vec4(Half4Buf(uint64_t(pc.d)).v4[(pixel * 32u + cq) >> 2]),
+                                      sincos.v4[(32u + cq) >> 2], scaled);
+                    for (uint e = 0u; e < 4u; e++) merged[e] = e4m3(merged[e]);
+                    h4[(hidden + r * 32u + cq) >> 2] = f16vec4(merged);
+                }
             }
         } else {
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> feat[2];
@@ -387,9 +430,24 @@ void main() {
     // as the projection GEMM's residual epilogue finishes each element.
     uint epilogue = (operation_flags() >> 8) & 0xFu;
     bool narrow_out = (operation_flags() & 0x1000u) != 0u;
-    if (IN_REGS && DIRECT_EPI && !merging()) {
+    if (IN_REGS && DIRECT_EPI) {
         uint col_in = lane & 15u, r_in = lane >> 4u;
-        if (stemming()) {
+        if (merging()) {
+            for (uint j = 0u; j < 2u; j++) {
+                uint col = j * TN + col_in;
+                float cos_v = FloatBuf(pc.residual_cos).v[col];
+                for (uint i = 0u; i < 2u; i++) {
+                    uint base_r = row + i * TM + r_in;
+                    for (uint e = 0u; e < result[i][j].length(); e++) {
+                        precise float total = fma(merged_dir[i][j][e], cos_v, result[i][j][e]);
+                        float out_v = publish(epilogue, total);
+                        uint at = (base_r + 2u * e) * ldc + group * OUT + col;
+                        if (narrow_out) HalfBuf(uint64_t(pc.c)).v[at] = float16_t(out_v);
+                        else pc.c.v[at] = out_v;
+                    }
+                }
+            }
+        } else if (stemming()) {
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> feat[2];
             for (uint i = 0u; i < 2u; i++) {
                 if (STEM_RELOAD)
@@ -435,28 +493,19 @@ void main() {
     } else if (IN_REGS) {
         if (merging()) {
             uint r0 = lane >> 2u, ch4 = (lane & 3u) * 4u;
-            uint p0 = row + r0, p1 = p0 + 8u;
-            uint x0 = p0 % pc.lda, y0 = p0 / pc.lda;
-            uint x1 = p1 % pc.lda, y1 = p1 / pc.lda;
-            uint abv0 = ((y0 / 2u) * pc.ldb + x0 / 2u) * 32u;
-            uint abv1 = ((y1 / 2u) * pc.ldb + x1 / 2u) * 32u;
-            Vec4Buf sincos = Vec4Buf(pc.aux);
+            uint p0 = row + r0;
             for (uint j = 0u; j < 2u; j++) {
                 for (uint i = 0u; i < 2u; i++)
                     coopMatStore(result[i][j], f32, stage + i * TM * TN, TN,
                                  gl_CooperativeMatrixLayoutRowMajor);
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
+                uint c = j * TN + ch4;
+                vec4 cosine = Vec4Buf(pc.residual_cos).v4[c >> 2];
                 for (uint n = 0u; n < 2u; n++) {
                     uint e = lane * 4u + n * 128u;
-                    uint pix = (n == 0u) ? p0 : p1;
-                    uint abv = (n == 0u) ? abv0 : abv1;
-                    uint c = j * TN + ch4;
-                    precise vec4 scaled = vec4(Half4Buf(uint64_t(pc.a)).v4[(abv + c) >> 2])
-                                        * sincos.v4[c >> 2];
-                    vec4 skip = fma(vec4(Half4Buf(uint64_t(pc.d)).v4[(pix * 32u + c) >> 2]),
-                                    sincos.v4[(32u + c) >> 2], scaled);
-                    vec4 cosine = Vec4Buf(pc.residual_cos).v4[c >> 2];
+                    uint pix = p0 + n * 8u;
+                    vec4 skip = merged_keep[n][j];
                     vec4 out4;
                     for (uint q = 0u; q < 4u; q++) {
                         precise float total = fma(skip[q], cosine[q], f32[stage + e + q]);
