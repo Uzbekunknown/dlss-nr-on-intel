@@ -43,7 +43,7 @@ static struct {
 	VkPipeline rffn;          /* the fused feed-forward, built on first use */
 	/* the staged kernel on 32-row blocks, with a 32- and a 64-deep K step */
 	VkPipeline rstaged32[2];
-	VkPipeline rstaged_wide;  /* 128x64 staged kernel for deep-K wide GEMMs */
+	VkPipeline rstaged_wide;  /* 128x64 wide GEMMs */
 	VkPipeline rrows;         /* the whole-row softmax on 256 lanes */
 	VkPipeline rblock;        /* a 32-channel window block's attention half, built on first use */
 	VkPipeline rblock_wide[2]; /* 64- and 128-channel window blocks' attention halves (heads 2 and 4) */
@@ -55,7 +55,7 @@ static struct {
 	unsigned staging;
 	unsigned staged_partial;  /* the staged kernel takes M that is not whole 64-row blocks */
 	unsigned staged32;        /* M of 32 or fewer takes the 32-row staged build */
-	unsigned staged_wide;     /* deep-K GEMMs with N multiple of 64 take 128x64 staged build */
+	unsigned staged_wide;     /* 128x64 staged build */
 	unsigned staged32_calls;  /* how many GEMMs it has recorded: tests check the routing */
 	unsigned staged_calls;    /* GEMMs recorded on the staged kernel, either build: the same */
 	VkCommandBuffer rcb; VkFence rfence; int recording, recorded, rready;
@@ -653,7 +653,7 @@ int xmx_staged32_init(const char *shallow, const char *deep)
 	return 0;
 }
 
-/* 128x64 staged build path; pipeline compiles lazily on first deep-K wide dispatch. */
+/* 128x64 path, compiled lazily on first wide dispatch. */
 int xmx_staged_wide_init(const char *path)
 {
 	if (!g.rready) FAIL("resident runtime not initialised", 0);
@@ -2855,7 +2855,7 @@ int xmx_rec_ffn(int a, int expand, int projection, int out, int skip, int cosine
 			"fused feed-forward weights must share layout",
 			"fused feed-forward does not take E4M3 weights");
 	if (col_w < 0) return -1;
-	/* the narrow blocks' shape, C=64 fully SLM-staged, or C=128/256 chunk-staged per 32 hidden */
+	/* C=32/64 SLM-staged; C=128/256 chunk-staged */
 	int branched_opt = hidden == 128u && col_w && g.ffn_in_regs && g.ffn_direct_epi && !residual;
 	int staged32 = cin == 32u && hidden == 128u;
 	int staged64 = cin == 64u && branched_opt;
