@@ -96,12 +96,14 @@ is deleted here, and its entry keeps the story.
   - the window blocks' and fused feed-forwards' matrix steps handed on in registers, on by default
     on Intel's Windows driver;
   - the speed test along a game's path on the GPU, and the daemon's start-up check of NR's matrix
-    shape (#48).
+    shape (#48);
+  - `CMakeLists.txt` the one build, the Makefile and `build_win.bat` driving it, and INT8 out of
+    the main line (`one-build`, below, 12-01; on `newnr` since 12-03);
+  - the 64- and 128-channel window blocks and the branched feed-forwards in one pass each, a
+    128x64 staged build, the window gather on packed loads and 16-byte stores: 11-24 % off the
+    network on Intel's Windows driver, where alone they are on by default (below, 12-03).
 
-  `one-build` (12-01) is `newnr` with INT8 out of the main line and `CMakeLists.txt` the one
-  build, the Makefile and `build_win.bat` driving it; built and checked on Linux and on Windows,
-  it merges into `newnr` at the maintainers' word (below, 12-01, `one-build`). `media` holds the
-  README's pictures; `improve-int8` keeps the INT8 experiments.
+  `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
   graph with every stage at depth 2, 31 blocks against 71, at 0.54-0.58 of A's time (`phase72`).
   The setup window takes B out of a DLL of 310.9.16 or later, and the panel switches the two in
@@ -274,6 +276,12 @@ keeps its own. Arc 140V, Intel 101.9150, Windows 11, on battery.
 - **Checked with them:** MSVC with no warning; CTest 68 of 69, `publish_check` failing on
   `libxmx.c` until it was listed (below); the unit tests and the five heads as above, with
   Windows' defaults and with every switch at Mesa's.
+- **On `newnr`** (`cf9992f`, `one-build` and these together, built from empty folders):
+  `build_win.bat` and `build_xess.bat` with no warning; CTest 69 of 69; `test_nr_xess` and
+  `test_xess_panel`; the heads as above; `run_tests.py --only cpu,gpu` 64 of 68, the four
+  Unix-only cases failing as at `one-build` (where `test_transfer_resources` failed too, for want
+  of its fixture); publish_check (its history: the two old HANDOFF blobs only), claims_check,
+  build_check, knob_doc, `git diff --check`.
 - **Timed** (`frame_profile.py --warm 25 --runs 5`, device ms, every run its own process; 6 pairs,
   4 with `one-build` first and 2 with the branch first; the clock at 1880-1950 MHz while busy;
   quiet after, not before, as CTest had just ended; one pair straddled a standby of the system and
