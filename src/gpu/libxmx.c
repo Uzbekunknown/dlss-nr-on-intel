@@ -1227,14 +1227,17 @@ int xmx_init(const char *spv_path)
 		else if (!strcmp(magic, "0")) g.e4m3_magic = 0;
 		else FAIL("XMX_E4M3_MAGIC must be 0 or 1", 0);
 	}
-	/* Two load and store forms timed on Intel's Windows driver alone (HANDOFF 2026-12-03), so
-	 * on there and off elsewhere until Mesa has timed them, as constant 4 was: constant 12, the
-	 * staged GEMM's window gather (`window_a`) on its packed loads, all of a step's loads out
-	 * before any store; and constant 13, float32 outputs stored 16 bytes at a time by the staged
-	 * GEMM's and the fused feed-forward's epilogues. The same values in the same places either
-	 * way, so the same bytes. `XMX_STAGED_WINDOW_PACKED=0|1` and `XMX_VEC4_STORES=0|1` set them
-	 * on any driver. Fixed before any pipelines are created. */
-	g.staged_window_packed = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+	/* Two load and store forms, timed on Intel's Windows driver (HANDOFF 2026-12-03) and then on
+	 * Mesa (HANDOFF 2026-12-04). Constant 12, the staged GEMM's window gather (`window_a`) on
+	 * its packed loads, all of a step's loads out before any store: on both, since on Mesa too
+	 * it takes 1-3 % off a network at every field timed, the staged GEMMs 3-4 %. Constant 13,
+	 * float32 outputs stored 16 bytes at a time by the staged GEMM's and the fused
+	 * feed-forward's epilogues: on Intel's Windows driver alone, as Mesa read it level (-1 to
+	 * +3 % by the median). The same values in the same places either way, so the same bytes.
+	 * `XMX_STAGED_WINDOW_PACKED=0|1` and `XMX_VEC4_STORES=0|1` set them on any driver. Fixed
+	 * before any pipelines are created. */
+	g.staged_window_packed = g.driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+	                      || g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	const char *window_packed = getenv("XMX_STAGED_WINDOW_PACKED");
 	if (window_packed) {
 		if (!strcmp(window_packed, "1")) g.staged_window_packed = 1;
@@ -1658,8 +1661,10 @@ int xmx_res_init(const char *gemm_spv, const char *unary_spv, const char *row_sp
 	const char *s32 = getenv("XMX_STAGED32");
 	g.staged32 = s32 ? (unsigned)atoi(s32) : 1;
 	/* The 128x64 staged build for wide, deep-K GEMMs (gemm_staged_wide.spv): B at 1152x1920
-	 * 6 % faster on Intel's Windows driver (HANDOFF 2026-12-03). Not timed on Mesa, so off
-	 * there until it is; `XMX_STAGED_WIDE=0|1` sets it on any driver. */
+	 * 6 % faster on Intel's Windows driver (HANDOFF 2026-12-03). Mesa's compiler spills it (97
+	 * to 123 spills, 8 KB of scratch, 391-410 live registers where the 64x32 build has none and
+	 * 235-254), and a network there takes 12-44 % longer (HANDOFF 2026-12-04), so it stays off
+	 * there; `XMX_STAGED_WIDE=0|1` sets it on any driver. */
 	g.staged_wide = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	const char *sw = getenv("XMX_STAGED_WIDE");
 	if (sw) {

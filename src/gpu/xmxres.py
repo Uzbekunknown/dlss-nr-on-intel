@@ -1098,7 +1098,8 @@ class Runtime:
         (`ffn_fused.comp`), not as two grouped GEMMs (`NR_FUSE_BRANCHED_FFN=0|1`). Unset, only
         where `branched_ffn_fast` holds: the plain fused pass was slower than the two GEMMs at
         every extent but 720p, and was removed on 2026-11-04 (archive, HANDOFF until
-        2026-10-07), so a driver without the fast path, Mesa's, keeps the GEMMs."""
+        2026-10-07), so a driver without the fast path, Mesa's, keeps the GEMMs. Timed again
+        there on 2026-12-04: a network 3-13 % slower with it at every field."""
         if self._fuse_branched_ffn is None:
             self._fuse_branched_ffn = self.branched_ffn_fast()
         return self._fuse_branched_ffn

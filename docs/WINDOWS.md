@@ -231,8 +231,11 @@ the hand-offs and the weights by column run; `NR_FUSE_BRANCHED_FFN=0|1`), a 128x
 for wide, deep-K GEMMs (`XMX_STAGED_WIDE`), the staged GEMM's window gather on its packed loads
 (`XMX_STAGED_WINDOW_PACKED`) and float32 outputs stored 16 bytes at a time (`XMX_VEC4_STORES`).
 The same bytes either way; here B's network took 115 ms instead of 151 at a 1152x1920 field and
-A's 63 instead of 78 at 576x1024. Each was timed on this driver alone, so elsewhere each is off
-until it has been timed there, and each variable (0 or 1) turns its path on on any driver.
+A's 63 instead of 78 at 576x1024. Mesa has timed them since (2026-12-04): the window gather on
+its packed loads takes 1-3 % off a network there too, so it is on for both drivers; the 128x64
+build spills there (a network 12-44 % slower), the branched feed-forward in one pass without the
+hand-offs is 3-13 % slower, and the 16-byte stores read level, so those stay on this driver
+alone. Each variable (0 or 1) turns its path on on any driver.
 
 **Which GPU runs the network.** libxmx no longer takes the first Vulkan device the loader
 lists: it takes one with the cooperative-matrix shape the kernels are written for (float16
