@@ -177,6 +177,12 @@ class WizardFixture(unittest.TestCase):
         directory = core.installed_path(profile)
         directory.mkdir(parents=True, exist_ok=True)
         core._atomic_json(directory / core.OWNER_NAME, {"schema_version": 1, "root": str(profile.root)})
+        # This release's runtime in it, as Install NR copies it: an installation without it reads as
+        # one another release made.
+        for relative, source in core._runtime_sources(profile.root, "x64").items():
+            if source.is_file():
+                (directory / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, directory / relative)
         return directory
 
     def launch_state(self, profile=None, pid=123, offset=0, started="fixture-session"):
@@ -2521,6 +2527,147 @@ class ProbeTests(unittest.TestCase):
         with patch.object(core.os, "name", "posix"):
             self.assertIsNone(core._integrity())
             self.assertIsNone(core._uac_enabled())
+
+
+class ReleaseUpdateTests(unittest.TestCase):
+    """NR in a game from another release, or from this one before its files changed: said before
+    Install NR, which puts this release's files in, and Remove NR takes it out."""
+
+    # WizardFixture's release and game, without running its tests a second time.
+    setUp = WizardFixture.setUp
+    checks = WizardFixture.checks
+
+    def other_release(self, version="0.0.8"):
+        other = self.base / "release 0.0.8"
+        shutil.copytree(self.root, other, ignore=shutil.ignore_patterns("windows-profile.json"))
+        core._atomic_json(other / "release-metadata.json", {"version": version})
+        write_pe(other / "work" / "libxmx.dll", suffix=b"a newer runtime")
+        return replace(self.profile, root=other)
+
+    def test_an_installation_is_current_until_the_release_changes(self):
+        profile = replace(self.profile, api="dxvk")
+        core._atomic_json(self.root / "release-metadata.json", {"version": "0.0.7"})
+        self.assertTrue(core.install(profile)["ok"])
+        installed = core.installed_path(profile)
+        state = core.installation_state(self.root, installed)
+        self.assertEqual((state["current"], state["own"], state["api"], state["version"]), (True, True, "dxvk", "0.0.7"))
+        self.assertIsNone(core.validate(profile)["plan"]["update"])
+        write_pe(self.root / "work" / "libxmx.dll", suffix=b"rebuilt")
+        state = core.installation_state(self.root, installed)
+        self.assertEqual((state["current"], state["changed"]), (False, ["work/libxmx.dll"]))
+        checked = core.validate(profile)
+        self.assertIn("nr_update", [item["name"] for item in checked["warnings"]])
+        self.assertEqual(checked["plan"]["update"]["version"], "0.0.7")
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertTrue(core.installation_state(self.root, installed)["current"])
+        # A placed file of the release's changed too: DXVK in a new release.
+        write_pe(self.root / "dxvk" / "x64" / "d3d11.dll", suffix=b"DXVK 3.2")
+        self.assertEqual(core.installation_state(self.root, installed)["changed"], ["d3d11.dll"])
+
+    def test_another_releases_installation_is_updated_and_removed_by_this_one(self):
+        core._atomic_json(self.root / "release-metadata.json", {"version": "0.0.7"})
+        self.assertTrue(core.install(self.profile)["ok"])
+        newer = self.other_release()
+        installed = core.installed_path(newer)
+        state = core.installation_state(newer.root, installed)
+        self.assertEqual((state["own"], state["current"], state["version"]), (False, False, "0.0.7"))
+        checked = core.validate(newer)
+        target = {item["name"]: item for item in checked["checks"]}["installation_target"]
+        self.assertTrue(target["ok"], target)
+        self.assertIn("another release", target["detail"])
+        self.assertEqual([item["values"] for item in checked["warnings"] if item["name"] == "nr_update"], [["0.0.7"]])
+        # Turning NR on stays with the release that made it, until this one updates it.
+        self.assertFalse(core.set_effect(newer, True)["ok"])
+        self.assertTrue(core.install(newer)["ok"])
+        owner = core._read_json(installed / core.OWNER_NAME)
+        self.assertEqual((owner["root"], owner["version"]), (str(newer.root), "0.0.8"))
+        self.assertTrue(core.installation_state(newer.root, installed)["current"])
+        # The older release, now, is the other one; and this one takes NR out.
+        self.assertFalse(core.installation_state(self.root, installed)["own"])
+        removed = core.uninstall(newer)
+        self.assertTrue(removed["ok"], removed)
+        self.assertFalse(installed.exists())
+        self.assertFalse((self.game.parent / core.PROXY_NAME).exists())
+
+    def test_a_release_folder_that_is_gone_needs_updating(self):
+        self.assertTrue(core.install(self.profile)["ok"])
+        installed = core.installed_path(self.profile)
+        owner = core._read_json(installed / core.OWNER_NAME)
+        core._atomic_json(installed / core.OWNER_NAME, dict(owner, root=str(self.base / "deleted release")))
+        state = core.installation_state(self.root, installed)
+        self.assertEqual((state["release_found"], state["current"]), (False, False))
+        self.assertEqual(state["changed"], [str(self.base / "deleted release")])
+        checked = core.validate(self.profile)
+        self.assertEqual([item["values"] for item in checked["warnings"] if item["name"] == "nr_update"],
+                         [["deleted release"]])
+
+    def test_an_installation_for_another_executable_is_not_taken(self):
+        self.assertTrue(core.install(self.profile)["ok"])
+        other = write_pe(self.game.parent / "other.exe")
+        newer = replace(self.other_release(), game_exe=other)
+        target = {item["name"]: item for item in core.validate(newer)["checks"]}["installation_target"]
+        self.assertFalse(target["ok"])
+        self.assertIn("selected.exe", target["detail"])
+        self.assertFalse(core.install(newer)["ok"])
+        self.assertFalse(core.uninstall(newer)["ok"])
+
+    def test_what_install_would_do_and_what_the_game_allows(self):
+        profile = replace(self.profile, api="dxvk")
+        (self.game.parent / "dxgi.dll").write_bytes(b"the game's own proxy")
+        checked = core.validate(profile)
+        self.assertEqual(checked["plan"], {"destination": str(core.installed_path(profile)), "aside": ["dxgi.dll"],
+                                           "update": None})
+        self.assertEqual({name: self.checks(profile)[name]["ok"] for name in ("game_folder_writable", "game_disk_space")},
+                         {"game_folder_writable": True, "game_disk_space": True})
+        with patch.object(core, "_writable", return_value=False):
+            item = self.checks(profile)["game_folder_writable"]
+            self.assertFalse(item["ok"])
+            self.assertIn(str(self.game.parent), item["detail"])
+            self.assertFalse(core.install(profile)["ok"])
+        self.assertFalse(core.installed_path(profile).exists())
+        with patch.object(core.shutil, "disk_usage", return_value=shutil._ntuple_diskusage(10, 9, 1)):
+            self.assertFalse(self.checks(profile)["game_disk_space"]["ok"])
+        (self.game.parent / "EasyAntiCheat").mkdir()
+        warned = [item for item in core.validate(profile)["warnings"] if item["name"] == "anticheat"]
+        self.assertEqual([item["values"] for item in warned], [["EasyAntiCheat"]])
+
+    def test_the_write_check_leaves_nothing(self):
+        before = sorted(path.name for path in self.game.parent.iterdir())
+        self.assertTrue(core._writable(self.game.parent))
+        self.assertEqual(sorted(path.name for path in self.game.parent.iterdir()), before)
+        self.assertFalse(core._writable(self.base / "no such folder"))
+
+
+class GameArchitectureTests(unittest.TestCase):
+    """A game the Xbox app keeps locked (#55): its executable cannot be opened, so its
+    MicrosoftGame.config says it is a GDK game, which on PC is 64-bit alone."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="nr gdk (fixture) ")
+        self.addCleanup(self.temporary.cleanup)
+        self.content = Path(self.temporary.name) / "XboxGames" / "Atomic Heart" / "Content"
+        self.exe = self.content / "AtomicHeart" / "Binaries" / "WinGDK" / "AtomicHeart-WinGDK-Shipping.exe"
+        self.exe.parent.mkdir(parents=True)
+        # What a locked file reads as here: nothing a PE reader can use.
+        self.exe.write_bytes(b"")
+        self.locked = set()
+        opens = core._opens
+        core._opens = lambda path: str(path) not in self.locked and opens(path)
+        self.addCleanup(setattr, core, "_opens", opens)
+
+    def test_a_locked_gdk_executable_is_64_bit(self):
+        (self.content / "MicrosoftGame.config").write_text('<Game configVersion="1"/>')
+        self.assertIsNone(core.game_architecture(self.exe))
+        self.locked.add(str(self.exe))
+        self.assertEqual(core.game_architecture(self.exe), "x64")
+
+    def test_only_a_gdk_game_and_only_when_locked(self):
+        self.locked.add(str(self.exe))
+        self.assertIsNone(core.game_architecture(self.exe))
+        x86 = write_pe(self.content / "old.exe", x64=False)
+        (self.content / "MicrosoftGame.config").write_text('<Game configVersion="1"/>')
+        self.assertEqual(core.game_architecture(x86), "x86")
+        self.assertIsNone(core.game_architecture(self.content / "absent.exe"))
 
 
 class PeImportTests(unittest.TestCase):

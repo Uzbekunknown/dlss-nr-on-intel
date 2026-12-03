@@ -629,7 +629,7 @@ nr_test(setup_proxy "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/tools/tes
 nr_test(player_reports "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/tools/test_player_reports.py")
 # The Windows setup's own suites, which skip what needs Windows.
 foreach(name windows_wizard windows_launch windows_controls windows_setup windows_wizard_bridge
-    nr_weights)
+    nr_weights game_library)
   nr_test(tools_${name} "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/tools/test_${name}.py")
 endforeach()
 nr_test(profile_tables "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/bench/frame_profile.py" --tables)

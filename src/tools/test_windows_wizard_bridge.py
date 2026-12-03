@@ -36,6 +36,24 @@ class BridgeTests(unittest.TestCase):
             self.assertIn('Missing allocator', data['checks'][0]['detail'])
             self.assertFalse(result.with_suffix('.new').exists())
 
+    def test_games_needs_no_profile_and_passes_the_refresh_on(self):
+        import game_library
+        with tempfile.TemporaryDirectory(prefix='nr games bridge ') as room:
+            root = Path(room)
+            request = root / 'request.json'
+            result = root / 'result.json'
+            request.write_text(json.dumps({'refresh': True}), encoding='utf-8')
+            found = {'ok': True, 'games': [{'name': 'DOOM'}], 'counts': {}, 'errors': [], 'seconds': 0.1}
+            with mock.patch.object(game_library, 'find_games', return_value=dict(found)) as games, \
+                 mock.patch.object(sys, 'argv', ['wizard', 'games', '--root', str(root),
+                    '--input', str(request), '--output', str(result)]):
+                self.assertEqual(bridge.main(), 0)
+            self.assertEqual(games.call_args.args, (root,))
+            self.assertTrue(games.call_args.kwargs['refresh'])
+            data = json.loads(result.read_text(encoding='utf-8'))
+            self.assertEqual((data['action'], data['games']), ('games', [{'name': 'DOOM'}]))
+            self.assertNotIn('profile', data)
+
     def test_pacing_bridge_keeps_gpu_image_choice_and_requested_pacing(self):
         with tempfile.TemporaryDirectory(prefix='nr gpu profile bridge ') as room:
             root = Path(room)

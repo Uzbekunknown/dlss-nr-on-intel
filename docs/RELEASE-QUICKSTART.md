@@ -26,9 +26,26 @@ if its runtime libraries are not already present.
 Extract the Windows ZIP into a permanent folder and double-click **`NR-Setup.exe`**
 (`NR-Setup.cmd` is an alternative).
 The window uses Windows PowerShell/WPF, so it opens without Python or a compiler.
-Select your own `nvngx_dlssnr.dll` and the **game's executable**, 64-bit or 32-bit.
+
+**Choose your game** under **My games**: the window lists the games installed through Steam,
+Epic (both launchers), GOG, the Xbox app, Ubisoft Connect and EA, and those in Windows' list of
+installed programs that look like games. Each row shows the graphics APIs and the upscalers
+(XeSS, FSR 3.1, FSR 2, DLSS) found in the game's files, and the way NR goes into it, the highlighted
+API: picking a game fills in its executable and its Graphics API below. A game whose files
+show only OpenGL, or DirectX 12 with neither XeSS nor FSR 3.1, says why NR cannot run there.
+The labels say what the game's files carry, not what the game runs on now: where a game offers
+several APIs, set the one chosen here in the game's own options. **Look again** reads the games
+anew, for example after installing OptiScaler. **Choose the .exe** keeps the old way: browse to
+the game's executable yourself, 64-bit or 32-bit.
+
+A game that has NR from an older release says **NR needs updating**: choose it and press
+**Update NR**, which puts this release's files in, even when the old release's folder is gone.
+
+Then select your own `nvngx_dlssnr.dll`.
 The window chooses the release's own Python in `python\`; you can choose another native
-Windows x64 interpreter. Use **Check**, then **Install NR**. If a Python you chose lacks
+Windows x64 interpreter. **Install NR** runs **Check** first, then says what it will do (where
+NR's files go, which of the game's files it sets aside, and any warning, such as an anti-cheat)
+and writes nothing until you agree. If a Python you chose lacks
 the packages, installation prepares a private Python environment inside this release
 from it, and the separate **Prepare Python** button does the same; neither installs
 packages globally, and neither is needed with the release's own Python.

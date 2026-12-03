@@ -1,6 +1,6 @@
 ﻿param([string]$Root = '', [switch]$SelfTest, [string]$ControlSchema = '')
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
 # Drawn by the CPU: the window is text and buttons, and on an integrated GPU the game and the
 # network share the device with it. Hardware rendering held 30 MB of GPU memory and 45 MB of RAM.
 [Windows.Media.RenderOptions]::ProcessRenderMode = [Windows.Interop.RenderMode]::SoftwareOnly
@@ -46,6 +46,7 @@ $script:SettingsStateKey = 'SettingsLoading'
   <SolidColorBrush x:Key="Track" Color="#D5DCE6"/>
   <SolidColorBrush x:Key="Good" Color="#15803D"/>
   <SolidColorBrush x:Key="Bad" Color="#DC2626"/>
+  <SolidColorBrush x:Key="Warn" Color="#B45309"/>
   <Style x:Key="CardBox" TargetType="Border">
    <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="BorderBrush" Value="{DynamicResource CardBorder}"/>
    <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="8"/><Setter Property="Padding" Value="14,12"/><Setter Property="Margin" Value="0,0,0,10"/>
@@ -245,6 +246,72 @@ $script:SettingsStateKey = 'SettingsLoading'
    <Setter Property="Background" Value="{DynamicResource Card}"/><Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="BorderBrush" Value="{DynamicResource FieldBorder}"/><Setter Property="Padding" Value="8,6"/>
    <Setter Property="ContentTemplate"><Setter.Value><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" MaxWidth="380"/></DataTemplate></Setter.Value></Setter>
   </Style>
+  <!-- The game list: two ways of choosing a game, a list of the games found, each with its labels. -->
+  <Style x:Key="Segment" TargetType="RadioButton">
+   <Setter Property="Foreground" Value="{DynamicResource Muted}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+    <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="12,4"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="{DynamicResource Card}"/></Trigger>
+     <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="{DynamicResource Selected}"/><Setter Property="Foreground" Value="{DynamicResource Accent}"/><Setter Property="FontWeight" Value="SemiBold"/></Trigger>
+     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="GameListBox" TargetType="ListBox">
+   <Setter Property="Background" Value="{DynamicResource Field}"/><Setter Property="BorderBrush" Value="{DynamicResource FieldBorder}"/>
+   <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/><Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBox">
+    <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="6" Padding="3">
+     <ScrollViewer Focusable="False" Padding="0"><ItemsPresenter/></ScrollViewer>
+    </Border>
+    <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.6"/></Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="GameItem" TargetType="ListBoxItem">
+   <Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+   <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
+    <Border x:Name="Bd" Background="Transparent" CornerRadius="6" Padding="8,6" Margin="0,0,0,1"><ContentPresenter/></Border>
+    <ControlTemplate.Triggers>
+     <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+     <Trigger Property="IsSelected" Value="True"><Setter TargetName="Bd" Property="Background" Value="{DynamicResource Selected}"/></Trigger>
+    </ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <DataTemplate x:Key="GameRow">
+   <Grid ToolTip="{Binding Tip}">
+    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+    <Border Width="36" Height="36" CornerRadius="7" Background="{DynamicResource Hover}" Margin="0,1,10,0" VerticalAlignment="Top">
+     <Grid>
+      <TextBlock Text="{Binding Initial}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Muted}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Image Source="{Binding Icon}" Width="32" Height="32" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
+     </Grid>
+    </Border>
+    <StackPanel Grid.Column="1">
+     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+     <ItemsControl ItemsSource="{Binding Badges}" Focusable="False" IsTabStop="False">
+      <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+      <ItemsControl.ItemTemplate><DataTemplate>
+       <Border x:Name="Chip" CornerRadius="4" Padding="6,0,6,1" Margin="0,3,4,0" BorderThickness="1" Background="{DynamicResource Hover}" BorderBrush="{DynamicResource CardBorder}" ToolTip="{Binding Tip}">
+        <TextBlock x:Name="ChipText" Text="{Binding Text}" FontSize="11" Foreground="{DynamicResource Muted}"/>
+       </Border>
+       <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding Kind}" Value="way"><Setter TargetName="Chip" Property="Background" Value="{DynamicResource Accent}"/><Setter TargetName="Chip" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="ChipText" Property="Foreground" Value="{DynamicResource AccentText}"/><Setter TargetName="ChipText" Property="FontWeight" Value="SemiBold"/></DataTrigger>
+        <DataTrigger Binding="{Binding Kind}" Value="upscaler"><Setter TargetName="Chip" Property="Background" Value="Transparent"/><Setter TargetName="Chip" Property="BorderBrush" Value="{DynamicResource Accent}"/><Setter TargetName="ChipText" Property="Foreground" Value="{DynamicResource Accent}"/></DataTrigger>
+        <DataTrigger Binding="{Binding Kind}" Value="good"><Setter TargetName="Chip" Property="Background" Value="Transparent"/><Setter TargetName="Chip" Property="BorderBrush" Value="{DynamicResource Good}"/><Setter TargetName="ChipText" Property="Foreground" Value="{DynamicResource Good}"/></DataTrigger>
+        <DataTrigger Binding="{Binding Kind}" Value="warn"><Setter TargetName="Chip" Property="Background" Value="Transparent"/><Setter TargetName="Chip" Property="BorderBrush" Value="{DynamicResource Warn}"/><Setter TargetName="ChipText" Property="Foreground" Value="{DynamicResource Warn}"/></DataTrigger>
+       </DataTemplate.Triggers>
+      </DataTemplate></ItemsControl.ItemTemplate>
+     </ItemsControl>
+     <TextBlock x:Name="Note" Text="{Binding Note}" FontSize="12" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+    </StackPanel>
+    <TextBlock Grid.Column="2" Text="{Binding SourceText}" FontSize="11" Foreground="{DynamicResource Muted}" Margin="8,1,0,0" VerticalAlignment="Top"/>
+   </Grid>
+   <DataTemplate.Triggers>
+    <DataTrigger Binding="{Binding NoteKind}" Value="bad"><Setter TargetName="Note" Property="Foreground" Value="{DynamicResource Bad}"/></DataTrigger>
+   </DataTemplate.Triggers>
+  </DataTemplate>
  </Window.Resources>
  <DockPanel Margin="16,12,16,10">
   <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
@@ -273,12 +340,43 @@ $script:SettingsStateKey = 'SettingsLoading'
      <StackPanel>
       <Border Style="{StaticResource CardBox}">
        <StackPanel>
+        <DockPanel Margin="0,0,0,8">
+         <Border DockPanel.Dock="Right" Background="{DynamicResource Hover}" CornerRadius="8" Padding="2" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal">
+           <RadioButton x:Name="LibraryMode" GroupName="GameMode" Style="{StaticResource Segment}" IsChecked="True"/>
+           <RadioButton x:Name="ManualMode" GroupName="GameMode" Style="{StaticResource Segment}"/>
+          </StackPanel>
+         </Border>
+         <TextBlock x:Name="GameHeading" Style="{StaticResource Heading}" Margin="0" VerticalAlignment="Center"/>
+        </DockPanel>
+        <StackPanel x:Name="LibraryPanel">
+         <DockPanel Margin="0,0,0,6">
+          <Button x:Name="RefreshGames" DockPanel.Dock="Right" Margin="6,0,0,0"/>
+          <ComboBox x:Name="GameSource" DockPanel.Dock="Right" Width="170" Margin="6,0,0,0"/>
+          <Grid>
+           <TextBox x:Name="GameSearch"/>
+           <TextBlock x:Name="SearchHint" IsHitTestVisible="False" Foreground="{DynamicResource Muted}" Margin="9,0,0,0" VerticalAlignment="Center"/>
+          </Grid>
+         </DockPanel>
+         <ListBox x:Name="GameList" Style="{StaticResource GameListBox}" ItemContainerStyle="{StaticResource GameItem}" ItemTemplate="{StaticResource GameRow}" Height="300"
+                  VirtualizingStackPanel.IsVirtualizing="True" VirtualizingStackPanel.ScrollUnit="Pixel"/>
+         <DockPanel Margin="0,6,0,8">
+          <CheckBox x:Name="OnlyNr" DockPanel.Dock="Right" Margin="8,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="LibraryNote" Style="{StaticResource Note}" VerticalAlignment="Center"/>
+         </DockPanel>
+        </StackPanel>
+        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="140"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+         <TextBlock x:Name="GameLabel" Style="{StaticResource FieldLabel}"/><TextBox x:Name="GamePath" Grid.Column="1" Margin="0,0,6,6" ToolTip=""/><Button x:Name="BrowseGame" Grid.Column="2" Margin="0,0,0,6"/>
+        </Grid>
+       </StackPanel>
+      </Border>
+      <Border Style="{StaticResource CardBox}">
+       <StackPanel>
         <TextBlock x:Name="FilesHeading" Style="{StaticResource Heading}"/>
         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="140"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
          <TextBlock x:Name="DllLabel" Style="{StaticResource FieldLabel}"/><TextBox x:Name="DllPath" Grid.Column="1" Margin="0,0,6,6" ToolTip=""/><Button x:Name="BrowseDll" Grid.Column="2" Margin="0,0,0,6"/>
-         <TextBlock x:Name="GameLabel" Grid.Row="1" Style="{StaticResource FieldLabel}"/><TextBox x:Name="GamePath" Grid.Row="1" Grid.Column="1" Margin="0,0,6,6" ToolTip=""/><Button x:Name="BrowseGame" Grid.Row="1" Grid.Column="2" Margin="0,0,0,6"/>
-         <TextBlock x:Name="PythonLabel" Grid.Row="2" Style="{StaticResource FieldLabel}"/><TextBox x:Name="PythonPath" Grid.Row="2" Grid.Column="1" Margin="0,0,6,6"/><Button x:Name="BrowsePython" Grid.Row="2" Grid.Column="2" Margin="0,0,0,6"/>
+         <TextBlock x:Name="PythonLabel" Grid.Row="1" Style="{StaticResource FieldLabel}"/><TextBox x:Name="PythonPath" Grid.Row="1" Grid.Column="1" Margin="0,0,6,6"/><Button x:Name="BrowsePython" Grid.Row="1" Grid.Column="2" Margin="0,0,0,6"/>
         </Grid>
         <WrapPanel Margin="140,0,0,0"><Button x:Name="FindPython" Margin="0,0,6,0"/><Button x:Name="GetPython" Margin="0"/></WrapPanel>
        </StackPanel>
@@ -289,6 +387,7 @@ $script:SettingsStateKey = 'SettingsLoading'
         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="140"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
          <TextBlock x:Name="ApiLabel" Style="{StaticResource FieldLabel}" Margin="0,0,8,0"/><ComboBox x:Name="Api" Grid.Column="1" SelectedIndex="0"><ComboBoxItem x:Name="ApiVulkan" Content=""/><ComboBoxItem x:Name="ApiDxvk" Content=""/><ComboBoxItem x:Name="ApiD3d12" Content=""/></ComboBox>
         </Grid>
+        <TextBlock x:Name="ApiNote" Style="{StaticResource Note}" Margin="140,6,0,0" Visibility="Collapsed"/>
         <Expander x:Name="LaunchOptions" Header="" Margin="0,8,0,0">
          <StackPanel Margin="18,2,0,4">
           <TextBlock x:Name="ArgsLabel" Text="" Margin="0,0,0,4"/><TextBox x:Name="GameArgs" ToolTip=""/>
@@ -426,7 +525,7 @@ foreach($name in @('DllPath','GamePath','PythonPath','BrowseDll','BrowseGame','B
 # knob, which names the model file directly and hot-swaps). A second chooser here
 # answered the same question with a second value and the two disagreed; NR_PRESET
 # stays what the profile says (A) and the saved settings decide the rest.
-foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','TiledKernel','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner')) {
+foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','TiledKernel','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
     $script:Ui[$name]=$script:Window.FindName($name)
     if($null -eq $script:Ui[$name]) { throw "Missing control $name" }
 }
@@ -441,8 +540,8 @@ $script:Window.Width=[Math]::Min(780,[Windows.SystemParameters]::WorkArea.Width-
 # Light or dark: Windows' own setting for apps, unless the theme button chose one, kept in
 # work\windows-wizard\ui.json. Every colour in the window is one of these brushes.
 $script:Themes=@{
- light=@{Bg='#F3F5F9';Card='#FFFFFF';CardBorder='#E3E8EF';Text='#1A2433';Muted='#5B6B80';Accent='#2563EB';AccentText='#FFFFFF';Field='#FFFFFF';FieldBorder='#CBD5E1';Hover='#EEF2F7';Selected='#E0E9FB';Track='#D5DCE6';Good='#15803D';Bad='#DC2626'}
- dark=@{Bg='#16191E';Card='#1F2329';CardBorder='#2D333B';Text='#E6E9EE';Muted='#9AA5B4';Accent='#4C8DFF';AccentText='#FFFFFF';Field='#262B32';FieldBorder='#3B424C';Hover='#2B3139';Selected='#233552';Track='#3B424C';Good='#4ADE80';Bad='#F87171'}
+ light=@{Bg='#F3F5F9';Card='#FFFFFF';CardBorder='#E3E8EF';Text='#1A2433';Muted='#5B6B80';Accent='#2563EB';AccentText='#FFFFFF';Field='#FFFFFF';FieldBorder='#CBD5E1';Hover='#EEF2F7';Selected='#E0E9FB';Track='#D5DCE6';Good='#15803D';Bad='#DC2626';Warn='#B45309'}
+ dark=@{Bg='#16191E';Card='#1F2329';CardBorder='#2D333B';Text='#E6E9EE';Muted='#9AA5B4';Accent='#4C8DFF';AccentText='#FFFFFF';Field='#262B32';FieldBorder='#3B424C';Hover='#2B3139';Selected='#233552';Track='#3B424C';Good='#4ADE80';Bad='#F87171';Warn='#FBBF24'}
 }
 $script:Theme='light'
 $script:UiPrefs=Join-Path $script:Work 'ui.json'
@@ -487,20 +586,52 @@ $script:LastStatus=$null
 $script:Strings=@{
  en=@{
   Title='DLSS-NR — setup and launch'; LanguageTip='Change the setup language.'
-  Subtitle='Setup and test launch on Intel Xe2'; FilesHeading='1. Choose your files'
+  Subtitle='Setup and test launch on Intel Xe2'; FilesHeading='2. Your NVIDIA DLL and Python'
+  UpdateNr='Update NR'; 'Badge.update'='NR needs updating'; 'Old.unknown'='version unknown'
+  'Tip.update'='NR in this game came from another release ({0}): choose the game and press Update NR.'
+  'ApiNote.update'='NR in this game came from another release ({0}): Update NR puts this release''s files in.'
+  'Confirm.install'='Install NR into {0}?'; 'Confirm.update'='Update NR in {0}?'; 'Confirm.way'='NR goes in: {0}.'
+  'Confirm.folder'='NR''s files go into {0}.'; 'Confirm.aside'='Set aside, and put back by Remove NR: {0}.'
+  'Confirm.nothing'='None of the game''s own files is replaced.'
+  InstallCancelled='Nothing was installed.'
+  'Warn.nr_update'='NR in this game came from another release ({0}): installing puts this release''s files in.'
+  'Warn.anticheat'='The game carries {0}: in online play it may block NR or flag the account. Play with NR offline.'
+  GameHeading='1. Choose your game'; LibraryMode='My games'; ManualMode='Choose the .exe'
+  SearchHint='Search your games'; SourceAll='All launchers'; OnlyNr='Only games NR runs in'; RefreshGames='Look again'
+  RefreshGamesTip='Looks for your games again and reads their files anew.'; OnlyNrTip='Hides the games NR has no way into.'
+  'Library.loading'='Looking for your games…'
+  'Library.found'='{0} games, NR runs in {1}. Pick one and setup fills in the rest.'
+  'Library.none'='No games found. Choose the game''s .exe with "Choose the .exe".'
+  'Library.failed'='Could not look for games: {0}'
+  'Library.python'='The list of games needs Python: choose it below.'
+  'Way.d3d12.xess'='NR: DirectX 12, in front of the game''s XeSS'; 'Way.d3d12.fsr31'='NR: DirectX 12, in front of the game''s FSR 3.1'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, in front of OptiScaler''s upscaler'; 'Way.dxvk'='NR: {0} through DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Reason.opengl'='NR cannot run here: the game draws with OpenGL.'
+  'Reason.dx12_without_upscaler'='DirectX 12 without XeSS or FSR 3.1: NR needs one of them in the game, or OptiScaler.'
+  'Reason.unknown'='No graphics API found in the game''s files.'
+  'Reason.no_exe'='The game''s executable was not found: choose it with "Choose the .exe".'
+  'Badge.installed'='NR installed'; 'Badge.anticheat'='Anti-cheat'; 'Source.other'='Other'
+  AnticheatTip='Its anti-cheat may block NR, or flag the account in online play: use NR offline.'
+  'ApiNote.d3d12.xess'='NR goes in front of the game''s XeSS: turn XeSS on in the game''s graphics options.'
+  'ApiNote.d3d12.fsr31'='NR goes in front of the game''s FSR 3.1: turn FSR on in the game''s graphics options.'
+  'ApiNote.d3d12.optiscaler'='NR goes in front of OptiScaler''s upscaler: keep OptiScaler set up in this game.'
+  'ApiNote.dxvk'='The game must run on {0}: if its options offer another API, choose {0}.'
+  'ApiNote.vulkan'='The game must run on Vulkan: if its options offer another API, choose Vulkan.'
+  'ApiNote.none'='This API was not found in the game''s files.'
+  'ApiNote.protected'='The Xbox app keeps this game''s executable locked, so setup reads the game''s folder instead. Start the game from the Xbox app.'
   DllLabel='Your NVIDIA DLL'; GameLabel='Game executable'; PythonLabel='64-bit Python'; Browse='Browse…'
   DllTip='Choose your own nvngx_dlssnr.dll. The file is not downloaded or included in the package.'
   GameTip='The game''s .exe, 64-bit or 32-bit. For DirectX 8–11, setup puts DXVK beside it.'
   PythonTip='Choose native 64-bit Windows Python, not the MinGW/MSYS2 interpreter.'
   FindPython='Find Python'; GetPython='Python website'
   PythonHint='This release brings its own Python (the python folder), chosen automatically. Pick another 64-bit Windows Python only if you need one.'
-  ConnectHeading='2. Connect NR to your game'; ApiLabel='Graphics API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (setup adds DXVK)'; ApiD3d12='DirectX 12 (games with XeSS, FSR 3.1 or OptiScaler)'
+  ConnectHeading='3. Connect NR to your game'; ApiLabel='Graphics API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (setup adds DXVK)'; ApiD3d12='DirectX 12 (games with XeSS, FSR 3.1 or OptiScaler)'
   LaunchOptions='Launch options'
   ArgsLabel='Game arguments (optional)'; ArgsTip='Ordinary game arguments; shell commands are not executed here.'
   Fossilize='Steam shader-cache workaround for NR'
   FossilizeTip='Install NR turns off Steam''s Fossilize layer in this game. Steam Overlay remains available.'
   FirstTestHint='For the first test, choose an 800×450 game window; the network starts at scale 0.4. Setup puts its vulkan-1.dll beside the game, and DXVK for DirectX 8–11, setting aside any file it replaces; for DirectX 12 it puts NR''s libxess.dll in front of the game''s XeSS, or, where the game has none, its amd_fidelityfx_dx12.dll in front of FSR 3.1: choose that upscaler in the game. Remove NR puts everything back. Start the game as you usually do.'
-  Check='Check'; Dependencies='Prepare Python'; Install='Install NR'; CompareHeading='3. Launch and compare'
+  Check='Check'; Dependencies='Prepare Python'; Install='Install NR'; CompareHeading='4. Launch and compare'
   Launch='Launch game'; Enable='Enable NR'; Disable='Disable NR'
   EffectOn='Effect enabled'; EffectOff='Effect disabled'
   RuntimeInitial='The game has not been tested yet. After enabling NR, wait for processed frames.'
@@ -615,20 +746,52 @@ $script:Strings=@{
  }
  ru=@{
   Title='DLSS-NR — установка и запуск'; LanguageTip='Выберите язык мастера.'
-  Subtitle='Установка и пробный запуск на Intel Xe2'; FilesHeading='1. Выберите файлы'
+  Subtitle='Установка и пробный запуск на Intel Xe2'; FilesHeading='2. NVIDIA DLL и Python'
+  UpdateNr='Обновить NR'; 'Badge.update'='NR нужно обновить'; 'Old.unknown'='версия неизвестна'
+  'Tip.update'='NR в этой игре от другого релиза ({0}): выберите игру и нажмите «Обновить NR».'
+  'ApiNote.update'='NR в этой игре от другого релиза ({0}): «Обновить NR» положит файлы этого релиза.'
+  'Confirm.install'='Установить NR в {0}?'; 'Confirm.update'='Обновить NR в {0}?'; 'Confirm.way'='Путь NR: {0}.'
+  'Confirm.folder'='Файлы NR лягут в {0}.'; 'Confirm.aside'='Будут отложены и возвращены кнопкой «Удалить NR»: {0}.'
+  'Confirm.nothing'='Ни один файл самой игры не заменяется.'
+  InstallCancelled='Ничего не установлено.'
+  'Warn.nr_update'='NR в этой игре от другого релиза ({0}): установка положит файлы этого релиза.'
+  'Warn.anticheat'='В игре есть {0}: в сетевой игре он может заблокировать NR или пометить аккаунт. Играйте с NR офлайн.'
+  GameHeading='1. Выберите игру'; LibraryMode='Мои игры'; ManualMode='Указать .exe'
+  SearchHint='Поиск по играм'; SourceAll='Все лаунчеры'; OnlyNr='Только игры, где работает NR'; RefreshGames='Найти заново'
+  RefreshGamesTip='Ищет игры заново и читает их файлы ещё раз.'; OnlyNrTip='Скрывает игры, к которым у NR нет пути.'
+  'Library.loading'='Ищу ваши игры…'
+  'Library.found'='Игр: {0}, NR работает в {1}. Выберите игру, остальное мастер заполнит сам.'
+  'Library.none'='Игры не найдены. Укажите .exe игры кнопкой «Указать .exe».'
+  'Library.failed'='Не удалось найти игры: {0}'
+  'Library.python'='Для списка игр нужен Python: выберите его ниже.'
+  'Way.d3d12.xess'='NR: DirectX 12, перед XeSS игры'; 'Way.d3d12.fsr31'='NR: DirectX 12, перед FSR 3.1 игры'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, перед апскейлером OptiScaler'; 'Way.dxvk'='NR: {0} через DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Reason.opengl'='NR здесь не работает: игра рисует через OpenGL.'
+  'Reason.dx12_without_upscaler'='DirectX 12 без XeSS и FSR 3.1: NR нужен один из них в игре или OptiScaler.'
+  'Reason.unknown'='В файлах игры не найден графический API.'
+  'Reason.no_exe'='Программа игры не найдена: укажите её кнопкой «Указать .exe».'
+  'Badge.installed'='NR установлен'; 'Badge.anticheat'='Античит'; 'Source.other'='Другое'
+  AnticheatTip='Античит игры может заблокировать NR или пометить аккаунт в сетевой игре: используйте NR офлайн.'
+  'ApiNote.d3d12.xess'='NR встаёт перед XeSS игры: включите XeSS в графических настройках игры.'
+  'ApiNote.d3d12.fsr31'='NR встаёт перед FSR 3.1 игры: включите FSR в графических настройках игры.'
+  'ApiNote.d3d12.optiscaler'='NR встаёт перед апскейлером OptiScaler: оставьте OptiScaler в этой игре.'
+  'ApiNote.dxvk'='Игра должна работать на {0}: если в её настройках есть другой API, выберите {0}.'
+  'ApiNote.vulkan'='Игра должна работать на Vulkan: если в её настройках есть другой API, выберите Vulkan.'
+  'ApiNote.none'='Этот API не найден в файлах игры.'
+  'ApiNote.protected'='Приложение Xbox держит программу этой игры закрытой, поэтому мастер читает папку игры. Запускайте игру из приложения Xbox.'
   DllLabel='Ваша NVIDIA DLL'; GameLabel='Программа игры'; PythonLabel='64-битный Python'; Browse='Обзор…'
   DllTip='Выберите собственную nvngx_dlssnr.dll. Файл не скачивается и не входит в пакет.'
   GameTip='Файл .exe игры, 64- или 32-битный. Для DirectX 8–11 мастер положит рядом DXVK.'
   PythonTip='Выберите обычный 64-битный Windows Python, а не интерпретатор MinGW/MSYS2.'
   FindPython='Найти Python'; GetPython='Сайт Python'
   PythonHint='Python входит в этот релиз (папка python) и выбирается сам. Другой 64-битный Windows Python выбирайте, только если он нужен.'
-  ConnectHeading='2. Подключите NR к игре'; ApiLabel='Графический API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (мастер добавит DXVK)'; ApiD3d12='DirectX 12 (игры с XeSS, FSR 3.1 или OptiScaler)'
+  ConnectHeading='3. Подключите NR к игре'; ApiLabel='Графический API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (мастер добавит DXVK)'; ApiD3d12='DirectX 12 (игры с XeSS, FSR 3.1 или OptiScaler)'
   LaunchOptions='Параметры запуска'
   ArgsLabel='Аргументы игры (необязательно)'; ArgsTip='Обычные аргументы игры; команды оболочки здесь не выполняются.'
   Fossilize='Обход Steam shader-cache для NR'
   FossilizeTip='«Установить NR» отключит в этой игре слой Fossilize от Steam. Steam Overlay остаётся доступен.'
   FirstTestHint='Для первого теста выберите в игре окно 800×450; сеть начнёт с масштаба 0.4. Мастер положит рядом с игрой свою vulkan-1.dll, а для DirectX 8–11 ещё и DXVK, и отложит файлы, которые заменит; для DirectX 12 он поставит свою libxess.dll перед XeSS игры, а если XeSS у игры нет, свою amd_fidelityfx_dx12.dll перед FSR 3.1: выберите в игре этот апскейлер. «Удалить NR» всё вернёт. Запускайте игру как обычно.'
-  Check='Проверить'; Dependencies='Подготовить Python'; Install='Установить NR'; CompareHeading='3. Запустите и сравните'
+  Check='Проверить'; Dependencies='Подготовить Python'; Install='Установить NR'; CompareHeading='4. Запустите и сравните'
   Launch='Запустить игру'; Enable='Включить NR'; Disable='Выключить NR'
   EffectOn='Эффект включён'; EffectOff='Эффект выключен'
   RuntimeInitial='Игра ещё не проверена. После включения NR дождитесь обработанных кадров.'
@@ -743,20 +906,52 @@ $script:Strings=@{
  }
  es=@{
   Title='DLSS-NR — instalación e inicio'; LanguageTip='Cambie el idioma del instalador.'
-  Subtitle='Instalación y prueba en Intel Xe2'; FilesHeading='1. Elija sus archivos'
+  Subtitle='Instalación y prueba en Intel Xe2'; FilesHeading='2. Su DLL de NVIDIA y Python'
+  UpdateNr='Actualizar NR'; 'Badge.update'='NR por actualizar'; 'Old.unknown'='versión desconocida'
+  'Tip.update'='NR en este juego viene de otra versión ({0}): elija el juego y pulse Actualizar NR.'
+  'ApiNote.update'='NR en este juego viene de otra versión ({0}): Actualizar NR pone los archivos de esta.'
+  'Confirm.install'='¿Instalar NR en {0}?'; 'Confirm.update'='¿Actualizar NR en {0}?'; 'Confirm.way'='Vía de NR: {0}.'
+  'Confirm.folder'='Los archivos de NR van a {0}.'; 'Confirm.aside'='Se apartan, y Quitar NR los devuelve: {0}.'
+  'Confirm.nothing'='No se reemplaza ningún archivo propio del juego.'
+  InstallCancelled='No se instaló nada.'
+  'Warn.nr_update'='NR en este juego viene de otra versión ({0}): la instalación pone los archivos de esta.'
+  'Warn.anticheat'='El juego lleva {0}: en línea puede bloquear NR o marcar la cuenta. Juegue con NR sin conexión.'
+  GameHeading='1. Elija su juego'; LibraryMode='Mis juegos'; ManualMode='Elegir el .exe'
+  SearchHint='Buscar en sus juegos'; SourceAll='Todas las tiendas'; OnlyNr='Solo juegos con NR'; RefreshGames='Buscar de nuevo'
+  RefreshGamesTip='Vuelve a buscar sus juegos y a leer sus archivos.'; OnlyNrTip='Oculta los juegos en los que NR no puede entrar.'
+  'Library.loading'='Buscando sus juegos…'
+  'Library.found'='{0} juegos, NR funciona en {1}. Elija uno y el instalador completa el resto.'
+  'Library.none'='No se encontraron juegos. Elija el .exe del juego con «Elegir el .exe».'
+  'Library.failed'='No se pudieron buscar juegos: {0}'
+  'Library.python'='La lista de juegos necesita Python: elíjalo abajo.'
+  'Way.d3d12.xess'='NR: DirectX 12, delante del XeSS del juego'; 'Way.d3d12.fsr31'='NR: DirectX 12, delante del FSR 3.1 del juego'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, delante del escalador de OptiScaler'; 'Way.dxvk'='NR: {0} mediante DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Reason.opengl'='NR no funciona aquí: el juego dibuja con OpenGL.'
+  'Reason.dx12_without_upscaler'='DirectX 12 sin XeSS ni FSR 3.1: NR necesita uno de ellos en el juego, u OptiScaler.'
+  'Reason.unknown'='No se encontró ninguna API gráfica en los archivos del juego.'
+  'Reason.no_exe'='No se encontró el ejecutable del juego: elíjalo con «Elegir el .exe».'
+  'Badge.installed'='NR instalado'; 'Badge.anticheat'='Antitrampas'; 'Source.other'='Otro'
+  AnticheatTip='Su antitrampas puede bloquear NR o marcar la cuenta en el juego en línea: use NR sin conexión.'
+  'ApiNote.d3d12.xess'='NR se coloca delante del XeSS del juego: active XeSS en las opciones gráficas del juego.'
+  'ApiNote.d3d12.fsr31'='NR se coloca delante del FSR 3.1 del juego: active FSR en las opciones gráficas del juego.'
+  'ApiNote.d3d12.optiscaler'='NR se coloca delante del escalador de OptiScaler: mantenga OptiScaler en este juego.'
+  'ApiNote.dxvk'='El juego debe funcionar con {0}: si sus opciones ofrecen otra API, elija {0}.'
+  'ApiNote.vulkan'='El juego debe funcionar con Vulkan: si sus opciones ofrecen otra API, elija Vulkan.'
+  'ApiNote.none'='Esta API no se encontró en los archivos del juego.'
+  'ApiNote.protected'='La aplicación Xbox mantiene bloqueado el ejecutable de este juego, así que el instalador lee su carpeta. Inicie el juego desde la aplicación Xbox.'
   DllLabel='Su DLL de NVIDIA'; GameLabel='Ejecutable del juego'; PythonLabel='Python de 64 bits'; Browse='Examinar…'
   DllTip='Elija su propio nvngx_dlssnr.dll. El archivo no se descarga ni se incluye en el paquete.'
   GameTip='El .exe del juego, de 64 o 32 bits. Para DirectX 8–11, el instalador pone DXVK a su lado.'
   PythonTip='Elija Python nativo de Windows de 64 bits, no el intérprete de MinGW/MSYS2.'
   FindPython='Buscar Python'; GetPython='Sitio web de Python'
   PythonHint='Esta versión trae su propio Python (la carpeta python), que se elige solo. Elija otro Python de Windows de 64 bits solo si lo necesita.'
-  ConnectHeading='2. Conecte NR a su juego'; ApiLabel='API gráfica'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (el instalador añade DXVK)'; ApiD3d12='DirectX 12 (juegos con XeSS, FSR 3.1 u OptiScaler)'
+  ConnectHeading='3. Conecte NR a su juego'; ApiLabel='API gráfica'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11 (el instalador añade DXVK)'; ApiD3d12='DirectX 12 (juegos con XeSS, FSR 3.1 u OptiScaler)'
   LaunchOptions='Opciones de inicio'
   ArgsLabel='Argumentos del juego (opcional)'; ArgsTip='Argumentos normales del juego; aquí no se ejecutan comandos de la consola.'
   Fossilize='Solución para la caché de sombreadores de Steam con NR'
   FossilizeTip='Instalar NR desactiva la capa Fossilize de Steam en este juego. El Steam Overlay sigue disponible.'
   FirstTestHint='Para la primera prueba, elija en el juego una ventana de 800×450; la red empieza con escala 0.4. El instalador pone su vulkan-1.dll junto al juego, y DXVK para DirectX 8–11, y guarda aparte los archivos que reemplaza; para DirectX 12 pone su libxess.dll delante del XeSS del juego o, si el juego no tiene XeSS, su amd_fidelityfx_dx12.dll delante de FSR 3.1: elija ese escalador en el juego. Quitar NR lo devuelve todo. Inicie el juego como siempre.'
-  Check='Comprobar'; Dependencies='Preparar Python'; Install='Instalar NR'; CompareHeading='3. Inicie y compare'
+  Check='Comprobar'; Dependencies='Preparar Python'; Install='Instalar NR'; CompareHeading='4. Inicie y compare'
   Launch='Iniciar el juego'; Enable='Activar NR'; Disable='Desactivar NR'
   EffectOn='Efecto activado'; EffectOff='Efecto desactivado'
   RuntimeInitial='El juego aún no se ha probado. Después de activar NR, espere a los fotogramas procesados.'
@@ -871,20 +1066,52 @@ $script:Strings=@{
  }
  zh=@{
    Title='DLSS-NR — 安装与启动'; LanguageTip='更改安装程序语言。'
-   Subtitle='在 Intel Xe2 上安装并试运行'; FilesHeading='1. 选择文件'
+   Subtitle='在 Intel Xe2 上安装并试运行'; FilesHeading='2. NVIDIA DLL 和 Python'
+   UpdateNr='更新 NR'; 'Badge.update'='NR 需要更新'; 'Old.unknown'='版本未知'
+   'Tip.update'='此游戏中的 NR 来自另一个版本（{0}）：请选择该游戏并点击“更新 NR”。'
+   'ApiNote.update'='此游戏中的 NR 来自另一个版本（{0}）：“更新 NR”会放入本版本的文件。'
+   'Confirm.install'='要将 NR 安装到 {0} 吗？'; 'Confirm.update'='要更新 {0} 中的 NR 吗？'; 'Confirm.way'='NR 的接入方式：{0}。'
+   'Confirm.folder'='NR 的文件会放到 {0}。'; 'Confirm.aside'='会被暂时移开、并由“移除 NR”放回：{0}。'
+   'Confirm.nothing'='不会替换游戏自身的任何文件。'
+   InstallCancelled='没有安装任何内容。'
+   'Warn.nr_update'='此游戏中的 NR 来自另一个版本（{0}）：安装会放入本版本的文件。'
+   'Warn.anticheat'='游戏带有 {0}：联网游戏时它可能会阻止 NR 或标记账号。请离线使用 NR。'
+   GameHeading='1. 选择游戏'; LibraryMode='我的游戏'; ManualMode='手动选择 .exe'
+   SearchHint='搜索游戏'; SourceAll='全部平台'; OnlyNr='只显示 NR 可用的游戏'; RefreshGames='重新查找'
+   RefreshGamesTip='重新查找游戏，并重新读取它们的文件。'; OnlyNrTip='隐藏 NR 无法接入的游戏。'
+   'Library.loading'='正在查找你的游戏…'
+   'Library.found'='共 {0} 个游戏，NR 可用于其中 {1} 个。选择一个，安装程序会填好其余内容。'
+   'Library.none'='没有找到游戏。请用“手动选择 .exe”选择游戏程序。'
+   'Library.failed'='无法查找游戏：{0}'
+   'Library.python'='游戏列表需要 Python：请在下方选择。'
+   'Way.d3d12.xess'='NR：DirectX 12，位于游戏的 XeSS 之前'; 'Way.d3d12.fsr31'='NR：DirectX 12，位于游戏的 FSR 3.1 之前'
+   'Way.d3d12.optiscaler'='NR：DirectX 12，位于 OptiScaler 的超分之前'; 'Way.dxvk'='NR：通过 DXVK 使用 {0}'; 'Way.vulkan'='NR：Vulkan'
+   'Reason.opengl'='NR 无法在此运行：游戏使用 OpenGL 绘制。'
+   'Reason.dx12_without_upscaler'='DirectX 12 但没有 XeSS 或 FSR 3.1：NR 需要游戏带有其中之一，或使用 OptiScaler。'
+   'Reason.unknown'='在游戏文件中没有找到图形 API。'
+   'Reason.no_exe'='没有找到游戏程序：请用“手动选择 .exe”选择。'
+   'Badge.installed'='已安装 NR'; 'Badge.anticheat'='反作弊'; 'Source.other'='其他'
+   AnticheatTip='游戏的反作弊可能会阻止 NR，或在联网游戏中标记账号：请离线使用 NR。'
+   'ApiNote.d3d12.xess'='NR 位于游戏的 XeSS 之前：请在游戏的图形选项中开启 XeSS。'
+   'ApiNote.d3d12.fsr31'='NR 位于游戏的 FSR 3.1 之前：请在游戏的图形选项中开启 FSR。'
+   'ApiNote.d3d12.optiscaler'='NR 位于 OptiScaler 的超分之前：请在此游戏中保留 OptiScaler 的设置。'
+   'ApiNote.dxvk'='游戏必须以 {0} 运行：如果游戏选项提供其他 API，请选择 {0}。'
+   'ApiNote.vulkan'='游戏必须以 Vulkan 运行：如果游戏选项提供其他 API，请选择 Vulkan。'
+   'ApiNote.none'='在游戏文件中没有找到这个 API。'
+   'ApiNote.protected'='Xbox 应用锁定了此游戏的程序，因此安装程序改为读取游戏文件夹。请从 Xbox 应用启动游戏。'
    DllLabel='你的 NVIDIA DLL'; GameLabel='游戏程序'; PythonLabel='64 位 Python'; Browse='浏览…'
    DllTip='选择你自己的 nvngx_dlssnr.dll。该文件不随安装包提供，也不会被下载。'
    GameTip='游戏的 .exe，64 位或 32 位均可。对于 DirectX 8–11，安装程序会同时放入 DXVK。'
    PythonTip='请选择原生 64 位 Windows Python，而不是 MinGW/MSYS2 的解释器。'
    FindPython='查找 Python'; GetPython='Python 官网'
    PythonHint='此版本自带 Python（python 文件夹），会自动选用。只有在需要时才选择其他 64 位 Windows Python。'
-   ConnectHeading='2. 将 NR 连接到游戏'; ApiLabel='图形 API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11（安装程序会添加 DXVK）'; ApiD3d12='DirectX 12（带 XeSS、FSR 3.1 或 OptiScaler 的游戏）'
+   ConnectHeading='3. 将 NR 连接到游戏'; ApiLabel='图形 API'; ApiVulkan='Vulkan'; ApiDxvk='DirectX 8–11（安装程序会添加 DXVK）'; ApiD3d12='DirectX 12（带 XeSS、FSR 3.1 或 OptiScaler 的游戏）'
    LaunchOptions='启动选项'
    ArgsLabel='游戏参数（可选）'; ArgsTip='普通的游戏参数；此处不执行 shell 命令。'
    Fossilize='针对 NR 的 Steam 着色器缓存规避方案'
    FossilizeTip='安装 NR 会在本游戏中关闭 Steam 的 Fossilize 层。Steam 覆盖界面仍然可用。'
    FirstTestHint='首次测试请选择 800×450 的游戏窗口；网络以 0.4 的比例开始运行。安装程序会把它的 vulkan-1.dll 放到游戏旁，并为 DirectX 8–11 放入 DXVK，同时把被替换的文件收起来；对于 DirectX 12，它会把 NR 的 libxess.dll 放在游戏的 XeSS 前面；游戏没有 XeSS 时，则把它的 amd_fidelityfx_dx12.dll 放在 FSR 3.1 前面：请在游戏中选择该超分辨率技术。移除 NR 会把一切还原。像平常一样启动游戏即可。'
-   Check='检查'; Dependencies='准备 Python'; Install='安装 NR'; CompareHeading='3. 启动并对比'
+   Check='检查'; Dependencies='准备 Python'; Install='安装 NR'; CompareHeading='4. 启动并对比'
    Launch='启动游戏'; Enable='启用 NR'; Disable='禁用 NR'
    EffectOn='效果已启用'; EffectOff='效果已禁用'
    RuntimeInitial='游戏尚未测试。启用 NR 后，请等待处理完成的帧。'
@@ -999,7 +1226,7 @@ $script:Strings=@{
   }
 }
 $script:TextBindings=@{
- Subtitle='Subtitle'; FilesHeading='FilesHeading'; DllLabel='DllLabel'; GameLabel='GameLabel'; PythonLabel='PythonLabel'
+ Subtitle='Subtitle'; GameHeading='GameHeading'; SearchHint='SearchHint'; FilesHeading='FilesHeading'; DllLabel='DllLabel'; GameLabel='GameLabel'; PythonLabel='PythonLabel'
  ConnectHeading='ConnectHeading'; ApiLabel='ApiLabel'
  ArgsLabel='ArgsLabel'; FirstTestHint='FirstTestHint'; CompareHeading='CompareHeading'
  FpsHint='FpsHint'; ControlsHeading='ControlsHeading'
@@ -1009,6 +1236,7 @@ $script:TextBindings=@{
  AboutText='AboutText'; UpdatesHeading='UpdatesHeading'; UpdateNote='UpdateNote'; CreditsHeading='CreditsHeading'; CreditsText='CreditsText'
 }
 $script:ContentBindings=@{
+ LibraryMode='LibraryMode'; ManualMode='ManualMode'; OnlyNr='OnlyNr'; RefreshGames='RefreshGames'
  BrowseDll='Browse'; BrowseGame='Browse'; BrowsePython='Browse'; FindPython='FindPython'; GetPython='GetPython'
  ApiVulkan='ApiVulkan'; ApiDxvk='ApiDxvk'; ApiD3d12='ApiD3d12'; Fossilize='Fossilize'
  Check='Check'; Dependencies='Dependencies'; Install='Install'; Uninstall='Uninstall'; Launch='Launch'
@@ -1021,7 +1249,7 @@ $script:ContentBindings=@{
  OpenUpdate='OpenUpdate'; UpdateAtStart='UpdateAtStart'
 }
 $script:HeaderBindings=@{LaunchOptions='LaunchOptions'; CheckDetails='CheckDetails';SetupTab='SetupTab';ControlsTab='ControlsTab';MoreSettings='MoreSettings';AboutTab='AboutTab'}
-$script:TipBindings=@{DllPath='DllTip'; GamePath='GameTip'; PythonPath='PythonTip'; GameArgs='ArgsTip'; Fossilize='FossilizeTip'; Language='LanguageTip'
+$script:TipBindings=@{RefreshGames='RefreshGamesTip'; OnlyNr='OnlyNrTip'; DllPath='DllTip'; GamePath='GameTip'; PythonPath='PythonTip'; GameArgs='ArgsTip'; Fossilize='FossilizeTip'; Language='LanguageTip'
  PythonLabel='PythonHint'; ControlsHeading='ControlsHint'; Theme='ThemeTip'; SpeedTest='SpeedTestTip'
  AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; TiledKernel='TiledKernelTip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
  EditCache='EditCacheTip'; EditCacheFade='EditCacheFadeTip'
@@ -1255,6 +1483,7 @@ function Set-Language([string]$Language) {
         Show-AboutVersion
         Set-UpdateText $script:UpdateKey $script:UpdateValues
         Show-UpdateBanner
+        Update-GameLanguage
     } finally { $script:ChangingLanguage=$false }
 }
 
@@ -1390,7 +1619,8 @@ function Request-Pacing([string]$Action='pacing') {
     if($script:Busy) { $script:PacingDue=$Action } else { $script:PacingDue=$null; Start-Bridge $Action }
 }
 function Set-Busy([bool]$Busy) {
-    foreach($name in @('DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','TiledKernel','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
+    foreach($name in @('GameList','LibraryMode','ManualMode','DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','TiledKernel','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
+    $script:Ui.RefreshGames.IsEnabled=-not $Busy -and -not $script:GamesJob
     # A panel edit made while an action ran waited in PendingPanel; this is where it goes out.
     if(-not $Busy) { Flush-PendingPanel }
     Update-PacingState $Busy
@@ -1547,8 +1777,11 @@ function Finish-Bridge($Job,[bool]$Quiet) {
             }
             if($value.profile -and $Job.Action -in @('discover','dependencies','install')) { Apply-Profile $value.profile }
             if($Job.Action -eq 'discover' -and -not $value.profile -and $value.candidates.Count) { $script:Ui.PythonPath.Text=[string]$value.candidates[0] }
+            if($Job.Action -eq 'discover' -and $script:GameMode -eq 'library' -and -not $script:GameResult) { Start-Games $false }
             if($Job.Action -eq 'install') { $script:Installed=$true }
             if($Job.Action -eq 'uninstall') { $script:Installed=$false }
+            # The list's labels follow: NR installed, updated or taken out.
+            if($Job.Action -in @('install','uninstall') -and $script:GameResult) { $script:GamesDue=$true }
             if($Job.Action -in @('discover','install')) {
                 $script:SettingsReload=$true
                 if($Job.Action -eq 'install' -or $value.profile) { $script:Ui.Pages.SelectedItem=$script:Ui.ControlsTab }
@@ -1578,11 +1811,284 @@ function Finish-Bridge($Job,[bool]$Quiet) {
             Restore-SettingsFailure $Job
         }
     }
+    if($Job.Action -eq 'check' -and $script:InstallAfterCheck) {
+        # Install NR asked for this check. A Python without its packages is Install NR's to prepare.
+        $script:InstallAfterCheck=$false
+        $failed=@($(if($value){$value.checks}) | Where-Object { $_ -and -not $_.ok } | ForEach-Object { [string]$_.name })
+        if($value -and ($value.ok -or ($failed.Count -eq 1 -and $failed[0] -eq 'python_packages'))) {
+            if(Confirm-Install $value) { $script:InstallDue=$true } else { Set-Progress 'InstallCancelled' }
+        }
+    }
     $script:Busy=$null; Set-Busy $false
     if($Job.Action -eq 'discover') { $script:Ui.MainScroll.ScrollToTop() }
     # A first installation is followed by the speed test, once: what NR does here at its best. The
     # timer starts it after the settings the installation reloads, so its words are the last.
     if($Job.Action -eq 'install' -and $value -and $value.ok -and $value.speed_test_due) { $script:SpeedTestDue=$true }
+}
+# The games on this PC (`windows_wizard.py games`, game_library.py): a job of its own beside the
+# window's actions, so the window stays usable while it looks; read from a cache after the first time.
+$script:GamesJob=$null
+$script:InstallAfterCheck=$false
+$script:InstallDue=$false
+$script:GamesDue=$false
+$script:GameResult=$null
+$script:GameItems=@()
+$script:SelectedGame=$null
+$script:LoadingGames=$false
+$script:FillingGame=$false
+$script:GameMode='library'
+$script:LibraryKey='Library.loading'
+$script:LibraryValues=@()
+$script:IconCache=@{}
+$script:ApiChips=@{vk='Vulkan';dx12='DX12';dx11='DX11';dx10='DX10';dx9='DX9';dx8='DX8';gl='OpenGL';cl='OpenCL'}
+$script:ApiNames=@{vk='Vulkan';dx12='DirectX 12';dx11='DirectX 11';dx10='DirectX 10';dx9='DirectX 9';dx8='DirectX 8';gl='OpenGL';cl='OpenCL'}
+$script:UpscalerChips=@{xess='XeSS';fsr31='FSR 3.1';fsr2='FSR 2';dlss='DLSS'}
+$script:SourceNames=[ordered]@{steam='Steam';epic='Epic';gog='GOG';xbox='Xbox';ubisoft='Ubisoft';ea='EA';battlenet='Battle.net'}
+function Set-LibraryNote([string]$Key,[object[]]$Values=@()) {
+    $script:LibraryKey=$Key; $script:LibraryValues=$Values
+    $script:Ui.LibraryNote.Text=[string]::Format((T $Key),$Values)
+}
+function Start-Games([bool]$Refresh=$false) {
+    if($script:GamesJob) { return }
+    $python=$script:Ui.PythonPath.Text.Trim()
+    if(-not $python) { $python=$script:BootPython }
+    if(-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { Set-LibraryNote 'Library.python'; return }
+    try {
+        [IO.Directory]::CreateDirectory($script:Work) | Out-Null
+        $id=[Guid]::NewGuid().ToString('N')
+        $job=[pscustomobject]@{Output=(Join-Path $script:Work ('games-'+$id+'.json')); Request=(Join-Path $script:Work ('games-request-'+$id+'.json'))
+            Stdout=(Join-Path $script:Work ('games-'+$id+'.stdout.log')); Stderr=(Join-Path $script:Work ('games-'+$id+'.stderr.log')); Process=$null}
+        Write-Json $job.Request @{refresh=$Refresh}
+        $arguments=@($script:Bridge,'games','--root',$script:Root,'--output',$job.Output,'--input',$job.Request)
+        $job.Process=Start-Process -FilePath $python -ArgumentList (($arguments | ForEach-Object { Quote-Argument $_ }) -join ' ') -WorkingDirectory $script:Root -WindowStyle Hidden -RedirectStandardOutput $job.Stdout -RedirectStandardError $job.Stderr -PassThru
+        $null=$job.Process.Handle
+        $script:GamesJob=$job
+        $script:Ui.RefreshGames.IsEnabled=$false
+        Set-LibraryNote 'Library.loading'
+    } catch { Set-LibraryNote 'Library.failed' @($_.Exception.Message) }
+}
+function Finish-Games($Job) {
+    $Job.Process.WaitForExit()
+    $value=$null
+    try { $value=Read-Json $Job.Output } catch { $value=$null }
+    $failure=$(if($value -and $value.error){[string]$value.error}elseif(Test-Path -LiteralPath $Job.Stderr){([IO.File]::ReadAllText($Job.Stderr).Trim() -split "`n")[-1]}else{''})
+    foreach($path in @($Job.Output,$Job.Request,$Job.Stdout,$Job.Stderr)) { if(Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue } }
+    $script:GamesJob=$null
+    $script:Ui.RefreshGames.IsEnabled=-not $script:Busy
+    if($value -and $value.ok) { $script:GameResult=$value; Show-Games }
+    else { Set-LibraryNote 'Library.failed' @($(if($failure){$failure}else{T 'ResultMissing'})) }
+}
+function New-Chip([string]$Text,[string]$Kind,$Tip=$null) { [pscustomobject]@{Text=$Text; Kind=$Kind; Tip=$Tip} }
+function Get-ApiIndex([string]$Api) { switch($Api) { 'dxvk' {1} 'd3d12' {2} default {0} } }
+function Get-ApiChoice { switch($script:Ui.Api.SelectedIndex) { 1 {'dxvk'} 2 {'d3d12'} default {'vulkan'} } }
+# The API label a way of NR's goes through: DirectX 12's, the older Direct3D DXVK takes, Vulkan's.
+function Get-WayApi($Way) { switch([string]$Way.api) { 'd3d12' {'dx12'} 'vulkan' {'vk'} default {[string]$Way.via} } }
+function Format-Way($Game,$Way) {
+    $text=switch([string]$Way.api) {
+        'd3d12' { T ('Way.d3d12.'+$(if([string]$Way.via -in @('xess','fsr31','optiscaler')){[string]$Way.via}else{'xess'})) }
+        'dxvk' { [string]::Format((T 'Way.dxvk'),$script:ApiNames[[string]$Way.via]) }
+        default { T 'Way.vulkan' }
+    }
+    # Another build of the game than the one its launcher starts: DOOMx64vk.exe, MK11_DX12.exe.
+    if([string]$Way.exe -and [string]$Game.exe -and [string]$Way.exe -ne [string]$Game.exe) { $text+=' · '+[IO.Path]::GetFileName([string]$Way.exe) }
+    return $text
+}
+function Get-GameIcon($Game) {
+    $key=[string]$Game.icon+'|'+[string]$Game.exe
+    if($script:IconCache.ContainsKey($key)) { return $script:IconCache[$key] }
+    $image=$null
+    try {
+        if([string]$Game.icon -and (Test-Path -LiteralPath ([string]$Game.icon) -PathType Leaf)) {
+            # Steam's and the Xbox app's own pictures, read once and let go of.
+            $bitmap=[Windows.Media.Imaging.BitmapImage]::new()
+            $bitmap.BeginInit(); $bitmap.CacheOption=[Windows.Media.Imaging.BitmapCacheOption]::OnLoad; $bitmap.DecodePixelWidth=64
+            $bitmap.UriSource=[Uri]::new([string]$Game.icon); $bitmap.EndInit(); $bitmap.Freeze(); $image=$bitmap
+        } elseif([string]$Game.exe -and -not $Game.protected -and (Test-Path -LiteralPath ([string]$Game.exe) -PathType Leaf)) {
+            # The icon in the game's executable, as Explorer shows it.
+            $icon=[Drawing.Icon]::ExtractAssociatedIcon([string]$Game.exe)
+            if($icon) {
+                try { $image=[Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle,[Windows.Int32Rect]::Empty,[Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions()); $image.Freeze() }
+                finally { $icon.Dispose() }
+            }
+        }
+    } catch { $image=$null }
+    $script:IconCache[$key]=$image
+    return $image
+}
+# The release NR in a game came from, as the label and the notes name it.
+function Get-NrVersion($Game) { $(if([string]$Game.nr_version){[string]$Game.nr_version}else{T 'Old.unknown'}) }
+# Install NR is Update NR for a game whose NR came from another release.
+function Update-InstallButton {
+    $script:Ui.Install.Content=T $(if($script:SelectedGame -and $script:SelectedGame.nr_update){'UpdateNr'}else{'Install'})
+}
+function New-GameItem($Game) {
+    $ways=@($Game.ways | Where-Object { $_ })
+    $first=$(if($ways.Count){$ways[0]}else{$null})
+    $wayApi=$(if($first){Get-WayApi $first}else{''})
+    $chips=[Collections.Generic.List[object]]::new()
+    foreach($api in @($Game.apis | Where-Object { $_ })) {
+        if($script:ApiChips.ContainsKey([string]$api)) { $chips.Add((New-Chip $script:ApiChips[[string]$api] $(if([string]$api -eq $wayApi){'way'}else{'api'}))) }
+    }
+    foreach($name in @($Game.upscalers | Where-Object { $_ })) {
+        if($script:UpscalerChips.ContainsKey([string]$name)) { $chips.Add((New-Chip $script:UpscalerChips[[string]$name] 'upscaler')) }
+    }
+    if($Game.optiscaler) { $chips.Add((New-Chip 'OptiScaler' 'upscaler')) }
+    if($Game.nr_update) { $chips.Add((New-Chip (T 'Badge.update') 'warn' ([string]::Format((T 'Tip.update'),(Get-NrVersion $Game))))) }
+    elseif($Game.installed) { $chips.Add((New-Chip (T 'Badge.installed') 'good')) }
+    if(@($Game.anticheat | Where-Object { $_ }).Count) { $chips.Add((New-Chip (T 'Badge.anticheat') 'warn' (T 'AnticheatTip'))) }
+    $reason='Reason.'+[string]$Game.reason
+    if(-not $script:Strings[$script:Language].ContainsKey($reason)) { $reason='Reason.unknown' }
+    $name=[string]$Game.name
+    return [pscustomobject]@{Name=$name; Initial=$(if($name){$name.Substring(0,1).ToUpperInvariant()}else{'?'}); Icon=(Get-GameIcon $Game)
+        Badges=$chips.ToArray(); Note=$(if($first){Format-Way $Game $first}else{T $reason}); NoteKind=$(if($first){'way'}else{'bad'})
+        SourceText=$(if($script:SourceNames.Contains([string]$Game.source)){$script:SourceNames[[string]$Game.source]}else{T 'Source.other'})
+        Source=[string]$Game.source; Ready=[bool]$first; Game=$Game; Tip=$(if([string]$Game.exe){[string]$Game.exe}else{[string]$Game.folder})}
+}
+# Whether `Path` is one of the executables a game's entry names.
+function Test-GameExe($Game,[string]$Path) {
+    if(-not $Path -or -not $Game) { return $false }
+    foreach($exe in @([string]$Game.exe) + @($Game.ways | Where-Object { $_ } | ForEach-Object { [string]$_.exe })) {
+        if($exe -and [string]::Equals($exe,$Path,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+function Test-GameVisible($Item) {
+    $text=$script:Ui.GameSearch.Text.Trim()
+    if($text -and $Item.Name.IndexOf($text,[StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    $source=$(if($script:Ui.GameSource.SelectedItem){[string]$script:Ui.GameSource.SelectedItem.Tag}else{''})
+    if($source -and $Item.Source -ne $source) { return $false }
+    if($script:Ui.OnlyNr.IsChecked -and -not $Item.Ready) { return $false }
+    return $true
+}
+function Update-GameView {
+    if($script:Ui.GameList.ItemsSource) { [Windows.Data.CollectionViewSource]::GetDefaultView($script:Ui.GameList.ItemsSource).Refresh() }
+}
+function Update-SourceChoices {
+    $wanted=$(if($script:Ui.GameSource.SelectedItem){[string]$script:Ui.GameSource.SelectedItem.Tag}else{''})
+    $games=@($script:GameItems)
+    $script:LoadingGames=$true
+    try {
+        $script:Ui.GameSource.Items.Clear()
+        $all=[Windows.Controls.ComboBoxItem]::new(); $all.Content=(T 'SourceAll')+' ('+$games.Count+')'; $all.Tag=''
+        $null=$script:Ui.GameSource.Items.Add($all)
+        $chosen=$all
+        foreach($source in @($script:SourceNames.Keys) + @('other')) {
+            $count=@($games | Where-Object { $_.Source -eq $source }).Count
+            if(-not $count) { continue }
+            $item=[Windows.Controls.ComboBoxItem]::new(); $item.Tag=$source
+            $item.Content=$(if($source -eq 'other'){T 'Source.other'}else{$script:SourceNames[$source]})+' ('+$count+')'
+            $null=$script:Ui.GameSource.Items.Add($item)
+            if($source -eq $wanted) { $chosen=$item }
+        }
+        $script:Ui.GameSource.SelectedItem=$chosen
+    } finally { $script:LoadingGames=$false }
+}
+function Show-Games {
+    if(-not $script:GameResult) { return }
+    $script:GameItems=@(@($script:GameResult.games | Where-Object { $_ }) | ForEach-Object { New-GameItem $_ })
+    $script:LoadingGames=$true
+    try {
+        $script:Ui.GameList.ItemsSource=$script:GameItems
+        [Windows.Data.CollectionViewSource]::GetDefaultView($script:Ui.GameList.ItemsSource).Filter=[Predicate[object]]{ param($item) Test-GameVisible $item }
+    } finally { $script:LoadingGames=$false }
+    Update-SourceChoices
+    Update-GameView
+    # The game the window already names, as the profile or a choice left it.
+    $match=$null
+    $path=$script:Ui.GamePath.Text.Trim()
+    foreach($item in $script:GameItems) { if(Test-GameExe $item.Game $path) { $match=$item; break } }
+    $script:LoadingGames=$true
+    try { $script:Ui.GameList.SelectedItem=$match } finally { $script:LoadingGames=$false }
+    $script:SelectedGame=$(if($match){$match.Game}else{$null})
+    if($match) { $script:Ui.GameList.ScrollIntoView($match) }
+    Update-ApiNote
+    Update-InstallButton
+    $ready=@($script:GameItems | Where-Object { $_.Ready }).Count
+    if($script:GameItems.Count) { Set-LibraryNote 'Library.found' @($script:GameItems.Count,$ready) } else { Set-LibraryNote 'Library.none' }
+}
+# A game chosen in the list names its executable and its API, the first of NR's ways into it.
+function Select-LibraryGame($Item) {
+    $game=$Item.Game
+    $script:SelectedGame=$game
+    $ways=@($game.ways | Where-Object { $_ })
+    # A game with NR in it keeps the executable and the API NR was installed for: another would be
+    # refused until Remove NR.
+    $way=$null
+    if($game.installed -and [string]$game.nr_api) { $way=@($ways | Where-Object { [string]$_.api -eq [string]$game.nr_api }) | Select-Object -First 1 }
+    if(-not $way -and $ways.Count) { $way=$ways[0] }
+    $exe=$(if($game.installed -and [string]$game.nr_exe -and (Test-GameExe $game ([string]$game.nr_exe))){[string]$game.nr_exe}elseif($way){[string]$way.exe}else{[string]$game.exe})
+    $script:FillingGame=$true
+    try {
+        if($exe) { $script:Ui.GamePath.Text=$exe }
+        if($way) { $script:Ui.Api.SelectedIndex=Get-ApiIndex ([string]$way.api) }
+        elseif($game.installed -and [string]$game.nr_api) { $script:Ui.Api.SelectedIndex=Get-ApiIndex ([string]$game.nr_api) }
+    } finally { $script:FillingGame=$false }
+    Update-ApiNote
+    Update-InstallButton
+}
+# Another API chosen for the game in the list: that way's executable (DOOM's Vulkan one, say).
+function Follow-ApiChoice {
+    $game=$script:SelectedGame
+    if(-not $game) { return }
+    $way=@($game.ways | Where-Object { $_ -and [string]$_.api -eq (Get-ApiChoice) }) | Select-Object -First 1
+    if($way) {
+        $script:FillingGame=$true
+        try { $script:Ui.GamePath.Text=[string]$way.exe } finally { $script:FillingGame=$false }
+    }
+    Update-ApiNote
+}
+# What the game must do for the API chosen: turn its upscaler on, or run on that API.
+function Update-ApiNote {
+    $note=''
+    $game=$script:SelectedGame
+    if($game) {
+        $api=Get-ApiChoice
+        $way=@($game.ways | Where-Object { $_ -and [string]$_.api -eq $api }) | Select-Object -First 1
+        $several=@($game.apis | Where-Object { $_ -and [string]$_ -ne 'cl' }).Count -gt 1
+        if(-not $way) { $note=T 'ApiNote.none' }
+        elseif($api -eq 'd3d12') { $note=T ('ApiNote.d3d12.'+$(if([string]$way.via -in @('xess','fsr31','optiscaler')){[string]$way.via}else{'xess'})) }
+        elseif($several -and $api -eq 'dxvk') { $note=[string]::Format((T 'ApiNote.dxvk'),$script:ApiNames[[string]$way.via]) }
+        elseif($several) { $note=T 'ApiNote.vulkan' }
+        if($game.protected) { $note=($note+' '+(T 'ApiNote.protected')).Trim() }
+        if($game.nr_update) { $note=($note+' '+[string]::Format((T 'ApiNote.update'),(Get-NrVersion $game))).Trim() }
+        if(@($game.anticheat | Where-Object { $_ }).Count) { $note=($note+' '+(T 'AnticheatTip')).Trim() }
+    }
+    $script:Ui.ApiNote.Text=$note
+    $script:Ui.ApiNote.Visibility=$(if($note){'Visible'}else{'Collapsed'})
+}
+function Set-GameMode([string]$Mode) {
+    $script:GameMode=$Mode
+    $script:Ui.LibraryPanel.Visibility=$(if($Mode -eq 'library'){'Visible'}else{'Collapsed'})
+    if($Mode -eq 'library' -and $script:Ready -and -not $script:GameResult -and -not $script:GamesJob) { Start-Games $false }
+}
+# The texts of the list in the window's language.
+function Update-GameLanguage {
+    $script:Ui.SearchHint.Visibility=$(if($script:Ui.GameSearch.Text){'Collapsed'}else{'Visible'})
+    if($script:GameResult) { Show-Games } else { Set-LibraryNote $script:LibraryKey $script:LibraryValues }
+    Update-ApiNote
+    Update-InstallButton
+}
+# What Install NR is about to do, from the check run before it: the game, NR's way in, where its
+# files go, which of the game's it sets aside, and every warning.
+function Format-InstallConfirmation($Value) {
+    $plan=$Value.plan
+    $game=$script:SelectedGame
+    $name=$(if($game){[string]$game.name}else{[IO.Path]::GetFileName($script:Ui.GamePath.Text.Trim())})
+    $lines=[Collections.Generic.List[string]]::new()
+    $lines.Add([string]::Format((T $(if($plan -and $plan.update){'Confirm.update'}else{'Confirm.install'})),$name))
+    $lines.Add('')
+    $way=$null
+    if($game) { $way=@($game.ways | Where-Object { $_ -and [string]$_.api -eq (Get-ApiChoice) }) | Select-Object -First 1 }
+    $lines.Add([string]::Format((T 'Confirm.way'),$(if($way){(Format-Way $game $way) -replace '^NR\s*[:：]\s*',''}else{[string]$script:Ui.Api.SelectedItem.Content})))
+    if($plan -and [string]$plan.destination) { $lines.Add([string]::Format((T 'Confirm.folder'),[string]$plan.destination)) }
+    $aside=@($(if($plan){$plan.aside}) | Where-Object { $_ })
+    $lines.Add($(if($aside.Count){[string]::Format((T 'Confirm.aside'),($aside -join ', '))}else{T 'Confirm.nothing'}))
+    foreach($note in @(Format-Warnings $Value)) { if($note) { $lines.Add('• '+$note) } }
+    return ($lines -join "`n")
+}
+function Confirm-Install($Value) {
+    $title=T $(if($Value.plan -and $Value.plan.update){'UpdateNr'}else{'Install'})
+    return [Windows.MessageBox]::Show($script:Window,(Format-InstallConfirmation $Value),$title,'OKCancel','Question') -eq 'OK'
 }
 function Pick-File([string]$Title,[string]$Filter,$Control) {
     $dialog=[Microsoft.Win32.OpenFileDialog]::new(); $dialog.Title=$Title; $dialog.Filter=$Filter
@@ -1665,7 +2171,7 @@ function Set-UpdateText([string]$Key,[object[]]$Values=@()) {
 function Save-UiPrefs {
     try {
         [IO.Directory]::CreateDirectory($script:Work) | Out-Null
-        Write-Json $script:UiPrefs @{theme=$script:Theme; update_check=[bool]$script:Ui.UpdateAtStart.IsChecked}
+        Write-Json $script:UiPrefs @{theme=$script:Theme; update_check=[bool]$script:Ui.UpdateAtStart.IsChecked; game_mode=$script:GameMode}
     } catch { }
 }
 function Show-UpdateBanner {
@@ -1734,6 +2240,7 @@ $script:UpdateTask=$null; $script:UpdateClient=$null
 try { $prefs=Read-Json $script:UiPrefs } catch { $prefs=$null }
 $script:Ui.UpdateAtStart.IsChecked=-not ($prefs -and $prefs.update_check -eq $false)
 Set-Theme $(if($prefs -and $prefs.theme -in @('light','dark')){[string]$prefs.theme}else{Get-SystemTheme})
+if($prefs -and $prefs.game_mode -eq 'manual') { $script:Ui.ManualMode.IsChecked=$true; Set-GameMode 'manual' }
 Set-Language $script:Language
 if($SelfTest) {
     if($ControlSchema) {
@@ -1942,6 +2449,97 @@ if($SelfTest) {
     Show-AboutVersion
     if($script:Ui.AboutVersion.Text -notmatch '0\.0\.2' -or $script:Ui.AboutVersion.Text -notmatch '0123456') { throw 'About does not show the version and build' }
     $script:ReleaseInfo=$kept
+    # The list of games, from a result as game_library.py gives one: a row for each game with its
+    # labels, NR's way first, and a choice that fills in the executable and the API.
+    Set-Language 'en'
+    $way={ param($Api,$Exe,$Via) [pscustomobject]@{api=$Api; exe=$Exe; via=$Via} }
+    $hogwartsExe='C:\G\HL\Phoenix\Binaries\Win64\HogwartsLegacy.exe'
+    $script:GameResult=[pscustomobject]@{ok=$true; games=@(
+        [pscustomobject]@{name='Hogwarts Legacy'; source='epic'; folder='C:\G\HL'; exe=$hogwartsExe; icon=''; arch='x64'; engine='unreal'
+            apis=@('dx12','dx11'); upscalers=@('xess','fsr31'); optiscaler=$false; anticheat=@(); installed=$true; protected=$false; reason=''
+            ways=@((& $way 'd3d12' $hogwartsExe 'xess'),(& $way 'dxvk' $hogwartsExe 'dx11'))},
+        [pscustomobject]@{name='DOOM'; source='steam'; folder='C:\G\DOOM'; exe='C:\G\DOOM\DOOMx64.exe'; icon=''; arch='x64'; engine=''
+            apis=@('vk','gl'); upscalers=@(); optiscaler=$false; anticheat=@(); installed=$false; protected=$false; reason=''
+            ways=@(,(& $way 'vulkan' 'C:\G\DOOM\DOOMx64vk.exe' 'vk'))},
+        [pscustomobject]@{name='Geometry Dash'; source='steam'; folder='C:\G\GD'; exe='C:\G\GD\GeometryDash.exe'; icon=''; arch='x64'; engine=''
+            apis=@('gl'); upscalers=@(); optiscaler=$false; anticheat=@('eac'); installed=$false; protected=$false; reason='opengl'; ways=@()})}
+    $script:Ui.GamePath.Text=''
+    Show-Games
+    if($script:Ui.GameList.Items.Count -ne 3 -or $script:Ui.LibraryNote.Text -ne [string]::Format((T 'Library.found'),3,2)) { throw 'The games were not listed' }
+    $labels=@($script:GameItems[0].Badges | ForEach-Object { $_.Text+':'+$_.Kind }) -join ','
+    if($labels -ne ('DX12:way,DX11:api,XeSS:upscaler,FSR 3.1:upscaler,'+(T 'Badge.installed')+':good')) { throw "Hogwarts' labels: $labels" }
+    if($script:GameItems[2].NoteKind -ne 'bad' -or $script:GameItems[2].Note -ne (T 'Reason.opengl') -or
+       @($script:GameItems[2].Badges | Where-Object { $_.Kind -eq 'warn' }).Count -ne 1) { throw 'An OpenGL game with anti-cheat was not said' }
+    if($script:GameItems[1].Note -ne ((T 'Way.vulkan')+' · DOOMx64vk.exe')) { throw "DOOM's Vulkan build was not named: $($script:GameItems[1].Note)" }
+    Select-LibraryGame $script:GameItems[1]
+    if($script:Ui.GamePath.Text -ne 'C:\G\DOOM\DOOMx64vk.exe' -or $script:Ui.Api.SelectedIndex -ne 0) { throw "Choosing DOOM did not fill in its Vulkan build" }
+    Select-LibraryGame $script:GameItems[0]
+    if($script:Ui.GamePath.Text -ne $hogwartsExe -or $script:Ui.Api.SelectedIndex -ne 2 -or $script:Ui.ApiNote.Text -ne (T 'ApiNote.d3d12.xess')) { throw 'Choosing Hogwarts did not fill in DirectX 12' }
+    $script:FillingGame=$true; $script:Ui.Api.SelectedIndex=1; $script:FillingGame=$false; Follow-ApiChoice
+    if($script:Ui.GamePath.Text -ne $hogwartsExe -or $script:Ui.ApiNote.Text -ne [string]::Format((T 'ApiNote.dxvk'),'DirectX 11')) { throw 'DXVK for a game with DirectX 12 was not explained' }
+    $script:Ui.GameSearch.Text='doom'; Update-GameView
+    if($script:Ui.GameList.Items.Count -ne 1) { throw 'The search did not filter the games' }
+    $script:Ui.GameSearch.Text=''; $script:Ui.OnlyNr.IsChecked=$true; Update-GameView
+    if($script:Ui.GameList.Items.Count -ne 2) { throw 'Only games NR runs in did not hide the OpenGL game' }
+    $script:Ui.OnlyNr.IsChecked=$false
+    if($script:Ui.GameSource.Items.Count -ne 3) { throw 'The launchers were not offered with their counts' }
+    $script:Ui.GameSource.SelectedItem=@($script:Ui.GameSource.Items | Where-Object { [string]$_.Tag -eq 'steam' })[0]; Update-GameView
+    if($script:Ui.GameList.Items.Count -ne 2) { throw 'The launcher filter did not filter the games' }
+    foreach($language in $languages) {
+        Set-Language $language
+        if(@($script:GameItems).Count -ne 3 -or $script:GameItems[2].Note -ne (T 'Reason.opengl') -or [string]$script:Ui.GameSource.SelectedItem.Tag -ne 'steam') { throw "The list was not kept in $language" }
+    }
+    $script:GameResult.games+=[pscustomobject]@{name='Mortal Kombat Komplete'; source='other'; folder='C:\G\MKKE'; exe='C:\G\MKKE\MKKE.exe'; icon=''; arch='x86'
+        engine=''; apis=@('dx12','dx9'); upscalers=@('xess'); optiscaler=$false; anticheat=@(); installed=$true; nr_update=$true; nr_version='0.0.1'; nr_api='dxvk'
+        nr_exe='C:\G\MKKE\MKKE.exe'; protected=$false; reason=''; ways=@((& $way 'd3d12' 'C:\G\MKKE\MKKE_DX12.exe' 'xess'),(& $way 'dxvk' 'C:\G\MKKE\MKKE.exe' 'dx9'))}
+    Show-Games
+    $old=@($script:GameItems | Where-Object { $_.Name -eq 'Mortal Kombat Komplete' })[0]
+    $chip=@($old.Badges | Where-Object { $_.Kind -eq 'warn' })[0]
+    if($chip.Text -ne (T 'Badge.update') -or $chip.Tip -ne [string]::Format((T 'Tip.update'),'0.0.1')) { throw 'NR from an older release was not labelled' }
+    Select-LibraryGame $old
+    if($script:Ui.Install.Content -ne (T 'UpdateNr') -or $script:Ui.GamePath.Text -ne 'C:\G\MKKE\MKKE.exe' -or $script:Ui.Api.SelectedIndex -ne 1 -or
+       $script:Ui.ApiNote.Text -notlike ('*'+[string]::Format((T 'ApiNote.update'),'0.0.1'))) { throw 'Choosing a game with older NR did not offer Update NR' }
+    $confirmation=Format-InstallConfirmation ([pscustomobject]@{plan=[pscustomobject]@{destination='C:\G\MKKE\dlss-nr'; aside=@('d3d9.dll'); update=[pscustomobject]@{version='0.0.1'}}
+        warnings=@([pscustomobject]@{name='nr_update'; detail=''; values=@('0.0.1')},[pscustomobject]@{name='anticheat'; detail=''; values=@('EasyAntiCheat')})})
+    foreach($part in @([string]::Format((T 'Confirm.update'),'Mortal Kombat Komplete'),'C:\G\MKKE\dlss-nr','d3d9.dll',[string]::Format((T 'Warn.nr_update'),'0.0.1'),
+                       [string]::Format((T 'Warn.anticheat'),'EasyAntiCheat'),[string]::Format((T 'Way.dxvk'),'DirectX 9').Substring(4))) {
+        if(-not $confirmation.Contains($part)) { throw "The confirmation does not say: $part" }
+    }
+    Select-LibraryGame $script:GameItems[0]
+    if($script:Ui.Install.Content -ne (T 'Install')) { throw 'Install NR did not come back for a game without older NR' }
+    # Install NR runs the check first and installs only on the player's word, after saying what it
+    # will do; a failed check offers nothing, and a Python without its packages is Install NR's to
+    # prepare. The check's result is handed in as a finished job's.
+    $flow=Join-Path ([IO.Path]::GetTempPath()) ('nr-setup-selftest-'+[Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($flow) | Out-Null
+    try {
+        function Confirm-Install($Value) { $script:ConfirmSeen=$Value; return $script:ConfirmAnswer }
+        $finished=[Diagnostics.Process]::Start('cmd.exe','/c exit 0'); $finished.WaitForExit()
+        $job=[pscustomobject]@{Process=$finished; Action='check'; Output=(Join-Path $flow 'result.json'); Request=''; Stdout=''; Stderr=''; Started=[DateTime]::UtcNow}
+        $checked={ param($Failed) [ordered]@{ok=-not $Failed; action='check'; warnings=@(); plan=[ordered]@{destination='C:\G\dlss-nr'; aside=@(); update=$null}
+            checks=@([ordered]@{name='game_files'; ok=$true; detail=''}) + @($Failed | Where-Object { $_ } | ForEach-Object { [ordered]@{name=$_; ok=$false; detail='fixture'} })} }
+        foreach($case in @(@($null,$true,$true), @($null,$false,$false), @('game_folder_writable',$true,$false), @('python_packages',$true,$true))) {
+            Write-Json $job.Output (& $checked $case[0])
+            $script:ConfirmAnswer=$case[1]; $script:ConfirmSeen=$null; $script:InstallAfterCheck=$true; $script:InstallDue=$false; $script:Busy=$job
+            Finish-Bridge $job $false
+            if($script:InstallDue -ne $case[2] -or $script:InstallAfterCheck) { throw "Install NR after its check went wrong: failed $($case[0]), answer $($case[1])" }
+            if(($case[0] -eq 'game_folder_writable') -ne (-not $script:ConfirmSeen)) { throw 'A failed check offered to install, or a passed one asked nothing' }
+        }
+        # The last case's own words stay: the packages Install NR prepares.
+        if($script:ProgressKey -ne 'PackagesLater') { throw "The check's own result was not shown: $($script:ProgressKey)" }
+        $script:InstallDue=$false
+        Write-Json $job.Output ([ordered]@{ok=$true; action='install'; warnings=@(); profile=$null})
+        $job.Action='install'; $script:Busy=$job; $script:GamesDue=$false
+        Finish-Bridge $job $false
+        if(-not $script:GamesDue) { throw 'Install NR did not ask for the list of games again' }
+        $script:GamesDue=$false
+    } finally { Remove-Item -LiteralPath $flow -Recurse -Force -ErrorAction SilentlyContinue }
+    $script:Ui.GamePath.Text='C:\Other\game.exe'
+    $script:SelectedGame=$null; Show-Games
+    if($script:Ui.GameList.SelectedItem -or $script:Ui.ApiNote.Visibility -ne 'Collapsed' -or $script:Ui.Install.Content -ne (T 'Install')) { throw 'An executable from elsewhere still chose a listed game' }
+    $script:GameResult=$null; $script:GameItems=@(); $script:Ui.GameList.ItemsSource=$null; $script:Ui.GameSource.Items.Clear()
+    $script:Ui.GamePath.Text=''; $script:Ui.Api.SelectedIndex=0; Update-ApiNote
+    Set-Language $autoLanguage
     if((Test-Path -LiteralPath (Join-Path $script:Root 'nr-setup.ico')) -and -not $script:Window.Icon) { throw 'The release has an icon and the window does not show it' }
     Write-Output ('WPF layout loaded; '+$script:Ui.Count+' named controls; '+$script:KnobUi.Count+' live NR controls. '+($languages -join '/').ToUpper()+' coverage: '+$script:Strings.en.Count+' keys; automatic language: '+$autoLanguage+'.')
     exit 0
@@ -1952,12 +2550,29 @@ $script:Ui.Language.Add_SelectionChanged({
 
 $script:Ui.BrowseDll.Add_Click({ Pick-File (T 'PickDll') (T 'DllFilter') $script:Ui.DllPath })
 $script:Ui.BrowseGame.Add_Click({ Pick-File (T 'PickGame') (T 'GameFilter') $script:Ui.GamePath })
+$script:Ui.LibraryMode.Add_Checked({ Set-GameMode 'library'; Save-UiPrefs })
+$script:Ui.ManualMode.Add_Checked({ Set-GameMode 'manual'; Save-UiPrefs })
+$script:Ui.RefreshGames.Add_Click({ Start-Games $true })
+$script:Ui.GameList.Add_SelectionChanged({ if(-not $script:LoadingGames -and $script:Ui.GameList.SelectedItem) { Select-LibraryGame $script:Ui.GameList.SelectedItem } })
+$script:Ui.GameSearch.Add_TextChanged({ $script:Ui.SearchHint.Visibility=$(if($script:Ui.GameSearch.Text){'Collapsed'}else{'Visible'}); Update-GameView })
+$script:Ui.GameSource.Add_SelectionChanged({ if(-not $script:LoadingGames) { Update-GameView } })
+$script:Ui.OnlyNr.Add_Checked({ Update-GameView })
+$script:Ui.OnlyNr.Add_Unchecked({ Update-GameView })
+# An executable typed or browsed to is not the game chosen in the list any more.
+$script:Ui.GamePath.Add_TextChanged({
+    if($script:FillingGame -or -not $script:SelectedGame -or (Test-GameExe $script:SelectedGame $script:Ui.GamePath.Text.Trim())) { return }
+    $script:SelectedGame=$null
+    $script:LoadingGames=$true
+    try { $script:Ui.GameList.SelectedItem=$null } finally { $script:LoadingGames=$false }
+    Update-ApiNote
+    Update-InstallButton
+})
 $script:Ui.BrowsePython.Add_Click({ Pick-File (T 'PickPython') (T 'PythonFilter') $script:Ui.PythonPath })
 $script:Ui.GetPython.Add_Click({ Start-Process 'https://www.python.org/downloads/windows/' })
 $script:Ui.FindPython.Add_Click({ $script:BootPython=Find-BootPython; if($script:BootPython) { Start-Bridge 'discover' } else { Set-Progress 'PythonMissing' } })
 $script:Ui.Check.Add_Click({ Start-Bridge 'check' })
 $script:Ui.Dependencies.Add_Click({ Start-Bridge 'dependencies' })
-$script:Ui.Install.Add_Click({ Start-Bridge 'install' })
+$script:Ui.Install.Add_Click({ $script:InstallAfterCheck=$true; Start-Bridge 'check' })
 $script:Ui.Uninstall.Add_Click({
     if([Windows.MessageBox]::Show($script:Window,(T 'UninstallConfirm'),(T 'Uninstall'),'OKCancel','Question') -eq 'OK') { Start-Bridge 'uninstall' }
 })
@@ -1985,7 +2600,7 @@ $script:Ui.EditCache.Add_Checked({ Update-PacingState; Request-Pacing })
 $script:Ui.EditCache.Add_Unchecked({ Update-PacingState; Request-Pacing })
 $script:Ui.EditCacheFade.Add_Checked({ Request-Pacing })
 $script:Ui.EditCacheFade.Add_Unchecked({ Request-Pacing })
-$script:Ui.Api.Add_SelectionChanged({ Update-PacingState })
+$script:Ui.Api.Add_SelectionChanged({ Update-PacingState; if(-not $script:FillingGame) { Follow-ApiChoice } })
 $script:Ui.PresetChoice.Add_SelectionChanged({ Request-Pacing 'preset' })
 # The corner's frame graphs: a panel preference, so it goes to the settings file rather than to
 # the launch profile, and it is saved as soon as it is chosen - there is no "apply" for it, and a
@@ -2020,6 +2635,9 @@ $script:Timer.Add_Tick({
         if($script:UpdateTask -and $script:UpdateTask.IsCompleted) { Finish-UpdateCheck }
         if($script:Busy -and $script:Busy.Process.HasExited) { Finish-Bridge $script:Busy $false }
         if($script:StatusJob -and $script:StatusJob.Process.HasExited) { Finish-Bridge $script:StatusJob $true }
+        if($script:GamesJob -and $script:GamesJob.Process.HasExited) { Finish-Games $script:GamesJob }
+        if($script:GamesDue -and -not $script:GamesJob) { $script:GamesDue=$false; Start-Games $false }
+        if(-not $script:Busy -and $script:InstallDue) { $script:InstallDue=$false; Start-Bridge 'install' }
         if(-not $script:Busy -and $script:SettingsReload) { $script:SettingsReload=$false; Start-Bridge 'settings' }
         if(-not $script:Busy -and -not $script:SettingsReload -and $script:SpeedTestDue) { $script:SpeedTestDue=$false; Start-Bridge 'speedtest' }
         if(-not $script:Busy -and $script:PacingDue) { Request-Pacing $script:PacingDue }

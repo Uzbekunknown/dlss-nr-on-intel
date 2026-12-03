@@ -19,7 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIRS = ("layer", "ref", "gpu", "bench")
 WINDOWS_UI = ("NR-Setup.cmd", "windows-wizard.ps1")
-WINDOWS_TOOLS = ("windows_wizard.py", "windows_wizard_core.py", "windows_launch.py")
+WINDOWS_TOOLS = ("windows_wizard.py", "windows_wizard_core.py", "windows_launch.py", "game_library.py")
 # Preset B's weights out of a 310.9.16 or later DLL, beside A's (scripts/get_weights.py).
 UNPACK_PRESET = "src/tools/unpack_preset.py"
 PROXIES = ("nr_vulkan_proxy.dll", "nr_vulkan_proxy32.dll")

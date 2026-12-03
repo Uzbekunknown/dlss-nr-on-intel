@@ -130,6 +130,7 @@ CHECKS = [
     py("src/tools/test_windows_launch.py", kind="cpu"),
     py("src/tools/test_windows_controls.py", kind="cpu"),
     py("src/tools/test_windows_wizard_bridge.py", kind="cpu"),
+    py("src/tools/test_game_library.py", kind="cpu"),
     py("src/tools/test_nr_weights.py", kind="cpu"),
     py("src/tools/test_windows_setup.py", kind="alone"),   # runs the real installer on Windows
     py("src/bench/frame_profile.py", "--tables", kind="cpu"),

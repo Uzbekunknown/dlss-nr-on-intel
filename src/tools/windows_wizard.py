@@ -81,7 +81,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('discover', 'check', 'dependencies', 'install', 'uninstall',
         'launch', 'on', 'off', 'status', 'report', 'save', 'settings', 'settings-save', 'settings-reset',
-        'speedtest', 'pacing', 'preset'))
+        'speedtest', 'pacing', 'preset', 'games'))
     parser.add_argument('--root', type=Path, default=release_root())
     parser.add_argument('--input', type=Path)
     parser.add_argument('--output', type=Path, required=True)
@@ -98,6 +98,14 @@ def main() -> int:
             profile = core.load_profile(args.root)
             result = {'ok': True, 'candidates': core.discover_python(args.root),
                       'profile': profile.to_dict() if profile else None}
+        elif args.action == 'games':
+            # The games on this PC for the window's list; no profile is needed for it. A request
+            # may say {"refresh": true}, which reads every game's files again.
+            import game_library
+            values = json.loads(args.input.read_text(encoding='utf-8-sig')) if args.input else {}
+            if not isinstance(values, dict):
+                raise ValueError('The games request must be a JSON object.')
+            result = game_library.find_games(args.root, refresh=bool(values.get('refresh')), emit=emit)
         elif args.action in ('settings', 'settings-save', 'settings-reset'):
             # Runtime controls are root-scoped and available before installation.
             # Ignore any input launch profile or root: a slider cannot change the

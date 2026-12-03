@@ -739,6 +739,27 @@ def pe_architecture(path):
         return None
 
 
+def _opens(path):
+    """Whether a file can be opened for reading; a stand-in replaces this in the tests."""
+    try:
+        with Path(path).open("rb"):
+            return True
+    except OSError:
+        return False
+
+
+def game_architecture(path):
+    """The game's architecture as `pe_architecture` reads it, and x64 for a game the Xbox app or
+    the Microsoft Store keeps locked (#55): its executable cannot be opened at all, the
+    `MicrosoftGame.config` of a GDK game stands in a folder above it, and the GDK on PC is 64-bit
+    alone."""
+    arch = pe_architecture(path)
+    if arch is not None or not Path(path).is_file() or _opens(path):
+        return arch
+    parents = list(Path(path).parents)[:6]
+    return "x64" if any((folder / "MicrosoftGame.config").is_file() for folder in parents) else None
+
+
 def _pe_layout(read):
     """A PE file's data directory `index` as an address, or None, and a file offset for an address;
     None when it is not a PE file this reads. `read(offset, size)` reads the file."""
@@ -1079,7 +1100,7 @@ def _xess_check(profile, record=None):
     NR's libxess.dll must export every name the game's does, since the game may call any of them; a
     game's older XeSS exports fewer, and the ones it lacks answer XESS_RESULT_ERROR_NOT_IMPLEMENTED.
     With OptiScaler beside the game, the XeSS is the one OptiScaler loads (`optiscaler`)."""
-    if pe_architecture(profile.game_exe) != "x64":
+    if game_architecture(profile.game_exe) != "x64":
         return None, "DirectX 12 through XeSS is for 64-bit games"
     try:
         record = record or _game_record(installed_path(profile))
@@ -1143,7 +1164,7 @@ def _ffx_check(profile, record=None):
     of the game's DLL must be among them, as for XeSS. One without ffxDispatch is not the API. With
     OptiScaler set to a custom upscaler (`optiscaler`), the DLL is that upscaler's, which OptiScaler
     calls by the same names, and the same holds for it."""
-    if pe_architecture(profile.game_exe) != "x64":
+    if game_architecture(profile.game_exe) != "x64":
         return None, "DirectX 12 through FSR 3.1 is for 64-bit games"
     try:
         record = record or _game_record(installed_path(profile))
@@ -1223,7 +1244,7 @@ def _d3d12_target(profile, record=None):
     is set to a custom upscaler, that one, a FidelityFX DLL and so "fsr" here; else XeSS where the
     game has it or OptiScaler is beside it, else FSR 3.1; and a game whose XeSS NR cannot stand in
     front of gets FSR 3.1 where it can, XeSS's reason said."""
-    if pe_architecture(profile.game_exe) != "x64":
+    if game_architecture(profile.game_exe) != "x64":
         return None, "DirectX 12 through XeSS or FSR 3.1 is for 64-bit games"
     try:
         record = record or _game_record(installed_path(profile))
@@ -1417,7 +1438,24 @@ def _presets_ready(profile):
     return {name: _weights_state(profile, name)["ready"] for name in PRESETS}
 
 
-def _owned_installation(profile):
+def _installation_owner(path):
+    """The owner record of the installation in `path`, a game's dlss-nr folder: the release root
+    that made it and the executable it is for. None where there is none of this schema."""
+    try:
+        owner = _read_json(Path(path) / OWNER_NAME, limit=16 * 1024)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(owner, dict) or owner.get("schema_version") != SCHEMA_VERSION:
+        return None
+    return {key: value for key, value in owner.items() if isinstance(value, (str, int))}
+
+
+def _owned_installation(profile, adopt=False):
+    """Whether this release may change the game's installation: one it made, and with `adopt`, for
+    Install NR and Remove NR, one another release made for the same executable. A player's next
+    release goes into a folder of its own, and the old one is often deleted: without this the game
+    kept an installation whose daemon, weights and Python were gone, and no release could update it
+    or take it out. Turning NR on or off, and pacing, stay with the release that made it."""
     path = installed_path(profile)
     if not path.exists():
         return True, "New game-local installation"
@@ -1425,13 +1463,173 @@ def _owned_installation(profile):
         return False, "Installation directory cannot be a link or junction"
     if not path.is_dir():
         return False, "A file blocks the installation directory"
+    owner = _installation_owner(path)
+    if owner is not None and _canonical(owner.get("root", "")) == _canonical(profile.root):
+        return True, "Owned by this release"
+    if owner is not None and owner.get("game_exe"):
+        if _canonical(owner["game_exe"]) != _canonical(profile.game_exe):
+            return False, (f"NR in this folder is for {Path(owner['game_exe']).name}: choose that executable, "
+                           "or take NR out of it with Remove NR first")
+        if adopt:
+            return True, (f"Installed by another release, from {owner.get('root') or 'a folder not named'}: "
+                          "Install NR puts this release's files in")
+    return False, "Existing dlss-nr directory is not owned by this release"
+
+
+# What an installation's copy of the runtime leaves out, as `_copy_runtime` copies it.
+RUNTIME_IGNORE = ("__pycache__", "*.pyc", "*.safetensors", "nvngx_dlssnr.dll", ".git")
+
+
+def _runtime_sources(root, arch):
+    """What `_copy_runtime` copies from the release at `root` into a game's installation, by the
+    path there: the Python sources, the layer, the libraries and the shaders."""
+    root = Path(root)
+    ignored = shutil.ignore_patterns(*RUNTIME_IGNORE)
+    sources = {}
+
+    def walk(base, prefix):
+        for folder, names, files in os.walk(base):
+            skipped = ignored(folder, names + files)
+            names[:] = sorted(name for name in names if name not in skipped)
+            relative = Path(folder).relative_to(base)
+            for name in files:
+                if name not in skipped:
+                    sources[(Path(prefix) / relative / name).as_posix()] = Path(folder) / name
+
+    for name in SOURCE_DIRS:
+        walk(root / "src" / name, "src/" + name)
+    walk(root / "work" / "mlx-dlss", "work/mlx-dlss")
+    sources[LAYERS[arch]] = root / LAYERS[arch]
+    for name in (*LIBRARIES, *_shader_names(root)):
+        sources["work/" + name] = root / "work" / name
+    return sources
+
+
+def _hashed(path, hashes):
+    key = os.path.normcase(str(path))
+    if key not in hashes:
+        hashes[key] = _sha256(path)
+    return hashes[key]
+
+
+def _same_content(source, copy, hashes):
+    """Whether `copy` has `source`'s bytes: the size and time `shutil.copy2` keeps, else the hash."""
     try:
-        owner = _read_json(path / OWNER_NAME, limit=16 * 1024)
-        matches = owner.get("schema_version") == SCHEMA_VERSION and (
-            _canonical(owner.get("root", "")) == _canonical(profile.root))
-    except (OSError, ValueError, AttributeError):
-        matches = False
-    return matches, "Owned by this release" if matches else "Existing dlss-nr directory is not owned by this release"
+        first, second = os.stat(source), os.stat(copy)
+    except OSError:
+        return False
+    if first.st_size != second.st_size:
+        return False
+    return first.st_mtime_ns == second.st_mtime_ns or _hashed(source, hashes) == _hashed(copy, hashes)
+
+
+def _placed_release_file(root, arch, name, names):
+    """The release's file an installation placed beside the game as `name`; None for the game's own
+    copies it set aside and for NR's settings."""
+    lower = name.lower()
+    if lower == PROXY_NAME:
+        return Path(root) / PROXIES[arch]
+    if lower in DXVK_FILES:
+        return Path(root) / "dxvk" / DXVK_DIRS[arch] / lower
+    if name in _upscaler_names(names):
+        return Path(root) / (XESS_PROXY if lower == XESS_NAME else FFX_PROXY)
+    return None
+
+
+def _installed_api(names):
+    """The API an installation was made for, from the files it placed."""
+    placed = {name.lower() for name in names}
+    if _upscaler_names(names):
+        return "d3d12"
+    if placed & set(DXVK_FILES):
+        return "dxvk"
+    return "vulkan" if PROXY_NAME in placed else None
+
+
+def _release_version(root):
+    try:
+        value = _read_json(Path(root) / "release-metadata.json", limit=64 * 1024)
+    except (OSError, ValueError):
+        return None
+    return value.get("version") if isinstance(value, dict) and isinstance(value.get("version"), str) else None
+
+
+def installation_state(root, path, hashes=None):
+    """NR's installation in `path`, a game's dlss-nr folder, against the release at `root`: None
+    where there is none, else {"own", "release_root", "release_found", "version", "exe", "api",
+    "current", "changed"}. `current` when every file it copied and placed is this release's, byte
+    for byte, and the release that made it is still there; `changed` names the first that is not.
+    `hashes` keeps hashes across the games of one look."""
+    path, root = Path(path), Path(root)
+    owner = _installation_owner(path)
+    if owner is None:
+        return None
+    hashes = {} if hashes is None else hashes
+    try:
+        record = _game_record(path)
+    except (OSError, ValueError):
+        record = {"files": {}, "arch": None}
+    named = Path(owner["root"]) if owner.get("root") else None
+    found = named is not None and named.is_dir()
+    arch = record.get("arch") if record.get("arch") in LAYERS else \
+        "x86" if (path / LAYERS["x86"]).is_file() else "x64"
+    changed = []
+    if not found:
+        # Its daemon, weights and Python went with that folder.
+        changed.append(str(named) if named else OWNER_NAME)
+    else:
+        key = ("runtime", os.path.normcase(str(root)), arch)
+        if key not in hashes:
+            hashes[key] = _runtime_sources(root, arch)
+        # A file the release itself lacks is the runtime check's to say, not an update's.
+        changed += [relative for relative, source in hashes[key].items()
+                    if source.is_file() and not _same_content(source, path / relative, hashes)][:1]
+    if not changed:
+        names = list(record["files"])
+        for name, entry in record["files"].items():
+            source = _placed_release_file(root, arch, name, names)
+            if entry.get("placed") and source is not None and (
+                    not source.is_file() or entry.get("sha256") != _hashed(source, hashes)):
+                changed.append(name)
+                break
+    version = owner.get("version") or (_release_version(named) if found else None)
+    return {"own": named is not None and _canonical(named) == _canonical(root),
+            "release_root": str(named) if named else None, "release_found": found,
+            "version": version if isinstance(version, str) else None, "exe": owner.get("game_exe"),
+            "api": _installed_api(record["files"]), "current": not changed, "changed": changed}
+
+
+def _writable(folder):
+    """Whether setup can make and remove a file in `folder`: Windows' rights, not the read-only
+    flag `os.access` reads."""
+    try:
+        handle, name = tempfile.mkstemp(prefix=".nr-write-check-", dir=folder)
+    except OSError:
+        return False
+    os.close(handle)
+    try:
+        os.unlink(name)
+    except OSError:
+        pass
+    return True
+
+
+ANTICHEAT = {"easyanticheat": "eac", "start_protected_game.exe": "eac", "easyanticheat_x64.dll": "eac",
+             "easyanticheat_eos.dll": "eac", "battleye": "battleye", "beclient_x64.dll": "battleye",
+             "beclient.dll": "battleye"}
+
+
+def anticheat(game_exe):
+    """The anti-cheat a game ships, "eac" or "battleye", beside its executable or up to three folders
+    above it, where Unreal's games keep it."""
+    kinds = set()
+    for folder in [Path(game_exe).parent, *list(Path(game_exe).parent.parents)[:3]]:
+        try:
+            names = {entry.name.lower() for entry in os.scandir(folder)}
+        except OSError:
+            continue
+        kinds |= {kind for name, kind in ANTICHEAT.items() if name in names}
+    return sorted(kinds)
 
 
 VC_REDIST = "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist"
@@ -1551,7 +1749,7 @@ def validate(profile):
     check("python_packages", not info.get("package_errors") and all(
         name in info.get("packages", {}) for name in ("numpy", "safetensors")),
         info.get("package_errors") or info.get("packages") or "NumPy and safetensors are required")
-    arch = pe_architecture(profile.game_exe) if profile.game_exe.is_file() else None
+    arch = game_architecture(profile.game_exe) if profile.game_exe.is_file() else None
     check("game_architecture", arch in LAYERS,
           f"{profile.game_exe}: {arch or 'not a PE executable'}; 64-bit and 32-bit games are supported")
     layer = LAYERS.get(arch, LAYERS["x64"])
@@ -1603,8 +1801,14 @@ def validate(profile):
               + (f"; this one is {_file_version(profile.dll) or 'of unknown version'}" if dll_ok else ""))
     else:
         check("preset", profile.preset == "A", f"Preset {profile.preset}, the original network")
-    owns, detail = _owned_installation(profile)
+    owns, detail = _owned_installation(profile, adopt=True)
     check("installation_target", owns, detail)
+    state = installation_state(profile.root, installed_path(profile)) if owns else None
+    if state is not None and not state["current"]:
+        # Said before Install NR, which puts this release's files in.
+        named = state["version"] or (Path(state["release_root"]).name if state["release_root"] else "?")
+        warn("nr_update", f"NR in this game came from another release ({named}): Install NR puts this "
+             "release's files in", named)
     for name in ("windows-profile.json", "nr_settings.json", "nr_trigger"):
         path = profile.root / "work" / name
         check("state_path_" + name, not path.exists() or (path.is_file() and not path.is_symlink()), path)
@@ -1637,8 +1841,31 @@ def validate(profile):
             # NR gets frames only while OptiScaler upscales with it.
             warn("optiscaler_custom", f"OptiScaler's custom upscaler {target['custom']} in {target['folder']}: "
                  "NR runs after it while OptiScaler upscales with it", target["custom"], target["folder"])
-    files_ok, files_detail = _game_files_check(profile, arch)
+    files_ok, files_detail, aside = _game_files_plan(profile, arch)
     check("game_files", files_ok, files_detail)
+    # Where Install NR writes, before it writes: the game's folder, and for DirectX 12 the folder of
+    # the upscaler NR takes the place of. A game the Xbox app installed may not let it.
+    game_folder = profile.game_exe.parent
+    if game_folder.is_dir():
+        folders = [game_folder] + ([Path(target["folder"])] if target is not None else [])
+        refused = [str(folder) for folder in dict.fromkeys(folders) if folder.is_dir() and not _writable(folder)]
+        check("game_folder_writable", not refused, "Windows does not let setup write into " + ", ".join(refused)
+              if refused else "Setup can write beside the game")
+        if arch in LAYERS:
+            needed = sum(source.stat().st_size for source in _runtime_sources(profile.root, arch).values()
+                         if source.is_file()) + 64 * 1024 * 1024
+            try:
+                free = shutil.disk_usage(game_folder).free
+            except OSError:
+                free = None
+            check("game_disk_space", free is None or free >= needed,
+                  f"{needed // 2 ** 20} MB needed beside the game, "
+                  + (f"{free // 2 ** 20} MB free" if free is not None else "free space unknown"))
+    cheats = anticheat(profile.game_exe)
+    if cheats:
+        named = ", ".join({"eac": "EasyAntiCheat", "battleye": "BattlEye"}[kind] for kind in cheats)
+        warn("anticheat", f"The game carries {named}: in online play it may block NR or flag the account. "
+             "Play with NR offline", named)
     if profile.api == "vulkan" and arch in LAYERS:
         others = _vulkan_elsewhere(profile.game_exe)
         name = profile.game_exe.name
@@ -1659,9 +1886,14 @@ def validate(profile):
                  "Launch game: NR cannot reach a game that runs so. Start the game, and Steam or the "
                  "launcher that starts it, without administrator rights")
     ok = all(item["ok"] for item in checks)
+    # What Install NR would do, for the window to say before it does it.
+    plan = {"destination": str(installed_path(profile)), "aside": aside,
+            "update": None if state is None or state["current"] else {
+                "version": state["version"], "release_root": state["release_root"],
+                "release_found": state["release_found"]}}
     return {"ok": ok, "error": None if ok else "Preflight checks failed", "checks": checks,
             "warnings": warnings, "python_info": info, "weights": weights, "presets": _presets_ready(profile),
-            "runtime_dependencies": dependency}
+            "runtime_dependencies": dependency, "plan": plan}
 
 
 def ensure_dependencies(profile, emit=None):
@@ -1710,13 +1942,13 @@ def ensure_dependencies(profile, emit=None):
 
 
 def _copy_runtime(profile, stage, destination):
-    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.safetensors", "nvngx_dlssnr.dll", ".git")
+    ignore = shutil.ignore_patterns(*RUNTIME_IGNORE)
     for name in SOURCE_DIRS:
         shutil.copytree(profile.root / "src" / name, stage / "src" / name,
                         dirs_exist_ok=True, ignore=ignore)
     shutil.copytree(profile.root / "work/mlx-dlss", stage / "work/mlx-dlss",
                     dirs_exist_ok=True, ignore=ignore)
-    arch = pe_architecture(profile.game_exe)
+    arch = game_architecture(profile.game_exe)
     layer = LAYERS[arch]
     shutil.copy2(profile.root / layer, stage / layer)
     for name in (*LIBRARIES, *_shader_names(profile.root)):
@@ -1728,8 +1960,12 @@ def _copy_runtime(profile, stage, destination):
     manifest["layer"]["library_path"] = str(destination / layer)
     manifest["layer"]["library_arch"] = "64" if arch == "x64" else "32"
     _atomic_json(stage / "VkLayer_dlss_nr.json", manifest)
-    _atomic_json(stage / OWNER_NAME, {"schema_version": SCHEMA_VERSION, "root": str(profile.root),
-                                    "game_exe": str(profile.game_exe)})
+    # The release's version too, which the list of games shows once this folder is gone.
+    owner = {"schema_version": SCHEMA_VERSION, "root": str(profile.root), "game_exe": str(profile.game_exe)}
+    version = _release_version(profile.root)
+    if version:
+        owner["version"] = version
+    _atomic_json(stage / OWNER_NAME, owner)
 
 
 def _sha256(path):
@@ -1829,38 +2065,44 @@ def _game_target(profile, name, entry):
 
 
 def _game_files_check(profile, arch):
-    """Whether installing may touch the game's folder, and which of its files it would set aside."""
+    """Whether installing may touch the game's folder, its detail, and which of the game's files it
+    would set aside."""
+    ok, detail, _ = _game_files_plan(profile, arch)
+    return ok, detail
+
+
+def _game_files_plan(profile, arch):
     try:
         record = _game_record(installed_path(profile))
     except (OSError, ValueError) as error:
-        return False, str(error)
+        return False, str(error), []
     if arch not in LAYERS:
-        return True, "Nothing is put beside the game"
+        return True, "Nothing is put beside the game", []
     try:
         sources = _game_sources(profile, arch)
     except (OSError, ValueError) as error:
-        return False, str(error)
+        return False, str(error), []
     placed = [name for name, entry in record["files"].items() if entry.get("placed")]
     # An installation from before the proxy has fewer files placed, and gains it; one with
     # DXVK's files placed for DirectX cannot become a Vulkan one without Remove NR first.
     if placed and (not set(placed) <= set(sources) or record.get("arch") != arch):
-        return False, "Remove NR from this game before changing its graphics API, upscaler or executable"
+        return False, "Remove NR from this game before changing its graphics API, upscaler or executable", []
     aside = []
     upscalers = _upscaler_names(sources)
     for name, (source, folder) in sources.items():
         target = folder / name
         entry = record["files"].get(name, {})
         if target.is_symlink() or (target.exists() and not target.is_file()):
-            return False, f"{target} is not a regular file"
+            return False, f"{target} is not a regular file", []
         if name in upscalers and entry.get("placed") and target.is_file() \
                 and _sha256(target) != entry.get("sha256"):
             who = "The game has" if _custom_upscaler(folder) is None else "A new copy of the custom upscaler has"
-            return False, f"{who} replaced NR's {name}, in an update most likely: Remove NR, then Install NR again"
+            return False, f"{who} replaced NR's {name}, in an update most likely: Remove NR, then Install NR again", []
         if target.is_file() and not entry.get("placed") and source.is_file() \
                 and _sha256(target) != _sha256(source):
             aside.append(name)
     return True, ("Set aside, and put back by Remove NR: " + ", ".join(aside) if aside
-                  else "No file of the game's is replaced")
+                  else "No file of the game's is replaced"), aside
 
 
 def _place_game_files(profile, arch, folder):
@@ -2024,7 +2266,7 @@ def uninstall(profile, emit=None):
     destination = installed_path(profile)
     if not destination.exists():
         return {"ok": True, "error": None, "removed": False, "detail": "NR is not installed beside this game"}
-    owns, detail = _owned_installation(profile)
+    owns, detail = _owned_installation(profile, adopt=True)
     if not owns:
         return {"ok": False, "error": detail}
     # Launch options an earlier setup gave Steam would go on starting the game through a
@@ -2346,7 +2588,7 @@ def install(profile, emit=None):
         _copy_runtime(profile, stage, destination)
         if profile.api == "d3d12":
             _write_xess_settings(profile, stage, destination)
-        placed = _place_game_files(profile, pe_architecture(profile.game_exe), stage)
+        placed = _place_game_files(profile, game_architecture(profile.game_exe), stage)
         _write_proxy_environment(profile, stage, destination)
         # What the game's process writes into: DXVK's logs, and the proxy's launch record,
         # for which it makes no folder.
@@ -2355,7 +2597,7 @@ def install(profile, emit=None):
         allowed, detail = _install_process_guard(profile)
         if not allowed:
             raise ValueError(detail)
-        owns, detail = _owned_installation(profile)
+        owns, detail = _owned_installation(profile, adopt=True)
         if not owns:
             raise ValueError(detail)
         if destination.exists():

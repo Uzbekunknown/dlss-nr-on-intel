@@ -53,6 +53,10 @@ DELIBERATE = {
     # 2026-12-03 with that day's per-driver switches; its comments are the record of why each
     # path is on where it is, so they stay rather than being trimmed to fit (HANDOFF, 12-03).
     "src/gpu/libxmx.c",
+    # The setup window: its XAML, its texts in four languages and its self-test in one script on
+    # purpose, the one file NR-Setup.exe runs and a release ships beside it. It passed 200 KB on
+    # 2026-12-03 with the list of games, most of it the four languages' texts.
+    "dist-tools/windows-wizard.ps1",
 }
 # Before/after comparison frames, on the orphan `media` branch so the code history stays
 # text only. Each one is chosen by the owner, not by whoever builds the image — they are
