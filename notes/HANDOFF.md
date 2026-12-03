@@ -248,6 +248,54 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## The 12-03 paths on Mesa: the same bytes; the window gather's packed loads on by default there, the other three off (2026-12-04, Linux, branch `newnr`)
+
+The 12-03 entry's Next on Linux, at `7146411`. Arc 140V, Mesa 26.2.7, Linux 7.2.15, on AC.
+
+- **The same bytes with each forced on** (`XMX_STAGED_WINDOW_PACKED=1`, `XMX_VEC4_STORES=1`,
+  `XMX_STAGED_WIDE=1`, `NR_FUSE_BRANCHED_FFN=1`): the GPU checks (`run_tests.py --only gpu`) 41
+  of 41 with each, and `frame_replay.py`'s heads at the five fields of 12-03 the default's with
+  each and with all four. The first runs with constants 12 and 13 took a minute longer: Mesa
+  compiling their specialisations once (`test_staged_packed.py` 52 s, 9.3 s again from the cache).
+- **Each path taken**, by libxmx's own switches after a frame and the pipelines the driver built
+  (`XMX_PIPELINE_STATS`, B at 576x1024): constant 12 changes the window gather's QKV build (2872
+  -> 3035 instructions); 13 the staged epilogues (1428 -> 1513, 2255 -> 2340) and none of the
+  fused feed-forwards Mesa runs; `XMX_STAGED_WIDE` takes six staged shapes into
+  `gemm_staged_wide.spv`; `NR_FUSE_BRANCHED_FFN` builds the branched `ffn_fused` pass.
+- **Timed:** `frame_profile.py --warm 25 --runs 5`, the device's ms, every run its own process;
+  the five configurations of a field back to back in an order rotated each round, 6 rounds, 150
+  runs; the render GT at 1950 MHz while busy in all of them; quiet but for a background app at a
+  quarter of a core. The median of the change paired within a round, and the pairs faster:
+
+  | | B 1152x1920 | B 576x1024 | B 320x512 | A 576x1024 | A 320x512 |
+  | --- | --- | --- | --- | --- | --- |
+  | default, ms | 156.9-158.1 | 45.7-46.8 | 15.5-17.7 | 88.8-90.4 | 31.4-34.1 |
+  | packed loads | -1.7 %, 6 of 6 | -2.1 %, 6 of 6 | -1.2 %, 4 of 6 | -2.4 %, 6 of 6 | -3.1 %, 4 of 6 |
+  | 16-byte stores | +0.2 %, 3 of 6 | -0.2 %, 4 of 6 | +2.7 %, 2 of 6 | +0.5 %, 3 of 6 | -0.8 %, 4 of 6 |
+  | 128x64 build | +43.5 %, 0 of 6 | +36.5 %, 0 of 6 | +11.7 %, 1 of 6 | +36.3 %, 0 of 6 | +12.7 %, 0 of 6 |
+  | branched, one pass | +2.8 %, 0 of 6 | +6.7 %, 0 of 6 | +8.4 %, 0 of 6 | +8.2 %, 0 of 6 | +12.6 %, 0 of 6 |
+
+  - The packed loads take 3-4 % off the staged GEMMs, in 6 of 6 pairs at four fields (2.8 %, 4
+    of 6, at B 320x512, the noisiest field).
+  - The 128x64 build spills on Mesa: 97-123 spills and 152-249 fills in each of its six
+    pipelines, 8 KB of scratch, 391-410 live registers, where the 64x32 build has none and
+    235-254; the compiler's own cycle estimate 1.7-1.8x. The staged GEMMs take 17-96 % longer.
+  - The branched feed-forward in one pass, without the hand-offs Mesa refuses (12-01), is the
+    plain fused pass: it takes 1.8-3.2x the feed-forwards' time and gives back only 14-29 % of
+    the staged GEMMs', as on 11-04.
+- **So** (`1d0abd4`): the packed loads on for Mesa's ANV too; the 16-byte stores, the 128x64
+  build and the branched pass stay on Intel's Windows driver alone, libxmx's comments,
+  `xmxres.fuse_branched_ffn` and `docs/WINDOWS.md` saying why. Mesa takes no E4M3 weights, so
+  the 512-channel ones that follow the packed loads on Windows stay half here. With it: `make`
+  with no warning; the same 36 pipelines with the same instruction counts as the forced run; the
+  heads the same at the five fields; `make test` 72 of 72, `XMX_STAGING=1 make test-gpu` 41 of
+  41, CTest 71 of 71.
+- **Not run:** a game; the daemon's path (`gpu_frame_stages.py`); a B- or A-series card under
+  Mesa, which takes the packed loads by the same default.
+
+**Next on Linux:** nothing for this. **Next on Windows:** nothing: Intel's Windows driver's
+defaults are as they were.
+
 ## Linux at 0.0.8's code: the suite, CTest and the heads green on Mesa; one Linux-only failure in the list of games, fixed; 0.0.8 published as built (2026-12-04, Linux, branch `newnr`)
 
 The Next on Linux of the 0.0.8 entry below, at `newnr`'s head `89ebc47` (0.0.8's code,
