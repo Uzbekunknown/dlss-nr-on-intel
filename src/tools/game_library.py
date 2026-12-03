@@ -397,7 +397,9 @@ def gaming_root_folders(data):
 
 
 def microsoft_game(config):
-    """A GDK game's `MicrosoftGame.config`: {"name", "exe" (relative to Content), "icon"}, or None."""
+    """A GDK game's `MicrosoftGame.config`: {"name", "exe" (relative to Content), "icon"}, or None.
+    The config writes its paths with Windows' backslashes; they come back with "/", which Path
+    reads as a separator on Windows and, for the suite, on Linux too."""
     try:
         if Path(config).stat().st_size > 1024 * 1024:
             return None
@@ -417,9 +419,10 @@ def microsoft_game(config):
     name = (visuals.get("DefaultDisplayName", "") if visuals is not None else "").strip()
     icon = next((visuals.get(key) for key in ("Square44x44Logo", "Square150x150Logo", "StoreLogo")
                  if visuals is not None and visuals.get(key)), None)
+    exe = chosen.get("Name", "").strip() if chosen is not None else ""
     return {"name": "" if name.lower().startswith("ms-resource:") else name,
-            "exe": chosen.get("Name", "").strip() if chosen is not None else "",
-            "icon": icon}
+            "exe": exe.replace("\\", "/"),
+            "icon": icon.replace("\\", "/") if icon else icon}
 
 
 def xbox_games(registry, environment, roots=None):
