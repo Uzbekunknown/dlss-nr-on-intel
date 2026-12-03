@@ -192,8 +192,7 @@ under that date. A closed item is deleted; its entry keeps the story.
   own frame generation, and whether setup should offer the choice of upscaler where a game has
   both (archive, 11-12).
 - #49's DLL, 310.8.2.0 (a B580 in Tomb Raider 2013), is not in `TESTED_DLLS`, and its network is
-  not compared with 310.8.0.0's. Tomb Raider (2013) goes into the README's tested games at the
-  next release; its row is in the archive (11-21).
+  not compared with 310.8.0.0's.
 - The bottleneck's weights as E4M3 bytes and the weights by column, on by default on Intel's
   Windows driver: no desktop Arc card or B580 has run them (archive, 11-12).
 - The GPU's clock: Intel's Windows driver clocks the bench's GPU-only modes down in some periods
@@ -248,6 +247,47 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Release 0.0.8 checked on Windows at `192fdfa`; Update NR from 0.0.7 in a DirectX 12 game (2026-12-03, Windows, branch `newnr`)
+
+At the maintainers' word: 0.0.8 is `newnr` with the setup window's list of games, Install NR's
+check and Update NR (below), on the 12-03 kernels. Arc 140V, Intel 101.9150, Windows 11, on AC.
+Not published: Linux's `make test` comes first this time.
+
+- **The release commit** `192fdfa`: `VERSION` 0.0.8; the README says NR is checked against
+  NVIDIA's own DLL (phases 74-76), names #56 and Linux's #48 in the A-series row, installs with My
+  games and Update NR, and adds Tomb Raider (2013) from #49 with both networks and Mortal Kombat
+  Komplete Edition from 12-03; `docs/RELEASE-QUICKSTART.md` the same A-series sentence;
+  `docs/WINDOWS.md` `shrink` since 0.0.7.5.
+- **Checks at `192fdfa`**, from empty CMake folders: `build_win.bat` and `build_xess.bat` with no
+  warning; CTest 70 of 70 (`test_game_library` the new one); `test_nr_xess` and
+  `test_xess_panel` pass; the replays' heads edcbf478 (B 576x1024), df409ac4 (B 320x512) and
+  3e37b87c (A 320x512), bit-identical; `run_tests.py --only cpu,gpu` 65 of 69, the four Unix-only
+  as before (`test_settled`, `test_ui_mask`, `test_present.py --negative-control`,
+  `test_temporal`); publish_check, claims_check, build_check and knob_doc green, `--history` only
+  the two old HANDOFF blobs; `git diff --check` clean.
+- **The ZIP**, `dlss-nr-windows-0.0.8-x64.zip`: 47 760 356 B, SHA-256
+  `1d9b58cf63f414af17599c97c323401bcb38a371fa8711c8bebf4b5061037874`, 1375 files, metadata
+  0.0.8 / `192fdfa`, no weights and no NVIDIA file. Checked as a player gets it
+  (`rel007-zipcheck.ps1`): both networks out of the 310.9.16 DLL, 940 frames on the stand-in with
+  none refused, the speed test, Save report (21 checks, none failing), Remove NR leaving the
+  stand-in's folder as before, and the window's self-test (117 controls, 266 keys).
+- **Update NR in a DirectX 12 game.** Hogwarts Legacy upscaling with FSR 3 Quality, so through
+  NR's `amd_fidelityfx_dx12.dll` (ray tracing on, as the game was set). 0.0.7's checked release
+  installed NR there. 0.0.8's list then said "NR needs updating" (0.0.7, DirectX 12); its Check
+  passed with the `nr_update` warning and a plan naming 0.0.7's folder, no game file set aside
+  anew (AMD's DLL was aside already), the folder writable and 70 MB needed; Install NR and Enable
+  NR took the installation over, and the list said 0.0.8. The game, started through Epic (it
+  compiled its shaders first, after its update of the day), ran on 0.0.8 from its main menu into
+  a save: standing in a dormitory, 122-134 frames through NR in 5 s (25-27 a second) at 1920x1080
+  and render scale 0.4, network B at 768x448 in 21 ms, `shrink` on, 37-39 ms from a frame's copy
+  to its answer; 5236 frames in all, none declined, no error. WM_CLOSE closed it in 56 s, and
+  0.0.8's Remove NR left the executable's and XeSS's folders as they were before 0.0.7's install
+  (names, sizes, SHA-256). The game wrote its autosave and options, and turned its own
+  `NvidiaRayReconstruction` off in its settings; no crash report.
+
+**Next on Linux:** before 0.0.8 is published, `make test` in both memory modes and CTest at
+`newnr`'s head (the maintainers' order). **Next on Windows:** publishing, at the maintainers' word.
 
 ## Install NR checks the game first and says what it will do; NR from another release is labelled and updated (2026-12-03, Windows, branch `newnr`)
 
