@@ -176,6 +176,23 @@ def main():
         img16 = rt.buffer_from(rng.normal(0, 1.0, height * width * channels).astype(np.float16))
         w_scale = rt.buffer_from(rng.uniform(0.5, 4.0, heads).astype(np.float32))
         win_buffers.extend([img32, img16, w_scale])
+        if not rt.staged_window_packed:
+            # only the packed loads take an E4M3 B beside a gathered A: libxmx refuses the pair
+            q, k, v = (rt.buffer(win_rows * channels, np.float16) for _ in range(3))
+            win_buffers.extend([q, k, v])
+            rt.begin()
+            try:
+                rt.gemm_qkv(img32, weight_pairs[0][1], q, k, v, w_scale, win_rows, channels, heads,
+                            64, window=(height, width, (-4, -4)))
+            except RuntimeError as error:
+                assert "E4M3" in str(error), f"window gather: refused for another reason: {error}"
+                rt.lib.xmx_abort()
+            else:
+                rt.lib.xmx_abort()
+                raise AssertionError("an E4M3 B beside a window gather on the general loader "
+                                     "was not refused")
+            print("E4M3 B beside a window gather: refused with XMX_STAGED_WINDOW_PACKED off")
+            weight_pairs = []
         for b_half, b_byte in weight_pairs:
             for image_half, publish_image, img in ((False, False, img32),
                                                    (False, True, img32),

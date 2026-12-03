@@ -28,9 +28,14 @@ import nr_model  # noqa: E402
 import xmxres  # noqa: E402
 
 
-def _wide_e4m3(channels, *, transition=False):
+def _wide_e4m3(runtime, channels, *, transition=False):
+    """Whether a wide block's GEMM-only weights are kept as E4M3 bytes (`NR_WIDE_E4M3`: 0, all,
+    or the narrowest width, 512 by default). Only where the staged GEMM gathers its window rows
+    on its packed loads (`Runtime.staged_window_packed`), the one loader that reads an E4M3 B
+    beside a gathered A; elsewhere they stay half, as before. A device that takes no E4M3 keeps
+    half anyway (`Runtime.buffer_e4m3`)."""
     mode = os.environ.get("NR_WIDE_E4M3", "512")
-    if mode == "0":
+    if mode == "0" or not runtime.staged_window_packed:
         return False
     if mode == "all":
         return True
@@ -54,7 +59,7 @@ class SplitBlockWeights:
         # Every reader of this family's matrices is a GEMM (512 channels: no fused kernel
         # takes them), so they are kept as the device reads a GEMM's B fastest
         # (xmxres.Runtime.weight).
-        e4m3_wide = _wide_e4m3(self.channels)
+        e4m3_wide = _wide_e4m3(runtime, self.channels)
         self.first = runtime.weight(weights[f"block{index}.layer0.first_projection_weight"], e4m3=e4m3_wide)
         self.expand = runtime.weight(weights[f"block{index}.layer0.group_expand_weight"])
         self.project = runtime.weight(weights[f"block{index}.layer0.group_project_weight"])
@@ -91,7 +96,7 @@ class BlockWeights:
         gemm_only = self.channels > 32
         col32 = (not gemm_only and runtime.fused_by_column
                  and os.environ.get("NR_C32_BY_COLUMN", "1") != "0")
-        e4m3 = gemm_only and _wide_e4m3(self.channels)
+        e4m3 = gemm_only and _wide_e4m3(runtime, self.channels)
         upload = runtime.weight if gemm_only else (
             lambda array: runtime.weight(array, by_column=col32))
         take = lambda name: (runtime.weight(weights[f"{prefix}.{name}"], e4m3=e4m3)
@@ -725,7 +730,7 @@ class Transition:
         prefix = f"block{index}.layer0"
         if kind in ("down", "up"):
             w0 = weights[f"{prefix}.weight0"]
-            self.weight0 = runtime.weight(w0, e4m3=_wide_e4m3(w0.shape[0], transition=True))
+            self.weight0 = runtime.weight(w0, e4m3=_wide_e4m3(runtime, w0.shape[0], transition=True))
             self.out_channels = w0.shape[1]
         if kind == "up":
             self.sine = runtime.buffer_from(weights[f"{prefix}.sin"])

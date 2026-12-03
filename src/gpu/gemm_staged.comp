@@ -106,6 +106,12 @@ layout(constant_id = 2) const bool STAGED_PACKED = false;
  * which workgroup computes a block changes, so the bytes are the same. libxmx sets it on
  * Intel's Windows driver (XMX_STAGED_WALK_Y=0|1 to compare). */
 layout(constant_id = 3) const bool STAGED_WALK_Y = false;
+/* The window gather (`window_a`) on the packed loads above, its coordinates worked out once per
+ * block, and a float32 output stored 16 bytes at a time: both timed on Intel's Windows driver
+ * alone, so libxmx sets them there and Mesa keeps the general loader and four stores until it
+ * has timed them (XMX_STAGED_WINDOW_PACKED=0|1, XMX_VEC4_STORES=0|1). Same bytes either way. */
+layout(constant_id = 12) const bool STAGED_WINDOW_PACKED = false;
+layout(constant_id = 13) const bool VEC4_STORES = false;
 
 layout(push_constant, scalar) uniform Push {
     HalfBuf a, b; FloatBuf c, d;
@@ -212,7 +218,8 @@ void main() {
     bool window_a = (operation_flags() & 0x400000u) != 0u;
     bool image_half = (operation_flags() & 0x8000u) != 0u;
     bool image_publish = (operation_flags() & 0x4000u) != 0u;
-    bool window_packed_ok = (uint(uint64_t(pc.a)) & 15u) == 0u && (pc.k & 7u) == 0u;
+    bool window_packed_ok = STAGED_WINDOW_PACKED && (uint(uint64_t(pc.a)) & 15u) == 0u
+                            && (pc.k & 7u) == 0u;
 
     const uint THREADS = 32u * WARPS;
     const uint STEP = THREADS / 4u;
@@ -507,7 +514,7 @@ void main() {
             continue;
         }
         if (!narrow) {
-            if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
+            if (VEC4_STORES && (at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
                 Float4Buf(uint64_t(pc.c)).v4[at >> 2] = out4;
             else
                 for (uint i = 0; i < 4u; ++i) pc.c.v[at + i] = out4[i];

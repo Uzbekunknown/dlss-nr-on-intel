@@ -113,6 +113,9 @@ layout(constant_id = 4) const bool FUSED_BY_COLUMN = false;   /* libxmx, xmx_fus
 layout(constant_id = 9) const bool IN_REGS = false;           /* libxmx, xmx_ffn_in_regs */
 layout(constant_id = 10) const bool STEM_RELOAD = true;       /* libxmx, xmx_ffn_stem_reload */
 layout(constant_id = 11) const bool DIRECT_EPI = true;        /* libxmx, xmx_ffn_direct_epi */
+/* A float32 output stored 16 bytes at a time: timed on Intel's Windows driver alone, so Mesa keeps
+ * its four stores until it has timed it (libxmx, xmx_vec4_stores; gemm_staged.comp's too). */
+layout(constant_id = 13) const bool VEC4_STORES = false;
 layout(scalar) shared AsHalf  { float16_t h16[16384]; };
 layout(scalar) shared AsFloat { float     f32[8192]; };
 layout(scalar) shared AsUint  { uint      u32[8192]; };
@@ -140,11 +143,11 @@ bool weights_by_column() { return (operation_flags() & 0x8000000u) != 0u; }
 
 void store_out4(uint at, bool narrow_out, vec4 out4) {
     if (!narrow_out) {
-        if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
+        if (VEC4_STORES && (at & 3u) == 0u && (uint(uint64_t(pc.c)) & 15u) == 0u)
             Vec4Buf(uint64_t(pc.c)).v4[at >> 2] = out4;
         else
             for (uint q = 0u; q < 4u; q++) pc.c.v[at + q] = out4[q];
-    } else if ((at & 3u) == 0u && (uint(uint64_t(pc.c)) & 7u) == 0u) {
+    } else if ((!VEC4_STORES || (at & 3u) == 0u) && (uint(uint64_t(pc.c)) & 7u) == 0u) {
         Half4Buf(uint64_t(pc.c)).v4[at >> 2] = f16vec4(out4);
     } else {
         for (uint q = 0u; q < 4u; q++) HalfBuf(uint64_t(pc.c)).v[at + q] = float16_t(out4[q]);

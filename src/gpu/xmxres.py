@@ -171,6 +171,11 @@ def _load():
             ("xmx_weights_by_column", []),
             ("xmx_fused_by_column", []),
             ("xmx_e4m3_magic", []),
+            ("xmx_ffn_in_regs", []),
+            ("xmx_ffn_direct_epi", []),
+            ("xmx_staged_window_packed", []),
+            ("xmx_vec4_stores", []),
+            ("xmx_staged_wide", []),
             ("xmx_image_divide_f64", []),
             # A frame's commands in one submission (Runtime.batch_*), 2026-11-26.
             ("xmx_batch_cut", []),
@@ -893,8 +898,10 @@ class Runtime:
         self.fuse_glue = os.environ.get("NR_FUSE_GLUE", "1") != "0"
         # A 32-channel block's feed-forward in one pass, the hidden layer on chip.
         self.fuse_ffn = os.environ.get("NR_FUSE_FFN", "1") != "0"
-        # Branched (64/128/256-channel) per-group feed-forwards fused with chunked/full SLM staging.
-        self.fuse_branched_ffn = os.environ.get("NR_FUSE_BRANCHED_FFN", "1") != "0"
+        # The branched (64-, 128- and 256-channel) blocks' feed-forwards in one fused pass a
+        # block, where its fast path runs (`fuse_branched_ffn`, decided on first use).
+        branched = os.environ.get("NR_FUSE_BRANCHED_FFN")
+        self._fuse_branched_ffn = None if branched is None else branched != "0"
         # The window partition folded into the QKV projection's own loads.
         self.fuse_partition = os.environ.get("NR_FUSE_PARTITION", "1") != "0"
         # A decoder transition's upsample, scaled skip and add in one pass.
@@ -1084,6 +1091,40 @@ class Runtime:
         of `ffn_fused.comp` and `window_block.comp` (`xmx_fused_by_column`,
         `XMX_FUSED_BY_COLUMN`): the same bytes either way, a layout per driver."""
         return bool(self.lib.xmx_fused_by_column())
+
+    @property
+    def fuse_branched_ffn(self):
+        """Whether the branched blocks' per-group feed-forwards run as one fused pass a block
+        (`ffn_fused.comp`), not as two grouped GEMMs (`NR_FUSE_BRANCHED_FFN=0|1`). Unset, only
+        where `branched_ffn_fast` holds: the plain fused pass was slower than the two GEMMs at
+        every extent but 720p, and was removed on 2026-11-04 (archive, HANDOFF until
+        2026-10-07), so a driver without the fast path, Mesa's, keeps the GEMMs."""
+        if self._fuse_branched_ffn is None:
+            self._fuse_branched_ffn = self.branched_ffn_fast()
+        return self._fuse_branched_ffn
+
+    @fuse_branched_ffn.setter
+    def fuse_branched_ffn(self, value):
+        self._fuse_branched_ffn = bool(value)
+
+    @property
+    def staged_window_packed(self):
+        """Whether the staged GEMM gathers its window rows on its packed loads, constant 12 of
+        `gemm_staged.comp` (`xmx_staged_window_packed`, `XMX_STAGED_WINDOW_PACKED`): the only
+        loader that reads an E4M3 B beside a gathered A. The same bytes either way."""
+        return bool(self.lib.xmx_staged_window_packed())
+
+    def branched_ffn_fast(self):
+        """Whether the fused pass takes its fast path for the branched blocks here, as
+        `xmx_rec_ffn` decides it: weights by column (constant 4), the hidden layer in registers
+        (constant 9, after the fragment layout probe) and the direct epilogue (constant 11),
+        which libxmx turns on for Intel's Windows driver alone."""
+        if not self.fused_by_column:
+            return False
+        path = os.environ.get("XMX_FFN_SPV") or str(ROOT / "work" / "ffn_fused.spv")
+        if self.lib.xmx_ffn_init(path.encode()) != 0:
+            raise RuntimeError("fused feed-forward pipeline: " + self.lib.xmx_error().decode())
+        return self.lib.xmx_ffn_in_regs() > 0 and bool(self.lib.xmx_ffn_direct_epi())
 
     @property
     def e4m3_magic(self):

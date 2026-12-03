@@ -48,6 +48,11 @@ DELIBERATE = {
     "third_party/imgui/imgui_internal.h",
     "third_party/imgui/imgui_tables.cpp",
     "third_party/imgui/imgui_widgets.cpp",
+    # libxmx, the GPU runtime: one translation unit on purpose, its state one static struct that
+    # every entry point reads, and the export lists written from it whole. It passed 200 KB on
+    # 2026-12-03 with that day's per-driver switches; its comments are the record of why each
+    # path is on where it is, so they stay rather than being trimmed to fit (HANDOFF, 12-03).
+    "src/gpu/libxmx.c",
 }
 # Before/after comparison frames, on the orphan `media` branch so the code history stays
 # text only. Each one is chosen by the owner, not by whoever builds the image — they are

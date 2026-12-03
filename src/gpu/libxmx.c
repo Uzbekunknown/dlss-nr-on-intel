@@ -85,7 +85,9 @@ static struct {
 	int prefer_tiled;         /* plain GEMMs on the tiled kernel, not the staged one (xmx_init) */
 	int fused_by_column;      /* the fused kernels' shared-memory B by column, constant 4 */
 	int e4m3_magic;           /* the E4M3 rounding by a magic constant (publish.glsl), constant 5 */
-	int divide_f64;           /* the image shaders' division through double (xmx_init) */
+	int staged_window_packed; /* the staged GEMM's window gather on its packed loads, constant 12 */
+	int vec4_stores;          /* float32 outputs stored 16 bytes at a time, constant 13 */
+	int divide_f64;          /* the image shaders' division through double (xmx_init) */
 	int has_int16;            /* device supports shaderInt16 (xmx_init) */
 	int window_in_regs;       /* window_block.comp keeps intermediates in registers, constant 6 */
 	int window_bits16;        /* window_block uses window_block_b16.spv (-DBITS16=1) */
@@ -364,15 +366,17 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 	 * staged operand copies, constant 3, the staged GEMM's walk order (gemm_staged.comp),
 	 * constant 4, the fused kernels' weights by column (ffn_fused.comp, window_block.comp),
 	 * constant 5, the E4M3 rounding by a magic constant (publish.glsl), constants 6-8,
-	 * window_block's IN_REGS, SLM_MODE and SLM_U32_LEN, and constants 9-11, ffn_fused's
-	 * IN_REGS, STEM_RELOAD and DIRECT_EPI. All are fixed in xmx_init /
-	 * xmx_window_block_init / xmx_ffn_init; a shader that does not declare one ignores its entry. */
+	 * window_block's IN_REGS, SLM_MODE and SLM_U32_LEN, constants 9-11, ffn_fused's
+	 * IN_REGS, STEM_RELOAD and DIRECT_EPI, constant 12, the staged GEMM's window gather on its
+	 * packed loads, and constant 13, float32 outputs stored 16 bytes at a time (gemm_staged.comp,
+	 * ffn_fused.comp). All are fixed in xmx_init / xmx_window_block_init / xmx_ffn_init; a
+	 * shader that does not declare one ignores its entry. */
 	VkSpecializationMapEntry entries[16];
 	unsigned char data[64];
 	uint32_t count = 0, size = 0;
 	if (specialization) {
-		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 11
-		    || specialization->dataSize > sizeof data - 11 * sizeof(uint32_t))
+		if (specialization->mapEntryCount > sizeof entries / sizeof *entries - 13
+		    || specialization->dataSize > sizeof data - 13 * sizeof(uint32_t))
 			FAIL("specialization too large", 0);
 		count = specialization->mapEntryCount;
 		size = (uint32_t)specialization->dataSize;
@@ -430,6 +434,16 @@ static int build_pipeline_spec(const char *spv_path, VkPipelineLayout layout, Vk
 						       .size = sizeof ffn_direct_epi };
 	memcpy(data + size, &ffn_direct_epi, sizeof ffn_direct_epi);
 	size += sizeof ffn_direct_epi;
+	VkBool32 window_packed = g.staged_window_packed ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 12, .offset = size,
+						       .size = sizeof window_packed };
+	memcpy(data + size, &window_packed, sizeof window_packed);
+	size += sizeof window_packed;
+	VkBool32 vec4_stores = g.vec4_stores ? VK_TRUE : VK_FALSE;
+	entries[count++] = (VkSpecializationMapEntry){ .constantID = 13, .offset = size,
+						       .size = sizeof vec4_stores };
+	memcpy(data + size, &vec4_stores, sizeof vec4_stores);
+	size += sizeof vec4_stores;
 	VkSpecializationInfo constants = { .mapEntryCount = count, .pMapEntries = entries,
 					   .dataSize = size, .pData = data };
 
@@ -744,6 +758,9 @@ unsigned xmx_staged_calls(void) { return g.staged_calls; }
  * fragment there column-major, constant 4 (ffn_fused.comp, window_block.comp; xmx_init). */
 int xmx_fused_by_column(void) { return g.fused_by_column; }
 int xmx_e4m3_magic(void) { return g.e4m3_magic; }
+int xmx_staged_window_packed(void) { return g.staged_window_packed; }
+int xmx_vec4_stores(void) { return g.vec4_stores; }
+int xmx_staged_wide(void) { return (int)g.staged_wide; }
 int xmx_has_int16(void) { return g.has_int16; }
 int xmx_window_layout_ok(void) { return g.window_layout_ok; }
 int xmx_window_in_regs(void) { return g.window_in_regs; }
@@ -1210,6 +1227,27 @@ int xmx_init(const char *spv_path)
 		else if (!strcmp(magic, "0")) g.e4m3_magic = 0;
 		else FAIL("XMX_E4M3_MAGIC must be 0 or 1", 0);
 	}
+	/* Two load and store forms timed on Intel's Windows driver alone (HANDOFF 2026-12-03), so
+	 * on there and off elsewhere until Mesa has timed them, as constant 4 was: constant 12, the
+	 * staged GEMM's window gather (`window_a`) on its packed loads, all of a step's loads out
+	 * before any store; and constant 13, float32 outputs stored 16 bytes at a time by the staged
+	 * GEMM's and the fused feed-forward's epilogues. The same values in the same places either
+	 * way, so the same bytes. `XMX_STAGED_WINDOW_PACKED=0|1` and `XMX_VEC4_STORES=0|1` set them
+	 * on any driver. Fixed before any pipelines are created. */
+	g.staged_window_packed = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+	const char *window_packed = getenv("XMX_STAGED_WINDOW_PACKED");
+	if (window_packed) {
+		if (!strcmp(window_packed, "1")) g.staged_window_packed = 1;
+		else if (!strcmp(window_packed, "0")) g.staged_window_packed = 0;
+		else FAIL("XMX_STAGED_WINDOW_PACKED must be 0 or 1", 0);
+	}
+	g.vec4_stores = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+	const char *vec4 = getenv("XMX_VEC4_STORES");
+	if (vec4) {
+		if (!strcmp(vec4, "1")) g.vec4_stores = 1;
+		else if (!strcmp(vec4, "0")) g.vec4_stores = 0;
+		else FAIL("XMX_VEC4_STORES must be 0 or 1", 0);
+	}
 	VkPhysicalDeviceVulkan13Features v13 = {
 		.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &cm,
 		.subgroupSizeControl = (g.pin32 & 1) ? VK_TRUE : VK_FALSE,
@@ -1619,8 +1657,16 @@ int xmx_res_init(const char *gemm_spv, const char *unary_spv, const char *row_sp
 	/* the 32-row staged builds, once `xmx_staged32_init` has them; 0 is the comparison */
 	const char *s32 = getenv("XMX_STAGED32");
 	g.staged32 = s32 ? (unsigned)atoi(s32) : 1;
+	/* The 128x64 staged build for wide, deep-K GEMMs (gemm_staged_wide.spv): B at 1152x1920
+	 * 6 % faster on Intel's Windows driver (HANDOFF 2026-12-03). Not timed on Mesa, so off
+	 * there until it is; `XMX_STAGED_WIDE=0|1` sets it on any driver. */
+	g.staged_wide = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	const char *sw = getenv("XMX_STAGED_WIDE");
-	g.staged_wide = sw ? (unsigned)atoi(sw) : 1;
+	if (sw) {
+		if (!strcmp(sw, "1")) g.staged_wide = 1;
+		else if (!strcmp(sw, "0")) g.staged_wide = 0;
+		else FAIL("XMX_STAGED_WIDE must be 0 or 1", 0);
+	}
 	VkCommandBufferAllocateInfo cba = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 					    .commandPool = g.cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 					    .commandBufferCount = 1 };
@@ -2216,9 +2262,10 @@ static int record_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K,
 		FAIL("a pooled window residual runs on the 64-row staged kernel", 0);
 	small = small && staged;
 	/* An E4M3 B is read by the staged kernel's packed loader alone, which needs both operands
-	 * aligned, one batch and B not transposed (gemm_staged.comp, including `window_a`). Kept
-	 * by column its row stride is K. */
-	if (e4m3_b && !(staged && g.staged_packed && !(bt & 1u) && batch <= 1
+	 * aligned, one batch and B not transposed (gemm_staged.comp), and A not gathered unless
+	 * constant 12 puts the window gather on those loads. Kept by column its row stride is K. */
+	if (e4m3_b && !(staged && g.staged_packed && !(bt & (g.staged_window_packed ? 1u : 0x400001u))
+			&& batch <= 1
 			&& !(p.a & 15u) && !(p.b & 7u) && !((lda ? lda : K) & 7u)
 			&& !((ldb ? ldb : (column_b ? K : N)) & 7u)))
 		FAIL("an E4M3 B needs the staged kernel's packed loads: aligned, one batch, "
