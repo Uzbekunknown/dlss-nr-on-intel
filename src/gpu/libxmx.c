@@ -1110,7 +1110,8 @@ int xmx_init(const char *spv_path)
 	/* Intel's Windows driver starts a dispatch's workgroups with Y fastest, Mesa with X
 	 * (gemm_staged.comp, constant 3). Reading the staged GEMM's blocks column first from that
 	 * walk took network B's GEMMs at 2560x1472 from 168-173 to 123-124 ms there (Mesa's: 101)
-	 * and its frame from 303-312 to 259-260, the same bytes (HANDOFF, 2026-11-04).
+	 * and its frame from 303-312 to 259-260, the same bytes (HANDOFF, 2026-11-04). On Mesa the
+	 * column-first read makes the staged GEMMs 5-7 % slower, a network 2-4 % (2026-12-04).
 	 * `XMX_STAGED_WALK_Y=0|1` sets it either way, on any driver, to compare. */
 	const char *walk = getenv("XMX_STAGED_WALK_Y");
 	if (walk) {
@@ -1167,8 +1168,10 @@ int xmx_init(const char *spv_path)
 	 * on those bytes on Intel's Windows driver (B at 512x320: 4.8 ms of the network, 4.0 with
 	 * half of them, HANDOFF 2026-11-08). The staged loader decodes a byte to its half
 	 * exactly, through a half subnormal where the value is an E4M3 one, so it needs float16
-	 * subnormals kept, and it is the packed loader's. `XMX_E4M3_WEIGHTS=0|1` sets it either
-	 * way where those hold, to compare; the bytes of the graph are the same. */
+	 * subnormals kept, and it is the packed loader's. Mesa keeps them, and its bottleneck does not
+	 * wait on weights: there the decode makes the staged GEMMs 3-18 % slower, a network 1-10 %
+	 * (HANDOFF 2026-12-04). `XMX_E4M3_WEIGHTS=0|1` sets it either way where those hold, to
+	 * compare; the bytes of the graph are the same. */
 	g.e4m3_weights = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && !g.prefer_tiled;
 	const char *e4m3_weights = getenv("XMX_E4M3_WEIGHTS");
 	if (e4m3_weights) {
@@ -1189,7 +1192,8 @@ int xmx_init(const char *spv_path)
 	 * 0.53 -> 0.32 ms a block, the device's total 16.1-16.6 -> 13.7 ms with every staged
 	 * weight GEMM read so (HANDOFF 2026-11-11). The values and the order of every sum are
 	 * the same, so the bytes of the graph are. Mesa keeps its weights by row: a by-column
-	 * tile spilt there and its bottleneck does not wait on weights (notes/improve-b.md).
+	 * tile spilt there and its bottleneck does not wait on weights (notes/improve-b.md); by
+	 * column its staged GEMMs took 6-15 % longer again with the 12-03 kernels (2026-12-04).
 	 * `XMX_WEIGHTS_BY_COLUMN=0|1` sets it either way, on any driver, to compare. */
 	g.weights_by_column = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && !g.prefer_tiled;
 	const char *by_column = getenv("XMX_WEIGHTS_BY_COLUMN");
@@ -1201,9 +1205,10 @@ int xmx_init(const char *spv_path)
 	/* The 32-channel blocks' fused kernels keep their weights in shared memory, and the window
 	 * block its V. By column, every B fragment loads column-major: on Intel's Windows driver
 	 * B's network at 1024x576 took 4 % less (HANDOFF 2026-11-15, night); on Mesa it took
-	 * 7-10 % more, the feed-forwards 40 % (2026-11-16, night). The same values in every
-	 * fragment, so the same bytes either way. `XMX_FUSED_BY_COLUMN=0|1` sets it on any driver.
-	 * Fixed before any pipelines are created. */
+	 * 7-10 % more, the feed-forwards 40 % (2026-11-16, night), and 6-10 % again with the 12-03
+	 * kernels, the feed-forwards 38-43 % and the window blocks 11-13 % (2026-12-04). The same
+	 * values in every fragment, so the same bytes either way. `XMX_FUSED_BY_COLUMN=0|1` sets it
+	 * on any driver. Fixed before any pipelines are created. */
 	g.fused_by_column = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	const char *fused_column = getenv("XMX_FUSED_BY_COLUMN");
 	if (fused_column) {
@@ -1289,7 +1294,8 @@ int xmx_init(const char *spv_path)
 	 * alone (2026-11-30): elsewhere each is off unless its variable asks. Mesa's probe refuses the
 	 * handoffs, rightly: it packs an A operand's halves in pairs along K, which a float32 accumulator
 	 * is not, and forced past the probe they made B's network 8-15 % slower there, the window block
-	 * 38-50 % (HANDOFF 2026-12-01). */
+	 * 38-50 % (HANDOFF 2026-12-01). The 16-bit build alone, without the handoffs, reads level there
+	 * (a network -2 to +1 % by the median, HANDOFF 2026-12-04). */
 	int handoffs_by_default = g.driver == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 	g.window_bits16 = g.has_int16 && handoffs_by_default ? -1 : 0;
 	const char *win_b16 = getenv("XMX_WINDOW_BITS16");
