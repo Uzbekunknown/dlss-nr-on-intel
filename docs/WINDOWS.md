@@ -224,6 +224,16 @@ and B's network 1-4 % faster here. `XMX_WINDOW_IN_REGS`, `XMX_WINDOW_SLM_MODE`,
 does not: it keeps an A operand's halves in pairs along K, and forced past the probe the
 hand-offs made B's network 8-15 % slower there.
 
+Since 2026-12-03 more of the network runs in fewer, wider passes on the same driver: the 64- and
+128-channel window blocks in one pass each (`window_block_wide.comp`, where the hand-offs run;
+`NR_FUSE_WIDE_WINDOW_BLOCK=0` turns it off), the branched blocks' feed-forward in one pass (where
+the hand-offs and the weights by column run; `NR_FUSE_BRANCHED_FFN=0|1`), a 128x64 staged build
+for wide, deep-K GEMMs (`XMX_STAGED_WIDE`), the staged GEMM's window gather on its packed loads
+(`XMX_STAGED_WINDOW_PACKED`) and float32 outputs stored 16 bytes at a time (`XMX_VEC4_STORES`).
+The same bytes either way; here B's network took 115 ms instead of 151 at a 1152x1920 field and
+A's 63 instead of 78 at 576x1024. Each was timed on this driver alone, so elsewhere each is off
+until it has been timed there, and each variable (0 or 1) turns its path on on any driver.
+
 **Which GPU runs the network.** libxmx no longer takes the first Vulkan device the loader
 lists: it takes one with the cooperative-matrix shape the kernels are written for (float16
 8x16 by 16x16 into float32, Xe2's) and `VK_KHR_workgroup_memory_explicit_layout`, a discrete
