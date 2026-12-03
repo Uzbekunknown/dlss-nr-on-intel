@@ -61,7 +61,7 @@ is deleted here, and its entry keeps the story.
 
 ---
 
-## Where things stand (2026-11-27)
+## Where things stand (2026-12-04)
 
 - **It runs on Linux with Mesa and on Windows with Intel's driver**: here on an Arc 140V (Lunar
   Lake), and on players' Arc B- and A-series cards. A Vulkan layer hands each presented frame to a
@@ -72,16 +72,16 @@ is deleted here, and its entry keeps the story.
   (`mode=after`).
 - **Releases are for Windows**: v0.0.1 (`7f9c364`), v0.0.1.1 (`f9ec5f1`), v0.0.1.2 (`2f90064`),
   v0.0.1.3 (`d89563f`), v0.0.2 (`81b0a59`), v0.0.3 (`86a5799`), v0.0.3.1 (`c0b7f9d`), v0.0.4
-  (`8232603`), v0.0.5 (`bb9317b`), v0.0.6 (`c473048`) and **v0.0.7** (`921d975`, 11-21, the
-  latest): a ZIP with the setup window, DXVK 3.1.1, both layers, a `vulkan-1.dll` proxy, NR's
-  `libxess.dll` as `nr_xess.dll`, NR's `amd_fidelityfx_dx12.dll` as `nr_ffx.dll`, and its own
-  Python. What each brought is on its release page. Linux has run `make test` green at the code of
-  every release, and builds from source there (`docs/DEVS.md`). **0.0.7.5** (`70adb11`, 12-01) is
-  a pre-release, not the latest: a test build of `newnr` for #53's OptiScaler custom upscalers
-  (XMX-SR), its ZIP checked on the stand-in as a release's is. Linux's `make test` ran green on
-  12-01 at `2e6f115`, whose C, shaders and layer are its own (below, 12-01, Linux).
-- **Branches.** `master` (the default) and `alchemist` hold 0.0.7 and the notes to 11-27
-  (`f87f199`). `newnr` is ahead of them, and work lands there first:
+  (`8232603`), v0.0.5 (`bb9317b`), v0.0.6 (`c473048`), v0.0.7 (`921d975`) and **v0.0.8**
+  (`192fdfa`, 12-04, the latest): a ZIP with the setup window, DXVK 3.1.1, both layers, a
+  `vulkan-1.dll` proxy, NR's `libxess.dll` as `nr_xess.dll`, NR's `amd_fidelityfx_dx12.dll` as
+  `nr_ffx.dll`, and its own Python. What each brought is on its release page. Linux has run
+  `make test` green at the code of every release but 0.0.8's, which is green there with
+  `6268bf3`, a change only Linux's suite sees (below, 12-04); it builds from source there
+  (`docs/DEVS.md`). **0.0.7.5** (`70adb11`, 12-01) was a pre-release: a test build of `newnr` for
+  #53's OptiScaler custom upscalers (XMX-SR), its ZIP checked on the stand-in as a release's is.
+- **Branches.** `master` (the default), `alchemist` and `newnr` hold 0.0.8 and the notes to 12-04;
+  work lands on `newnr` first. 0.0.8 brought, over 0.0.7:
   - NVIDIA's own DLL as a reference: parity, the activations between its passes, its knobs and
     history, render scale against its full picture (`phase74`, `phase75`, `phase76`);
   - the intensity's texts (NVIDIA stops at 1), and E4M3 rounding by a magic constant on both
@@ -248,7 +248,7 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
-## Linux at 0.0.8's code: the suite, CTest and the heads green on Mesa; one Linux-only failure in the list of games, fixed (2026-12-04, Linux, branch `newnr`)
+## Linux at 0.0.8's code: the suite, CTest and the heads green on Mesa; one Linux-only failure in the list of games, fixed; 0.0.8 published as built (2026-12-04, Linux, branch `newnr`)
 
 The Next on Linux of the 0.0.8 entry below, at `newnr`'s head `89ebc47` (0.0.8's code,
 `192fdfa`, and its notes). Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1, CMake 4.5.0, on AC.
@@ -280,16 +280,21 @@ The Next on Linux of the 0.0.8 entry below, at `newnr`'s head `89ebc47` (0.0.8's
   `NR_FUSE_BRANCHED_FFN=1`); a game on Linux.
 - **0.0.8 goes out as built, at the owner's word (12-04):** at `192fdfa`, with the ZIP checked on
   12-03 (SHA-256 `1d9b58cf...7037874`), since `6268bf3` changes nothing a player runs. So 0.0.8's
-  code is green on Linux only with `6268bf3`, a change only Linux's suite sees; the line "Linux
-  has run `make test` green at the code of every release" needs that said. The ZIP is on
-  Windows' own drive, which Linux cannot read, so the publishing is Windows'.
+  code is green on Linux only with `6268bf3`, a change only Linux's suite sees; "Where things
+  stand" says so.
+- **The ZIP, read from Linux** (the Windows side's release folder, at the owner's word): SHA-256
+  the checked one, 47 760 356 B, 1375 files, `release-metadata.json` 0.0.8 / `192fdfa`, no
+  weights or NVIDIA file (two `.npz` there are NumPy's own test data). Its 266 files that git
+  tracks are `192fdfa`'s bytes, CRLF aside; its `README.md` is `docs/RELEASE-QUICKSTART.md`, as
+  `build_release.py` copies it, and `scripts/game_library.py` is `192fdfa`'s, without `6268bf3`.
+- **Published** 12-04 from Linux, as 0.0.7 went out: the lightweight tag `v0.0.8` at `192fdfa`;
+  the release "DLSS-NR 0.0.8 for Windows", Latest, with the ZIP (GitHub's digest
+  `sha256:1d9b58cf...7037874`, the ZIP's own) and `work\pr-replies\release-notes-0.0.8.md`
+  without its draft comment; `master` and `alchemist` fast-forwarded to `newnr` with this entry.
 
 **Next on Linux:** the four paths on Mesa against the default (the 12-03 entry's Next on Linux).
-**Next on Windows:** publish 0.0.8 as 0.0.7 went out: the lightweight tag `v0.0.8` at `192fdfa`;
-the release "DLSS-NR 0.0.8 for Windows", Latest, with that ZIP and
-`work\pr-replies\release-notes-0.0.8.md` without its draft comment; `master` and `alchemist`
-fast-forwarded to `newnr` (both at `f87f199`, its ancestor); then "Where things stand". And
-`test_game_library` there at `6268bf3`.
+**Next on Windows:** `git fetch`, and `master`, `newnr` and `alchemist` fast-forwarded to
+GitHub's; `test_game_library` there at `6268bf3`.
 
 ## Release 0.0.8 checked on Windows at `192fdfa`; Update NR from 0.0.7 in a DirectX 12 game (2026-12-03, Windows, branch `newnr`)
 
