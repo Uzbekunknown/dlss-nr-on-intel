@@ -248,6 +248,49 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## Linux at 0.0.8's code: the suite, CTest and the heads green on Mesa; one Linux-only failure in the list of games, fixed (2026-12-04, Linux, branch `newnr`)
+
+The Next on Linux of the 0.0.8 entry below, at `newnr`'s head `89ebc47` (0.0.8's code,
+`192fdfa`, and its notes). Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1, CMake 4.5.0, on AC.
+
+- **Built** from an empty `work/cmake` (the old one set aside) in 20 s, no warning.
+- **`make test` 71 of 72** at `89ebc47`. The one failing, `test_game_library.py`'s
+  `test_xbox_game_whose_executable_cannot_be_read`, was the suite's on Linux, not the players':
+  a GDK game's `MicrosoftGame.config` names its executable with Windows' backslashes
+  (`AtomicHeart\Binaries\WinGDK\...`), and `xbox_games` joined that onto `Content` as it stood,
+  which on Linux is one file name with backslashes in it. `microsoft_game` now gives the
+  executable and the icon with "/" (`6268bf3`), which `Path` reads as a separator on both
+  systems. On Windows the joined paths are the same strings as before (checked through
+  `PureWindowsPath` for relative, absolute and rooted names), so the setup window lists what it
+  did. The test fails without the change and passes with it.
+- **With the change:** `make test` 72 of 72 (3 min 12 s); `XMX_STAGING=1 make test-gpu` 41 of 41
+  (3 min; the seven suites that print the mode say `staging=True`); CTest 71 of 71 (4 min 33 s;
+  `tools_game_library` the new one).
+- **`frame_replay.py`'s heads with Mesa's defaults** are Intel's Windows driver's at the five
+  fields of 12-03, each run's three modes bit-identical: B 576x1024 `edcbf478`/`acbd05d9`,
+  320x512 `df409ac4`/`b6d9870b`, 1152x1920 `404b5161`/`4dbc98ad`; A 320x512
+  `3e37b87c`/`29d613d2`, 576x1024 `46f995cc`/`1d2f6e14`. As libxmx has them, none of the 12-03
+  paths runs on Mesa, and the wide window blocks are not even built here
+  (`xmx_window_block_wide_init` stops where the hand-offs are not probed).
+- **A label corrected below:** the 12-03 entry "Kernel optimisations on Intel Arc 140V" gave
+  `46f995cc`/`1d2f6e14` as B's heads at 576x1024. They are A's, here, and the replay times
+  given with them (80 -> 63 ms) are A's frame, where B's is 38 -> 32. Corrected there.
+- **Not run:** the four 12-03 paths forced on Mesa, their bytes or their speed
+  (`XMX_STAGED_WINDOW_PACKED=1`, `XMX_VEC4_STORES=1`, `XMX_STAGED_WIDE=1`,
+  `NR_FUSE_BRANCHED_FFN=1`); a game on Linux.
+- **0.0.8 goes out as built, at the owner's word (12-04):** at `192fdfa`, with the ZIP checked on
+  12-03 (SHA-256 `1d9b58cf...7037874`), since `6268bf3` changes nothing a player runs. So 0.0.8's
+  code is green on Linux only with `6268bf3`, a change only Linux's suite sees; the line "Linux
+  has run `make test` green at the code of every release" needs that said. The ZIP is on
+  Windows' own drive, which Linux cannot read, so the publishing is Windows'.
+
+**Next on Linux:** the four paths on Mesa against the default (the 12-03 entry's Next on Linux).
+**Next on Windows:** publish 0.0.8 as 0.0.7 went out: the lightweight tag `v0.0.8` at `192fdfa`;
+the release "DLSS-NR 0.0.8 for Windows", Latest, with that ZIP and
+`work\pr-replies\release-notes-0.0.8.md` without its draft comment; `master` and `alchemist`
+fast-forwarded to `newnr` (both at `f87f199`, its ancestor); then "Where things stand". And
+`test_game_library` there at `6268bf3`.
+
 ## Release 0.0.8 checked on Windows at `192fdfa`; Update NR from 0.0.7 in a DirectX 12 game (2026-12-03, Windows, branch `newnr`)
 
 At the maintainers' word: 0.0.8 is `newnr` with the setup window's list of games, Install NR's
@@ -516,7 +559,7 @@ Optimisation series based on `one-build` (`32cefa8`), measured on Intel Arc 140V
 - **Branched `C=64/128/256` FFN fusion (`14f1e92`):** re-enabled `NR_FUSE_BRANCHED_FFN` (`graph_key` bit `15`) using pre-transposed by-column weights, `IN_REGS`, `DIRECT_EPI`, full `24 KB` SLM staging for `C=64` (`0x400000`), and ping-pong/chunked `32`-hidden-col SLM staging for `C=128` (`0x10000000`) / `C=256` (`0x20000000`) specialized into `SPECIALIZED_FLAGS`. Paired A/B (`off -> on`): B `1152x1920` `126.180 -> 115.730 ms` (`-8.28%`), B `576x1024` `35.720 -> 32.760 ms` (`-8.29%`), A `576x1024` `68.785 -> 61.640 ms` (`-10.39%`), A `320x512` `23.560 -> 21.875 ms` (`-7.15%`).
 - **`gemm_staged` `128x64` wide tile (`2ffc72c`):** generalized `src/gpu/gemm_staged.comp` and `src/gpu/qkv_epilogue.glsl` for `BM=128, BN=64, BK=32, WARPS=8, WARPS_N=2` (`gemm_staged_wide.spv`, controlled by `XMX_STAGED_WIDE`, lazy init) when `M >= 128`, `N % 64 == 0`, `K >= 256`, `((M+127)/128)*(N/64) >= 48` WGs, and `N % 192 == 0` for QKV. Measured software-pipelining (`pipe1`/`pipe2`/`pipe3`) and `STAGED_BK=64` on `64x32` first (`1950 MHz` microbenchmark + `frame_profile`), kept only `128x64` (`>= 48` WGs guard). Paired A/B (`off -> wide`): B `1152x1920` `116.370 -> 109.325 ms` (`-6.05%`, `640x4096x1024` `6.02 -> 4.13 ms`, `640x3072x1024` `5.06 -> 3.48 ms`, `640x1024x4096` `5.74 -> 4.71 ms`), B `576x1024` `32.570 -> 32.270 ms` (`-0.92%`), A `576x1024` `61.770 -> 60.560 ms` (`-1.96%`), A `320x512` `22.015 -> 21.590 ms` (`-1.93%`).
 - **Cumulative A/B (`one-build` `32cefa8` vs `2ffc72c`):**
-  - `frame_replay.py`: `bit_identical: true` and matching `head_sha256`/`changed_head_sha256` across branches on A `320x512` (`3e37b87c1952`/`29d613d2ed5b`) and B `576x1024` (`46f995cc912f`/`1d2f6e14e3e8`; `replay` median `80.46 -> 63.04 ms`).
+  - `frame_replay.py`: `bit_identical: true` and matching `head_sha256`/`changed_head_sha256` across branches on A `320x512` (`3e37b87c1952`/`29d613d2ed5b`) and A `576x1024` (`46f995cc912f`/`1d2f6e14e3e8`, first written as B's, corrected on 12-04; `replay` median `80.46 -> 63.04 ms`).
   - `frame_profile.py` (4 interleaved pairs each): B `1152x1920` `140.670 -> 107.100 ms` (`-23.86%`, wall `148.615 -> 115.025 ms`, `-22.60%`), B `576x1024` `38.035 -> 32.175 ms` (`-15.41%`, wall `41.800 -> 36.020 ms`, `-13.83%`), A `576x1024` `74.990 -> 60.490 ms` (`-19.34%`, wall `80.230 -> 65.915 ms`, `-17.84%`), A `320x512` `24.370 -> 21.470 ms` (`-11.90%`, wall `28.650 -> 26.075 ms`, `-8.99%`).
   - `gpu_frame_stages.py --interleaved --warm 16 --samples 16 --case 1280x720@0.4`: `exact_output_parity: true` and matching 12-frame `output_sha256` across branches; `gpu-device-c` median `24.532 -> 22.293 ms` (`-9.13%`; `network_ms` `23.129 -> 20.355 ms`, `-12.00%`).
   - Remaining leads: lazy/selective `window_block_wide` init, eliminating `window_block_wide` & `global_attention` softmax SLM barriers via `subgroupShuffleXor` / weight caching, `vec4` coalescing in `resident.comp` (`upsample add`, `e4m3 half`, `pool2`), and `ENCODE`/`COMPOSE` tuning in `nr_xess.hlsl`.
