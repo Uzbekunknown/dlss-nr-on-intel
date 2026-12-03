@@ -1,7 +1,7 @@
 # DLSS 5 Neural Rendering on Intel Arc
 
 NVIDIA's DLSS 5 Neural Rendering, the AI pass that redraws a frame's fine detail, running on
-**Intel Arc** graphics, on Windows and Linux. No NVIDIA hardware involved.
+**Intel Arc** graphics, on Windows and Linux. No NVIDIA hardware needed.
 
 ![Tekken 7, Sergei Dragunov: face and jacket, game on the left, DLSS-NR on the right](https://raw.githubusercontent.com/Uzbekunknown/dlss-nr-on-intel/media/comparisons/tekken7-dragunov.jpg)
 
@@ -22,6 +22,17 @@ darker and with more texture; Mortal Kombat 1's already detailed faces lose its 
 instead. Whether that is better is taste. More stills, measured:
 [docs/DEVS.md](docs/DEVS.md#what-it-looks-like-measured).
 
+**Checked against NVIDIA's own.** NVIDIA's `nvngx_dlssnr.dll`, run on an NVIDIA GeForce RTX 5060
+Ti on the same frames, makes the same change to the picture: on 18 frames of three games,
+Hogwarts Legacy among them, its change and ours correlate at 0.989-0.997, with both networks, and
+the two pictures are 43-50 dB apart. Inside the network, each of our encoder blocks, given
+NVIDIA's own input, gives NVIDIA's output to 0.9994-0.99995. That is at full render scale; at the
+render scales used for play the network draws its change on a smaller frame, which leaves part
+of NVIDIA's full-size change out. How it was run and measured:
+[notes/phase74-vendor-parity.md](notes/phase74-vendor-parity.md),
+[phase75-inside-the-network.md](notes/phase75-inside-the-network.md),
+[phase76-render-scale-against-nvidia.md](notes/phase76-render-scale-against-nvidia.md).
+
 <sub><sup>Tekken 7 © Bandai Namco Entertainment. Dead or Alive 5 Last Round © Koei Tecmo Games.
 Mortal Kombat 1 © Warner Bros. Entertainment Inc.; its guest characters belong to their
 respective owners. Shown for comparison.</sup></sub>
@@ -33,7 +44,7 @@ respective owners. Shown for comparison.</sup></sub>
 | Intel Arc 140V (Core Ultra 200V, Lunar Lake) | **Yes**: developed and tested on it |
 | Intel Arc B570, B580 (Battlemage) | **Yes**, from players' reports; a B580 is the fastest GPU measured so far |
 | Intel Arc Pro B-series (Battlemage) | **Should**: a Pro B70's GPU report says NR runs there; not yet tried in a game |
-| Intel Arc A-series (A310 to A770, Alchemist) | **Experimental**: it computes correctly on all eleven cards reported so far (A380, A750, A770); an A770 reaches about 40 fps at 1280x720, with render scale 0.4 and network B |
+| Intel Arc A-series (A310 to A770, Alchemist) | **Experimental**: on Windows it computes correctly on every card reported so far, A380, A750 and A770 ([#56](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/56)); an A770 reaches about 40 fps at 1280x720, with render scale 0.4 and network B. Not on Linux for now: Mesa computes NR's matrix shape wrong there ([#48](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/48)) |
 | Intel graphics without XMX engines | **No**: NR runs on XMX |
 
 Not sure? `nr_gpu_probe.exe`, in the release, says in under a minute whether NR runs on your GPU
@@ -66,15 +77,18 @@ You need:
 Then:
 
 1. Extract the release into a folder of its own and keep it there. Run **`NR-Setup.exe`**.
-2. Choose your `nvngx_dlssnr.dll`, the game's `.exe` and its graphics API, then press **Check**
-   and **Install NR**. The first install also measures NR on your PC, in under a minute.
+2. Choose your game under **My games**, which lists the games on your PC with the graphics APIs
+   their files carry, or browse to its `.exe` yourself. Choose your `nvngx_dlssnr.dll`, then press
+   **Install NR**: it checks the game first, says what it will do, and waits for your OK. The
+   first install also measures NR on your PC, in under a minute.
 3. Start the game the way you always do: Steam, Epic, a shortcut. In a DirectX 12 game, choose
    **XeSS** as the upscaler, or **FSR 3** where the game has no XeSS.
 4. In the game, **Home** turns NR on and off, and **Insert** opens its panel: render scale,
    network, profile, strength and the rest, changed as you play, and a frame counter, which can
    also stay in a corner. In Hogwarts Legacy, profile **hogwarts** is the look NVIDIA and the
    game's developers chose for DLSS 5: milder than `standard`, faces milder still.
-5. To take it out, **Remove NR** puts the game's folder back as it was.
+5. To take it out, **Remove NR** puts the game's folder back as it was. After a new release, a
+   game with NR from an older one says **NR needs updating**: choose it and press **Update NR**.
 
 Every button, the speed test, and setup without the window are in
 [the release guide](docs/RELEASE-QUICKSTART.md), which is also the README inside the ZIP. On
@@ -115,6 +129,8 @@ date; a later release can do better or worse.
 | Mortal Kombat 11 | Arc 140V | Windows, DirectX 11 through DXVK, network B | 46 fps at 1280x720 and render scale 0.4, about 11.5 at render scale 1.0 | 2026-11-12 |
 | Hogwarts Legacy through FSR 3.1 | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1 (FidelityFX 1.0.1), network B | about 16 fps at 1920x1080 and render scale 0.4 in play, and about 19 with setup's "Faster, experimental" (the network on every other frame), the game's frame generation x4 on top; profile `hogwarts` | 2026-11-20 |
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
+| Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |
+| Tomb Raider (2013) | Arc B580, a player's report ([#49](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/49)) | Windows, DirectX 11 (32-bit) through DXVK | 37-40 fps with network A at 1080p Ultra and render scale 0.45, about 52 with network B | 2026-11-22 |
 | Euro Truck Simulator 2 | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | 21-22 fps at 1920x1080 and render scale 0.4 with network B; 6 at full render scale | 2026-11-04 |
 | Star Wars Battlefront II (2017) | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | about 22 fps at 1920x1080 and render scale 0.4 with network B, once the player kept the PC's other Vulkan layers out (`VK_LOADER_LAYERS_DISABLE=~implicit~`) | 2026-11-04 |
 | Alien: Isolation | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | 17-18 fps | 2026-11-04 |

@@ -68,7 +68,7 @@ that upscales after its tone map, as OptiScaler's XeSS did in issue #46) is take
 picture since 0.0.7: NR is handed its bytes as they are, and the answer goes back with the game's
 alpha. Such an output never takes the edit cache, whose passes work in scene light.
 
-Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, after 0.0.7,
+Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, since 0.0.7.5,
 on unless `nr-xess.txt` says `shrink=0`): the daemon gets the very frame it would make of the output
 at its render scale, and the change is laid on the whole output as the daemon lays it, so the
 picture is the same and the passes around the network work on the smaller frame (on Arc 140V 4.7

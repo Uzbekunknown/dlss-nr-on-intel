@@ -11,8 +11,8 @@ compatible `nvngx_dlssnr.dll` (Hogwarts Legacy carries one since its DLSS 5 upda
 `Engine\Plugins\Runtime\Nvidia\StreamlineCore\Binaries\ThirdParty\Win64`); on Linux, also **Python 3** with `numpy` and
 `safetensors`. You do not need a compiler or the Vulkan SDK. Arc B570/B580
 and supported Lunar Lake Xe2 iGPUs are the current targets. Arc A-series (A310 to
-A770) is experimental: NR has computed correctly on all eleven cards reported so far (A380,
-A750, A770), at speeds that vary. If you
+A770) is experimental: on Windows NR has computed correctly on every card reported so far (A380,
+A750, A770; issue #56), at speeds that vary. If you
 have one, double-click `nr_gpu_probe.exe` in this folder: in under a minute it says whether NR
 runs on the card and how long its network takes there, without NVIDIA's DLL, and writes
 `nr-gpu-report.txt`. Post that file with the **Arc A-series report** issue template.
