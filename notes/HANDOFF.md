@@ -116,8 +116,10 @@ is deleted here, and its entry keeps the story.
   outputs, and the in-game panel draws there too. No other game has run it yet (Open items).
 - **Speed on this laptop.** Network B at 1280x720 and render scale 0.4 takes about 12 ms, the GPU
   path's whole frame 13.4-13.9 (`src/bench/gpu_frame_stages.py`, Windows), and Mortal Kombat 11
-  runs at 48-51 frames a second there. Network A at 1920x1080 and 1.0 takes 273 ms on Linux. The
-  README's table is `nr_knobs.RATES`, measured with `src/bench/live_rates.py --warmup 3`.
+  runs at 48-51 frames a second there. Network A at 1920x1080 and 1.0 takes 273-275 ms on Linux.
+  The README's table is `nr_knobs.RATES`, measured with `src/bench/live_rates.py` in the balanced
+  power profile (12-04): this laptop has had power-saver on since 12-01, which adds 3-5 ms a
+  frame at small sizes and 11-13 % at large ones to the round trip, not to the GPU's time.
 - **On players' GPUs** (`notes/players-20261103.md`): a B580 runs network A at 1280x720 and 0.4 in
   8-9 ms, ~3.9x an A770, which pays ~55 us a pass whatever the field. A-series cards compute NR's
   8x16x16 shape exactly on Windows though they do not offer it; under Mesa an A750 computes it
@@ -247,6 +249,65 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## `fromgemini` is on `newnr`; the packed loads on the daemon's path; the Windows-only defaults on Mesa again; the published frame times measured again (2026-12-04, later, Linux, branch `newnr`)
+
+At the owner's word: carry on with Linux's work while away, and look at the Windows side's local
+branch `fromgemini`. Arc 140V, Mesa 26.2.7, Linux 7.2.15, on AC; a logind inhibitor kept the
+laptop awake through the runs.
+
+- **`fromgemini`**, and `gemini-gates` beside it, read in the Windows side's checkout without
+  writing there (fetched here as `refs/remotes/windows/*`, not pushed): eight commits of 12-03 on
+  `cce39ea`, `gemini-gates` three more. Every code commit has its equivalent on `newnr` (`git
+  cherry`): the 12-03 kernels, `f68cf5e`, `1c44768`, `14f1e92`, `2ffc72c`, `ea815e9`, `16be595`,
+  `5981040` and `e7f25d4`. Their HANDOFF texts are the first forms of "Kernel optimisations on
+  Intel Arc 140V" and of the 12-03 Windows check. Nothing there is missing from `newnr`, and its
+  Mesa side is the entry below and this one.
+- **The packed loads on the daemon's path** (`gpu_frame_stages.py`, B, three rounds alternating
+  `XMX_STAGED_WINDOW_PACKED=0` and the default): the network 2.3-2.5 % faster on the GPU image
+  path and on the C frame, at 1280x720 and 1920x1080 at 0.4. Linux's default path's whole frame
+  at 1920x1080@0.4 40.2-41.2 -> 37.6-39.8 ms; at 1280x720@0.4 level, within the host's noise.
+  Exact outputs in every run.
+- **The Windows-only defaults on Mesa again, with the 12-03 kernels**, each forced on. The same
+  bytes: the GPU checks 41 of 41 with each, but with `XMX_E4M3_WEIGHTS=1`
+  `test_staged_packed.py`'s worker on the unpacked loader is refused at init, by design; the
+  heads at the five fields the default's with each and with all four. Timed as below (the first
+  four in one set of 150 runs, the 16-bit block in one of 60):
+
+  | | B 1152x1920 | B 576x1024 | B 320x512 | A 576x1024 | A 320x512 |
+  | --- | --- | --- | --- | --- | --- |
+  | fused kernels' weights by column | +9.9 %, 0 of 6 | +9.7 %, 0 of 6 | +9.1 %, 0 of 6 | +5.8 %, 0 of 6 | +9.1 %, 0 of 6 |
+  | bottleneck's weights as E4M3 | +4.0 %, 0 of 6 | +10.0 %, 0 of 6 | +4.7 %, 1 of 6 | +1.4 %, 2 of 6 | +2.6 %, 1 of 6 |
+  | weights by column | +6.1 %, 0 of 6 | +6.5 %, 0 of 6 | +2.0 %, 2 of 6 | +7.7 %, 0 of 6 | +4.7 %, 1 of 6 |
+  | staged GEMM read column first | +2.8 %, 0 of 6 | +1.8 %, 0 of 6 | +1.6 %, 1 of 6 | +2.6 %, 0 of 6 | +3.9 %, 1 of 6 |
+  | 16-bit window block alone | -0.4 %, 6 of 6 | -0.1 %, 3 of 6 | +0.7 %, 2 of 6 | -0.4 %, 4 of 6 | -1.9 %, 4 of 6 |
+
+  - By column, the feed-forwards take 38-43 % longer and the window blocks 11-13 %, as on 11-16;
+    the E4M3 decode, the weights by column and the column-first read cost the staged GEMMs 3-18,
+    6-15 and 5-7 %. Mesa keeps float16 subnormals, so the E4M3 weights do run there: the decode
+    costs more than Mesa's bottleneck waits on its weights.
+  - So Mesa's defaults stay as they are; libxmx's comments say what Mesa measured (`044c641`).
+- **The published frame times measured again** (`4c4debb`). docs/SETTINGS.md's table
+  (`nr_knobs.RATES`: network A through the socket, `live_rates.py`) dated from 10-18. Run again,
+  the round trips read 4-22 % slower than it, though the network is faster:
+  - This laptop has had the power-saver profile since 12-01 (`powerprofilesctl`), which sets the
+    CPU's energy preference to power. In balanced the same rows take 3-5 ms less at the small
+    sizes and 10-12 % less at the large ones; the GPU's time does not move (1950 MHz in every
+    profiled run above).
+  - `fe00b06`, the code that measured the old table, built in a worktree and run again here in
+    balanced, reads 6-14 % above its own table, and today's code 5-15 % below it: the machine
+    moved as well as the code (kernel, Mesa, microcode and firmware updated on 11-11 and 11-13;
+    the profile the old table ran in is not recorded).
+  - The table is now balanced's, six runs: 26.6, 26.1, 25.9, 25.8, 30.8, 47.1 and 104.0 ms
+    (24.6-110.6 before), a row's runs within 7 %; its note says to look at the power profile and
+    swap first. `min_extent`'s example 27 and 16 ms (25 and 14 before). `render_scale`'s "about
+    130 ms per megapixel of network frame, plus 10-20 ms" still holds (130 between the 0.26- and
+    0.70-megapixel network frames, 12-14 ms beside them). A at 1920x1080 and 1.0 takes 275 ms.
+  - The profile was set to balanced for those runs and back to power-saver after each.
+- **Not run:** a game, B in a game (Open items, Linux); the clock hint on battery.
+
+**Next on Linux:** the owner's word on pushing `4c4debb`, `044c641` and this entry. **Next on
+Windows:** nothing.
 
 ## The 12-03 paths on Mesa: the same bytes; the window gather's packed loads on by default there, the other three off (2026-12-04, Linux, branch `newnr`)
 
