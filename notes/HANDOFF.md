@@ -287,6 +287,12 @@ laptop awake through the runs.
     6-15 and 5-7 %. Mesa keeps float16 subnormals, so the E4M3 weights do run there: the decode
     costs more than Mesa's bottleneck waits on its weights.
   - So Mesa's defaults stay as they are; libxmx's comments say what Mesa measured (`044c641`).
+- **Mesa against `one-build`** (`32cefa8`, before the 12-03 kernels, built in a worktree; 90
+  runs, the three rotated as above): the head 1.3-5.0 % faster by the median, in 4-6 of 6 pairs
+  at each field; the head with `XMX_STAGED_WINDOW_PACKED=0` level with `one-build`, -0.9 to +1.4
+  %, its window blocks and feed-forwards too. So on Mesa itself, not only with Mesa's defaults
+  forced on Intel's Windows driver (12-03), the rest of the 12-03 kernels change no speed, and
+  the packed loads are Mesa's whole gain.
 - **The published frame times measured again** (`4c4debb`). docs/SETTINGS.md's table
   (`nr_knobs.RATES`: network A through the socket, `live_rates.py`) dated from 10-18. Run again,
   the round trips read 4-22 % slower than it, though the network is faster:
