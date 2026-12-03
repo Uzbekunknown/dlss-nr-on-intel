@@ -241,6 +241,77 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## The 12-03 kernels checked on Windows; Mesa keeps its own paths (2026-12-03, Windows, branch `newnr`)
+
+The Next on Windows of the entry below, at `16be595`, under the maintainers' rule for it: where a
+change speeds up Intel's Windows driver and may slow Mesa, Windows takes the fast path and Mesa
+keeps its own. Arc 140V, Intel 101.9150, Windows 11, on battery.
+
+- **Checked at `16be595`, against `one-build` (`32cefa8`):** MSVC `build_win.bat` and
+  `build_xess.bat` with no warning; CTest 69 of 69; `test_window_block`, `test_ffn_fused`,
+  `test_frame_execution` and `test_ffn_batch.py --gpu` bit-exact with each switch on and off and
+  with every switch at Mesa's default; `test_gemm_e4m3`, `test_gemm_by_column`, `test_glue`,
+  `test_global_attention`; `frame_replay.py`'s heads the same in both trees at five fields (B
+  576x1024 `edcbf478`, 320x512 `df409ac4`, 1152x1920 `404b5161`; A 320x512 `3e37b87c`, 576x1024
+  `46f995cc`), with Windows' defaults and with Mesa's.
+- **Four of its changes reached Mesa**, though timed on Windows only: the staged GEMM's window
+  gather on its packed loads (`ccfe8c1`); float32 outputs stored 16 bytes at a time (`9dfd313` in
+  the fused feed-forward, `2ffc72c` in the staged GEMM); the 128x64 staged build (`2ffc72c`, on for
+  every driver); and the branched blocks' feed-forward in one pass (`14f1e92`, on for every
+  driver: without the hand-offs and the weights by column it is the plain fused pass, which was
+  slower than the two grouped GEMMs at every extent but 720p when it was removed on 11-04). The
+  rest already kept to Intel's driver: the wide window blocks need the hand-offs, and the
+  32-channel weights by column and the 512-channel E4M3 weights follow that driver's switches.
+- **So, on top of them** (`5981040`): constants 12 (`STAGED_WINDOW_PACKED`) and 13
+  (`VEC4_STORES`) of `gemm_staged.comp` and `ffn_fused.comp`, and the 128x64 build, on for
+  `VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS` alone (`XMX_STAGED_WINDOW_PACKED`, `XMX_VEC4_STORES`,
+  `XMX_STAGED_WIDE`: 0 or 1 on any driver); `Runtime.fuse_branched_ffn`, unset, only where the
+  fast path runs as `xmx_rec_ffn` decides it (weights by column, the hidden layer in registers,
+  the direct epilogue). The 512-channel E4M3 weights need the window gather's packed loads, the
+  one loader that reads an E4M3 B beside a gathered A: without them they stay half, and libxmx
+  refuses the pair (`test_gemm_e4m3` checks it with `XMX_STAGED_WINDOW_PACKED=0`). With Mesa's
+  defaults forced here the runtime takes none of the new paths. `docs/WINDOWS.md` says so.
+- **Checked with them:** MSVC with no warning; CTest 68 of 69, `publish_check` failing on
+  `libxmx.c` until it was listed (below); the unit tests and the five heads as above, with
+  Windows' defaults and with every switch at Mesa's.
+- **Timed** (`frame_profile.py --warm 25 --runs 5`, device ms, every run its own process; 6 pairs,
+  4 with `one-build` first and 2 with the branch first; the clock at 1880-1950 MHz while busy;
+  quiet after, not before, as CTest had just ended; one pair straddled a standby of the system and
+  reads as the rest):
+
+  | | `one-build` | with the kernels, gated | median |
+  | --- | --- | --- | --- |
+  | B 1152x1920 | 145.1-157.3 | 110.5-118.4 | -23.7 %, 6 of 6 pairs |
+  | B 576x1024 | 37.5-48.9 | 31.4-35.8 | -14.9 %, 6 of 6 |
+  | A 576x1024 | 72.4-92.4 | 60.7-74.4 | -19.0 %, 6 of 6 |
+  | A 320x512 | 23.7-27.4 | 20.3-26.4 | -11.0 %, 6 of 6 |
+
+  With every switch at Mesa's default (3 rounds, the order rotated), the gated build is level with
+  `one-build` (B 1152x1920 160.5-167.8 against 161.9-171.3 ms, B 576x1024 44.4-48.0 against
+  45.7-47.5, A 320x512 30.5-31.1 against 30.2-32.1), and `16be595` as it was reads 6.8-8.9 %
+  faster on this driver's compiler (B 1152x1920 151.7-157.7): its plain branched feed-forward took
+  37-39 ms against the grouped GEMMs' 26-27, and the other three paths more than made that up.
+  Mesa's compiler is another; nothing here says how they go there.
+- **The XeSS passes (`cce39ea`) are not the same bytes.** SHRINK computes sRGB with `pow` where it
+  took the CPU's table, as ENCODE does: in `test_nr_xess`'s shrink cases 154-165 of 73 728
+  channels a level away from the CPU (60 with R10G10B10A2), against 0-1 at `one-build`, inside the
+  test's one-level tolerance. SPREAD's degree-5 `linear_from` and its rearranged knee move its worst
+  error from 0.0078 to 0.0079 (R16G16B16A16) and from 0.062 to 0.063 (R11G11B10). Its gain, by its
+  own D3D12 timestamps, is 50-90 us a frame at 4K. Left as it is.
+- **`libxmx.c` passed `publish_check`'s 200 KB** with the gates (202 KB; `ea815e9` had trimmed
+  comments to keep `16be595` at 199.9 KB). It is in `DELIBERATE` now: the runtime is one
+  translation unit on purpose, its state one static struct, and its size is meant.
+- **Not run:** Linux; a B580 or an A-series card, where all five paths are on by default (the
+  wide window blocks only where the probe agrees); a game.
+
+**Next on Linux:** once it lands, `make test` in both memory modes and CTest; then each path on
+Mesa against the default, rounds alternating: `XMX_STAGED_WINDOW_PACKED=1`, `XMX_VEC4_STORES=1`,
+`XMX_STAGED_WIDE=1`, and `NR_FUSE_BRANCHED_FFN=1` (the plain fused pass there). A path that is
+faster there goes on by default for Mesa too. **Next on Windows:** nothing for this; the next
+release carries it.
+
+---
+
 ## Kernel optimisations on Intel Arc 140V (2026-12-03, Windows, branch `newnr`)
 
 Optimisation series based on `one-build` (`32cefa8`), measured on Intel Arc 140V (driver `101.9150`, Windows 11) with paired interleaved runs monitored by `gpu_clock.py`.
