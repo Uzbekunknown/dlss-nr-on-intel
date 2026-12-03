@@ -45,8 +45,8 @@ KNOBS = (
         "The network's frame is padded, by mirroring the picture, to at least this many "
         "pixels on a side. 320 is what NVIDIA's own driver does; the network itself runs "
         "down to 128. At small live sizes most of a 320 frame is padding, so a lower floor "
-        "is much faster — on an Arc 140V, 512x288 at scale 0.35 takes 25 ms a frame at "
-        "320 and 14 at 128 — and draws a somewhat different picture, since the network no "
+        "is much faster — on an Arc 140V, 512x288 at scale 0.35 takes 27 ms a frame at "
+        "320 and 16 at 128 — and draws a somewhat different picture, since the network no "
         "longer sees a mirrored copy of the scene around it. Neither is wrong; compare them "
         "in a game. It changes nothing once the scaled frame is larger than this anyway.",
     ),
@@ -136,26 +136,30 @@ BY_NAME = {knob.name: knob for knob in KNOBS}
 DEFAULTS = {knob.name: knob.default for knob in KNOBS}
 
 # The whole round trip, median of nine frames each, measured by `src/bench/live_rates.py`
-# on 2026-09-26 — the daemon's own cost, with no game competing for the GPU. `nr-ctl rates`,
+# on RATES_MEASURED — the daemon's own cost, with no game competing for the GPU. `nr-ctl rates`,
 # the panel and docs/SETTINGS.md all read this one table; the page's copy is generated from it
 # by `src/tools/knob_doc.py`, because the hand-written one went two days out of date the
 # moment the host passes moved to C and then stayed wrong for a week.
 RATES = (
-    (512, 288, 0.35, 24.6),
-    (512, 288, 0.50, 25.1),
-    (640, 360, 0.35, 25.8),
+    (512, 288, 0.35, 26.6),
+    (512, 288, 0.50, 26.1),
+    (640, 360, 0.35, 25.9),
     (640, 360, 0.50, 25.8),
     (854, 480, 0.50, 30.8),
-    (1024, 768, 0.55, 50.1),
-    (1920, 1080, 0.55, 110.6),
+    (1024, 768, 0.55, 47.1),
+    (1920, 1080, 0.55, 104.0),
 )
-RATES_MEASURED = "2026-10-18"
+RATES_MEASURED = "2026-12-04"
 # What a reader of the table needs and the numbers cannot say. Empty when there is nothing.
-RATES_NOTE = ("Medians of six runs of `live_rates.py --warmup 3`, with 1.3 GiB in zram and 9.7 "
-              "GiB available; a row's runs spread up to 6 %, and the tool's default warm-up of 25 "
-              "frames reads the same. On 2026-09-23, with 5.5 GiB in zram and the kernel's "
-              "memory-pressure figures rising, 1920x1080 ran anywhere from 322 to 463 ms: if "
-              "that row is much slower for you, look at swap before anything else.")
+RATES_NOTE = ("Medians of six runs of `live_rates.py` in the balanced power profile, with no "
+              "swap in use and 10 GiB available; a row's runs spread up to 7 %. In the "
+              "power-saver profile, which sets the CPU's energy preference to power, the same "
+              "rows took 3-5 ms longer at the small sizes and 11-13 % at the large ones. On "
+              "2026-09-23, with 5.5 GiB in zram and the kernel's memory-pressure figures rising, "
+              "1920x1080 ran anywhere from 322 to 463 ms. If a row is much slower for you, look "
+              "at the power profile (`powerprofilesctl get`) and at swap before anything else. "
+              "The table of 2026-10-18 read 24.6-110.6 ms: its code, run again here now, reads "
+              "6-14 % above what it read then, and today's code 5-15 % below that code.")
 
 
 def clamp(knob, value):

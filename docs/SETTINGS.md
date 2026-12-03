@@ -9,19 +9,19 @@ and in the setup window's **NR controls**, on Linux with `nr-panel`, `nr-ctl` or
 
 <!-- rates:begin -->
 
-Measured on this project's Arc 140V under Linux, through the socket on 2026-10-18 by `python3 src/bench/live_rates.py`, on network A — the whole round trip a game waits for, median of nine frames, not graph time alone:
+Measured on this project's Arc 140V under Linux, through the socket on 2026-12-04 by `python3 src/bench/live_rates.py`, on network A — the whole round trip a game waits for, median of nine frames, not graph time alone:
 
 | swapchain | render scale | ms | fps |
 | --- | ---: | ---: | ---: |
-| 512x288 | 0.35 | 25 | 40.7 |
-| 512x288 | 0.50 | 25 | 39.8 |
-| 640x360 | 0.35 | 26 | 38.8 |
+| 512x288 | 0.35 | 27 | 37.6 |
+| 512x288 | 0.50 | 26 | 38.3 |
+| 640x360 | 0.35 | 26 | 38.6 |
 | 640x360 | 0.50 | 26 | 38.8 |
 | 854x480 | 0.50 | 31 | 32.5 |
-| 1024x768 | 0.55 | 50 | 20.0 |
-| 1920x1080 | 0.55 | 111 | 9.0 |
+| 1024x768 | 0.55 | 47 | 21.2 |
+| 1920x1080 | 0.55 | 104 | 9.6 |
 
-Medians of six runs of `live_rates.py --warmup 3`, with 1.3 GiB in zram and 9.7 GiB available; a row's runs spread up to 6 %, and the tool's default warm-up of 25 frames reads the same. On 2026-09-23, with 5.5 GiB in zram and the kernel's memory-pressure figures rising, 1920x1080 ran anywhere from 322 to 463 ms: if that row is much slower for you, look at swap before anything else.
+Medians of six runs of `live_rates.py` in the balanced power profile, with no swap in use and 10 GiB available; a row's runs spread up to 7 %. In the power-saver profile, which sets the CPU's energy preference to power, the same rows took 3-5 ms longer at the small sizes and 11-13 % at the large ones. On 2026-09-23, with 5.5 GiB in zram and the kernel's memory-pressure figures rising, 1920x1080 ran anywhere from 322 to 463 ms. If a row is much slower for you, look at the power profile (`powerprofilesctl get`) and at swap before anything else. The table of 2026-10-18 read 24.6-110.6 ms: its code, run again here now, reads 6-14 % above what it read then, and today's code 5-15 % below that code.
 
 That is the daemon's own cost with nothing else on the GPU. A game adds its own frame to it: **Tekken 7** ran at **30 fps at 800x450** with the render scale at 0.35, and 27 at 0.6, in a live session on 2026-09-27 — against 10.5 fps at 640x360 on 2026-09-16 (`notes/phase59`).
 
@@ -79,7 +79,7 @@ The only knob that changes the frame rate. The network draws its detail on a fra
 
 `128` to `320`, step `64`, default `320`
 
-The network's frame is padded, by mirroring the picture, to at least this many pixels on a side. 320 is what NVIDIA's own driver does; the network itself runs down to 128. At small live sizes most of a 320 frame is padding, so a lower floor is much faster — on an Arc 140V, 512x288 at scale 0.35 takes 25 ms a frame at 320 and 14 at 128 — and draws a somewhat different picture, since the network no longer sees a mirrored copy of the scene around it. Neither is wrong; compare them in a game. It changes nothing once the scaled frame is larger than this anyway.
+The network's frame is padded, by mirroring the picture, to at least this many pixels on a side. 320 is what NVIDIA's own driver does; the network itself runs down to 128. At small live sizes most of a 320 frame is padding, so a lower floor is much faster — on an Arc 140V, 512x288 at scale 0.35 takes 27 ms a frame at 320 and 16 at 128 — and draws a somewhat different picture, since the network no longer sees a mirrored copy of the scene around it. Neither is wrong; compare them in a game. It changes nothing once the scaled frame is larger than this anyway.
 
 ### `profile` — which way to trade skin texture against highlights, and its colour grade
 
