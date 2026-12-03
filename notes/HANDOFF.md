@@ -101,7 +101,10 @@ is deleted here, and its entry keeps the story.
     the main line (`one-build`, below, 12-01; on `newnr` since 12-03);
   - the 64- and 128-channel window blocks and the branched feed-forwards in one pass each, a
     128x64 staged build, the window gather on packed loads and 16-byte stores: 11-24 % off the
-    network on Intel's Windows driver, where alone they are on by default (below, 12-03).
+    network on Intel's Windows driver, where alone they are on by default (below, 12-03);
+  - the setup window's list of the PC's games, with the APIs and upscalers their files show and
+    NR's way into each, beside choosing the executable; Install NR checked and confirmed first,
+    and NR from another release labelled and updated (below, 12-03).
 
   `media` holds the README's pictures; `improve-int8` keeps the INT8 experiments.
 - **Two networks.** A is NVIDIA's 310.8 model. B (310.9.16's `hnet-crazy-cuckoo-small-fp8`) is A's
@@ -182,6 +185,9 @@ under that date. A closed item is deleted; its entry keeps the story.
   behind AMD's FSR upscaler standing in. Untested: XMX-SR itself, FSR 4 there, and what
   OptiScaler's FSR 4 preset and model hooks miss now that they scan NR's DLL. The 0.0.7.5
   pre-release is with #53's reporter, who has XMX-SR (issuecomment-7288263873, 12-01).
+- Games from the Xbox app or the Microsoft Store (GDK, #55): the setup window lists them and
+  takes their locked executable as 64-bit, but no such game has been tried, nor whether setup
+  can write into their folder (below, 12-03, the list of games).
 - FSR 3.1 without OptiScaler: a game with FSR 3.1 and no XeSS, FidelityFX SDK 2.0's loader, FSR's
   own frame generation, and whether setup should offer the choice of upscaler where a game has
   both (archive, 11-12).
@@ -242,6 +248,141 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Install NR checks the game first and says what it will do; NR from another release is labelled and updated (2026-12-03, Windows, branch `newnr`)
+
+At the maintainers' word, on the list of games below. Arc 140V, Intel 101.9150, Windows 11.
+
+- **Found on the way:** an installation knew only the release folder that made it
+  (`.windows-wizard-owner.json`), and `_owned_installation` refused every other. A player's next
+  release goes into a folder of its own and the old one is often deleted, so the game kept NR
+  whose daemon, weights and Python were gone, and no release could update it or take it out. On
+  this machine DOOM and MKKE have such an installation, from 0.0.1's deleted folder.
+- **`installation_state`** compares an installation with this release: every file `_copy_runtime`
+  copies (`_runtime_sources`, the same ignore list) by the size and time `copy2` keeps, hashed only
+  where they differ, and every file it placed beside the game (the proxy, DXVK, NR's XeSS or
+  FidelityFX DLL) by its recorded hash; and whether the folder that made it is still there. The
+  owner record carries the release's version from now on (`release-metadata.json`).
+- **Install NR and Remove NR take over** an installation another release made for the same
+  executable (`_owned_installation(adopt=True)`); for another executable they refuse and name it.
+  Turning NR on or off and pacing stay with the release that made it, until Install NR.
+- **Check, before Install NR writes** (`validate`): `game_folder_writable` (a file made and
+  removed in the game's folder, and for DirectX 12 the upscaler's; Windows' rights, not the
+  read-only flag), `game_disk_space` (the runtime's size and 64 MB), warnings `anticheat`
+  (EasyAntiCheat or BattlEye beside the game or up to three folders above it) and `nr_update`;
+  and a `plan` (where NR goes, which of the game's files it sets aside, the update).
+- **The window:** Install NR runs Check first; when it passes (or only Python's packages are
+  missing, which Install NR prepares) a confirmation says the game, NR's way in, the folder, the
+  files set aside, and each warning, and installs only on OK. The list labels a game whose NR
+  differs from this release, or whose release folder is gone, "NR needs updating" (its release
+  named: the version, else the old folder's name); choosing it fills in the executable and the
+  API NR was installed for, the note says so, and Install NR reads Update NR.
+- **Checked:** `test_windows_wizard` 121 (6 new: current until the release changes, another
+  release's installation updated and removed, a release folder gone, another executable refused,
+  the plan and what the game's folder allows, the write check leaving nothing);
+  `test_game_library` 21 (NR from an older release); the window's self-test, 117 controls and 266
+  keys (the label, Update NR, the confirmation's text, Check then the word then Install NR, four
+  cases); eight mutations of the core and the list and three of the window, each caught. The
+  check run through the bridge on MKKE (in a release-like root without the runtime): its
+  installation from 0.0.1 taken over, the folder writable, space enough; the confirmation's text
+  from that result in English and Russian; nothing left in the game's folder.
+- **Update NR in a game, through the window:** the next release is 0.0.8 (the maintainers'
+  word); a release folder `dlss-nr-windows-0.0.8` assembled from this tree (`deploy.bat --release
+  --skip-build`), with the weights copied in. Mortal Kombat Komplete Edition (32-bit, DirectX 9
+  through DXVK) had NR from 0.0.1's deleted folder. That window, driven by a scratch copy of itself
+  that picked the game, pressed the button, took the confirmation's OK and skipped the speed test:
+  the list said "NR needs updating" and the button Update NR; Check ran, the confirmation said
+  "Update NR in Mortal Kombat - Komplete Edition? ... DirectX 9 through DXVK ... came from another
+  release (dlss-nr-windows-7f9c364)", Install NR ran, and the list, read again by itself, said "NR
+  installed", the button Install NR; 13 s in all. After it: the owner record names 0.0.8 and its
+  folder, `installation_state` reads it current, every file NR placed is 0.0.8's, the
+  environment names 0.0.8's Python and daemon. Against a snapshot of the game's folder taken
+  before: of its 20 top-level files only `vulkan-1.dll`, NR's proxy, changed (0.0.1's DXVK files
+  were 0.0.8's bytes already), nothing added or removed, no folder changed, no write check or
+  stage left. The old `dlss-nr` is kept beside the logs (not in the tree). DOOM's NR from 0.0.1 is
+  left as it was.
+- **The game after the update:** MKKE started four times through the 0.0.8 bridge (the window's
+  Launch game and Enable NR; a script, not in the tree; the screen unlocked, on AC), its status
+  read every 5 s, then Disable NR and WM_CLOSE. With NR on: 586, 578 and 604 frames in about 27 s,
+  0 refused, 1920x1200 through DXVK and the GPU path (`gpu-shared`), network A at 768x448 (scale
+  0.4), 43-44 ms a frame, the GPU 36 ms of it; the daemon's start-up checks passed (the matrix
+  shape exact on 8192 of 8192 values) and it ended with the game. Network A, not B: the weights
+  were copied in before Install NR, which keeps a profile's A where B was there before it.
+- Once in the four runs the game crashed as it closed, inside DXVK's `d3d9.dll`, with only the
+  game's own code on the faulting thread's stack; the maintainers set it aside, and its dump was
+  taken out of the game's folder.
+- **Not run:** a game the Xbox app installed.
+
+**Next on Linux:** `make test` (Python only). **Next on Windows:** the release.
+
+## The setup window lists the PC's games, with the APIs and upscalers their files show (2026-12-03, Windows, branch `newnr`)
+
+At the maintainers' word: players choose a game from a list, or its executable as before, and see
+which graphics APIs it carries. Arc 140V, Intel 101.9150, Windows 11, native Python 3.12.
+
+- **Where the games come from** (`src/tools/game_library.py`, standard library only). Steam's
+  `libraryfolders.vdf` and `appmanifest_*.acf` (fully installed only; Proton, the Linux runtimes
+  and the redistributables left out); Epic's manifests (`*.item`), and the launcher of 2026
+  installed for one user, whose `installations.jsonl` (the last line of an installation) and
+  catalog cache (titles) are under `HKCU\Software\Epic Games\EpicGamesLauncher\AppDataPath`;
+  GOG's and Ubisoft's registry keys; the Xbox app's `.GamingRoot` at a drive's root and each
+  game's `Content\MicrosoftGame.config`; and Windows' list of installed programs, where a program
+  counts only if an executable of it draws and reads a gamepad or carries a store's or an engine's
+  library (EA's `__Installer`, Battle.net's uninstaller, repacks), store launchers aside. Read in
+  DLSS Swapper (GPL-3.0, nothing copied) for the Xbox, EA and Ubisoft formats; Steam's, Epic's and
+  the 2026 launcher's on this machine.
+- **What a game's files show.** The executable the launcher names, or the one most like the
+  game's (it draws, reads a gamepad, is large, has the game's name or initials, is no tool and no
+  one API's build); an Unreal starter goes to `<project>\Binaries\Win64`. The labels are the
+  import and delay-load tables, a loader named in the file beside a function only that API has
+  (`vulkan-1` with `vkGetInstanceProcAddr`), renderer DLLs beside it (Source 2), other builds
+  beside it (`MK11_DX12.exe`, `DOOMx64vk.exe`, `bin\x64_dx12`), D3D12's runtime folder, and the
+  upscalers' DLLs found where setup's own search finds XeSS. Direct3D 9 beside 11 or 12 in one
+  module is PIX's markers and not shown. **Per section 4's trap, an engine's executable is not
+  taken at its word:** Unreal's carries every RHI, so its games show Direct3D 11 and 12 only;
+  Unity's player, Direct3D 11 (and 12 with its runtime beside it).
+- **NR's way in**, first offered: DirectX 12 where the game has XeSS, FSR 3.1 or OptiScaler set
+  up; then DXVK for DirectX 8-11; then Vulkan, with the build that draws with it. Otherwise why
+  not: OpenGL alone, DirectX 12 without an upscaler NR stands in front of, nothing found, or no
+  executable. Also: NR installed (`dlss-nr\game-files.json` beside it), EasyAntiCheat or BattlEye
+  beside the game.
+- **The window** (`dist-tools/windows-wizard.ps1`): card 1 is the game, with **My games** and
+  **Choose the .exe**; a search box, the launchers with their counts, **Only games NR runs in**,
+  **Look again**; a row per game with its icon (Steam's own, the Xbox app's, else the
+  executable's), its labels (NR's API filled in), its launcher and NR's way or why not. A choice
+  fills in the executable and the Graphics API; another API chosen takes that build (DOOM's
+  Vulkan one), and a note under it says what the game must do (turn its XeSS or FSR on, run on the
+  API chosen). An executable typed in drops the choice. The list is its own job (`windows_wizard.py
+  games`), after discover, so the window stays usable; the result is kept in
+  `work\windows-games.json` and a game read again when its folder or chosen executable moved.
+  Texts in the four languages; the DLL and Python are card 2, the cards renumbered.
+- **#55 (a game the Xbox app keeps locked):** `game_architecture` takes an executable that cannot
+  be opened, under a GDK game's `MicrosoftGame.config`, as 64-bit, wherever setup read its
+  architecture; the list gives such a game DirectX 12 and its folder's upscalers.
+- **On this machine** (10 games: 7 Steam, 1 Epic, 2 repacks), 2.4-2.5 s the first time, 0.06 s
+  from the cache: Hogwarts Legacy DirectX 12 through XeSS (also FSR 3.1, DLSS), Mortal Kombat 11
+  DXVK with `MK11.exe` (its `MK11_DX12.exe` has no upscaler NR stands in front of), DOOM Vulkan
+  with `DOOMx64vk.exe`, Counter-Strike 2 DXVK or Vulkan (its render systems), DoA5, MKKE and PES
+  2017 DirectX 9 (32-bit), NEEDY GIRL OVERDOSE (Unity) DirectX 11, Wukong's benchmark DirectX 12
+  through XeSS, Geometry Dash "OpenGL alone". The Epic launcher and the uninstalled Worms and Guilty
+  Gear (registry entries with no folder) are not listed.
+- **Checked:** `test_game_library` 20 (new: each launcher's records, the labels, the ways, the
+  cache, the chosen game listed once); `test_windows_wizard` 115 (2 new, the locked GDK game);
+  `test_windows_wizard_bridge` 8 (the `games` action); `test_release` 22, `test_windows_setup`
+  14; the window's self-test, 117 controls and 252 keys (the list from a fixture, its filters and
+  choices in four languages); CTest's 13 tools and checks tests on MSVC's build; publish_check,
+  claims_check, build_check. Each new test fails on a broken copy (six mutations of the module and
+  the core, three of the window). The window run against a release-like root: the list in light
+  and dark themes, in English and Russian.
+- `windows-wizard.ps1` passed publish_check's 200 KB (226 KB with the list, 244 KB with the check
+  before Install NR; most of it the texts in four languages): it is in `DELIBERATE`, one script on purpose, the file NR-Setup.exe runs.
+- **Not run:** a GDK game (none here), GOG, Ubisoft, EA and Battle.net games (fixtures only), the
+  old Epic launcher's manifests (fixtures only), Install NR from the list into a game, Linux
+  (Python only, and `make test` runs the new suite).
+
+**Next on Linux:** `make test` (the new `test_game_library.py` and `test_windows_wizard.py`'s
+cases are Python). **Next on Windows:** the next release carries it; a GDK game through it when
+a player has one (#55).
 
 ## The 12-03 kernels checked on Windows; Mesa keeps its own paths (2026-12-03, Windows, branch `newnr`)
 
