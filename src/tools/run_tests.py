@@ -27,6 +27,15 @@ to learn that everything passed. --verbose prints every check's output whole whe
 
 The second memory mode changes only what opens the device: `XMX_STAGING=1 make test-gpu`
 runs the `gpu` and `heavy` checks and nothing else.
+
+GitHub's machines run the `cpu` checks of every commit pushed to `newnr` or `ci`
+(.github/workflows/checks.yml). Most of them read only the tree, so their result is the same
+on any machine; the ones marked `here` check what this machine has and GitHub's does not: the
+weights (test_nr_model.py's graph checks), or a library or fixture built here by this
+machine's compiler. When GitHub's run of the exact commit checked out here, on this system,
+passed its cpu checks, and the tree holds no change beside that commit, the others are not run
+again: the summary says so and names the run. `gh` asks; without it, or without a passing run,
+every check runs here. --here runs them here whatever GitHub says, and -k always does.
 """
 from __future__ import annotations
 
@@ -61,6 +70,7 @@ class Check:
     cwd: Path = ROOT
     expect: str | None = None      # passes when the output holds this, as `| grep -q` did
     system: str | None = None      # "windows" or "posix" for one system's checks only
+    here: bool = False             # checks this machine's own: the weights, or what it built
 
 
 def binary(path):
@@ -70,13 +80,14 @@ def binary(path):
     return str(found)
 
 
-def py(script, *args, kind, system=None):
+def py(script, *args, kind, system=None, here=False):
     return Check(" ".join((script, *args)), [sys.executable, str(ROOT / script), *args], kind,
-                 system=system)
+                 system=system, here=here)
 
 
 def exe(path, kind, system=None):
-    return Check(path, [binary(path)], kind, system=system)
+    """A fixture built here: what it runs is this machine's compiler's output."""
+    return Check(path, [binary(path)], kind, system=system, here=True)
 
 
 # The order is `make test`'s before this file, with CTest's two checks that `make test` lacked
@@ -164,10 +175,13 @@ CHECKS = [
     py("src/gpu/test_image_pipeline.py", "--full-model", kind="heavy"),
     py("src/gpu/test_resident.py", kind="heavy"),
     py("src/ref/test_frame_cache.py", kind="cpu"),
-    py("src/ref/test_native_image.py", kind="cpu"),
+    # libnr_image as this machine built it, against NumPy; without it, NumPy alone.
+    py("src/ref/test_native_image.py", kind="cpu", here=True),
     py("src/ref/test_topology.py", kind="cpu"),
-    py("src/ref/test_nr_model.py", kind="cpu"),
-    py("src/ref/test_temporal_controls.py", kind="cpu"),
+    # The graph checks need the logical weights; without them, the rest alone.
+    py("src/ref/test_nr_model.py", kind="cpu", here=True),
+    # With the weights, the network on the device (ResidentBackend); without them, a skip.
+    py("src/ref/test_temporal_controls.py", kind="heavy"),
     py("src/ref/test_dump_raw.py", kind="alone"),    # a timing gate: an idle machine
     py("src/ref/test_dump_geometry.py", kind="cpu"),
 ]
@@ -334,6 +348,55 @@ def execute(run, checks, args, times):
         run.run(check)
 
 
+GITHUB_WORKFLOW = "checks.yml"                  # .github/workflows/checks.yml
+GITHUB_JOB = {"posix": "Linux", "windows": "Windows"}   # each job's name starts so
+GITHUB_STEP = "run_tests.py --only cpu"         # and its step for the cpu checks holds this
+
+
+def github_passed(system):
+    """(run, commit) for a run of the workflow on GitHub that passed this system's cpu checks
+    on the commit checked out here, or (None, why not). Only a clean tree counts, and only a run
+    from a push or started by hand: a pull request's run tests a merge, not the commit."""
+    def ask(*argv):
+        try:
+            done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return done.stdout if done.returncode == 0 else None
+
+    commit = (ask("git", "rev-parse", "HEAD") or "").strip()
+    status = ask("git", "status", "--porcelain")
+    if not commit or status is None:
+        return None, "git cannot say which commit this is"
+    if status.strip():
+        return None, "the tree has changes beside its commit"
+    listed = ask("gh", "run", "list", "--commit", commit, "--workflow", GITHUB_WORKFLOW,
+                 "--json", "databaseId,event,status", "--limit", "20")
+    if listed is None:
+        return None, "gh could not ask GitHub"
+    try:
+        runs = json.loads(listed)
+    except ValueError:
+        return None, "gh's answer was not JSON"
+    for found in runs:
+        if found.get("event") not in ("push", "workflow_dispatch"):
+            continue
+        if found.get("status") != "completed":
+            continue
+        viewed = ask("gh", "run", "view", str(found["databaseId"]), "--json", "jobs")
+        try:
+            jobs = json.loads(viewed)["jobs"] if viewed else []
+        except (ValueError, KeyError):
+            continue
+        for job in jobs:
+            if not job.get("name", "").startswith(GITHUB_JOB[system]):
+                continue
+            if any(GITHUB_STEP in step.get("name", "") and step.get("conclusion") == "success"
+                   for step in job.get("steps", [])):
+                return (found["databaseId"], commit), None
+    return None, f"GitHub has no passing run of {commit[:7]} on {GITHUB_JOB[system]}"
+
+
 def interrupted(*_):
     raise KeyboardInterrupt
 
@@ -355,6 +418,9 @@ def main():
                         help="everything one at a time in the list's order, as make test was")
     parser.add_argument("--fail-fast", action="store_true", help="start nothing after a failure")
     parser.add_argument("--timeout", type=float, default=None, help="seconds a check may take")
+    parser.add_argument("--here", action="store_true",
+                        help="run the cpu checks here even where GitHub's run of this commit "
+                             "passed them")
     parser.add_argument("--list", action="store_true", help="print the checks and their kinds")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="print every check's output whole when it ends; without it, one "
@@ -386,11 +452,30 @@ def main():
         for c in checks:
             last = times.get(c.name)
             took = f"{last:6.1f} s" if last is not None else "       -"
-            print(f"{c.kind:5}  {took}  {c.name}")
+            print(f"{c.kind:5}  {took}  {c.name}{'   (here)' if c.here else ''}")
         return 0
     if not checks:
         print("no checks selected")
         return 1
+
+    on_github = []
+    github = None
+    elsewhere = [c for c in checks if c.kind == "cpu" and not c.here]
+    if elsewhere and not args.here and not args.k:
+        github, why = github_passed(system)
+        if github:
+            on_github = elsewhere
+            skipped_ids = {id(c) for c in on_github}
+            checks = [c for c in checks if id(c) not in skipped_ids]
+            print(f"{len(on_github)} cpu checks passed on GitHub for {github[1][:7]} "
+                  f"(run {github[0]}): not run again here; --here runs them", flush=True)
+        else:
+            print(f"the cpu checks run here: {why}", flush=True)
+    github_note = (f"; {len(on_github)} more passed on GitHub (run {github[0]})"
+                   if on_github else "")
+    if not checks:
+        print(f"\n===== nothing to run here{github_note} =====")
+        return 0
 
     LOGS.mkdir(parents=True, exist_ok=True)
     if not WINDOWS:
@@ -414,7 +499,7 @@ def main():
     not_run = len(checks) - len(run.results)
     print(f"\n===== {len(run.results)} checks in {int(wall // 60)} min {wall % 60:.0f} s: "
           f"{counts['PASS']} passed, {counts['SKIP']} skipped, {counts['FAIL']} failed"
-          + (f", {not_run} not started" if not_run else "") + " =====")
+          + (f", {not_run} not started" if not_run else "") + github_note + " =====")
     slowest = sorted(run.results, key=lambda r: -r[2])[:5]
     print("slowest: " + ", ".join(f"{c.name} {s:.0f} s" for c, _, s, _ in slowest))
     for c, status, _, log in run.results:

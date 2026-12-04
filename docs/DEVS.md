@@ -582,3 +582,12 @@ built on Linux with gcc and on Windows with MSVC (`build_win.bat`, x64 and x86, 
 checks that open no GPU and need no weights, with MLX-DLSS's code at the commit above. Those
 machines have no GPU and never get NVIDIA's files, so the GPU checks, the network, timings and
 games do not run there: a green run on GitHub is not `make test`.
+
+`make test` asks GitHub, through `gh`, whether that run passed the CPU checks of the commit
+checked out here on the same system. If it did, and the tree holds no change beside the
+commit, the 22 whose result is the same on any machine are not run again; the summary says so
+and names the run. Five always run here, since they check what only this machine has:
+`test_nr_model.py`'s graph checks need the weights, `test_native_image.py` checks
+`libnr_image` as this machine's compiler built it, and the fixtures `work/test_*` are that
+compiler's too. Without `gh`, offline, or before GitHub has run the commit, every check runs
+here; `make test TEST_ARGS=--here` runs them here anyway.

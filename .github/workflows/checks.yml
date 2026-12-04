@@ -87,7 +87,7 @@ jobs:
           fi
 
       - name: The CPU checks (run_tests.py --only cpu)
-        run: python src/tools/run_tests.py --only cpu
+        run: python src/tools/run_tests.py --only cpu --here
 
   windows:
     name: Windows (MSVC)
@@ -177,4 +177,4 @@ jobs:
           exit /b 0
 
       - name: The CPU checks (run_tests.py --only cpu)
-        run: python src\tools\run_tests.py --only cpu
+        run: python src\tools\run_tests.py --only cpu --here
