@@ -99,7 +99,7 @@ Linux NR is built from source: [docs/DEVS.md](docs/DEVS.md).
 NR runs a large neural network on every frame, on the same GPU as the game.
 
 - **On an Arc 140V, play at 1280x720 or lower, with render scale 0.4 and network B**: about 20
-  to 45 fps in the games below. At 1080p and full render scale it manages a few frames a second,
+  to 50 fps in the games below. At 1080p and full render scale it manages a few frames a second,
   which is for screenshots.
 - **On a desktop Arc B570 or B580** you can play at 1920x1080 with render scale 0.5: about 50 fps
   with network B on a B580.
@@ -126,7 +126,7 @@ date; a later release can do better or worse.
 | Game | Tested on | How it ran | Result | Checked |
 | --- | --- | --- | --- | --- |
 | Hogwarts Legacy, after its DLSS 5 update | Arc 140V | Windows, DirectX 12 through XeSS, network B | 25-26 fps of NR's at 1280x720 and render scale 0.4, and 51-52 on screen with XeSS frame generation x2; profile `standard` or `hogwarts` | 2026-11-06 |
-| Mortal Kombat 11 | Arc 140V | Windows, DirectX 11 through DXVK, network B | 46 fps at 1280x720 and render scale 0.4, about 11.5 at render scale 1.0 | 2026-11-12 |
+| Mortal Kombat 11 | Arc 140V | Windows, DirectX 11 through DXVK, network B | 50-53 fps at 1280x720 and render scale 0.4; about 11.5 at render scale 1.0 on 2026-11-12 | 2026-11-29 |
 | Hogwarts Legacy through FSR 3.1 | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1 (FidelityFX 1.0.1), network B | about 16 fps at 1920x1080 and render scale 0.4 in play, and about 19 with setup's "Faster, experimental" (the network on every other frame), the game's frame generation x4 on top; profile `hogwarts` | 2026-11-20 |
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
 | Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |
@@ -189,8 +189,8 @@ If NR is useful to you, you can support its development on
   from vendor captures, and its tools extract the weights.
 - [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (MIT): where that graph and the
   vendor's differ, this port follows it, checked block by block (`notes/opendlss-reference.md`).
-- [DLSSNR-AMD](https://github.com/mochizuki0323/DLSSNR-AMD) (MIT): the cut in the game's DirectX 12
-  command list that NR's XeSS and FSR 3.1 paths are built on.
+- DLSSNR-AMD by mochizuki0323 (MIT; its repository is no longer on GitHub): the cut in the
+  game's DirectX 12 command list that NR's XeSS and FSR 3.1 paths are built on.
 - AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT): its
   API headers lay out the types NR's FSR 3.1 path reads.
 - [Dear ImGui](https://github.com/ocornut/imgui) (MIT) draws the panel in the game, which
