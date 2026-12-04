@@ -178,6 +178,8 @@ CHECKS = [
     py("src/gpu/test_weights_c.py", kind="heavy"),
     exe("work/test_net_c", "cpu"),
     py("src/gpu/test_net_c.py", kind="heavy"),
+    exe("work/test_image_c", "cpu"),
+    py("src/gpu/test_image_c.py", kind="heavy"),
     py("src/ref/test_frame_cache.py", kind="cpu"),
     # libnr_image as this machine built it, against NumPy; without it, NumPy alone.
     py("src/ref/test_native_image.py", kind="cpu", here=True),

@@ -1938,15 +1938,17 @@ int nr_resident_frame_capture(struct nr_resident_frame *f, char *err, size_t err
 int nr_resident_frame_run(struct nr_resident_frame *f, const void *features_host,
 			  void *head_host, int *out_passes, char *err, size_t err_cap)
 {
-	if (!f || !f->rt || !features_host || !head_host) {
+	if (!f || !f->rt || (!f->device_image_io && (!features_host || !head_host))) {
 		set_err(err, err_cap, "invalid ResidentFrame run args");
 		return -1;
 	}
-	int in_buf = nr_resident_frame_input_buf(f);
-	uint64_t in_bytes = (uint64_t)f->height * f->width * 16u * (f->rt->input_fp16 ? 2u : 4u);
-	if (xmx_buf_upload(in_buf, features_host, 0, in_bytes) != 0) {
-		set_err(err, err_cap, "xmx_buf_upload(features): %s", xmx_error());
-		return -1;
+	if (features_host) {
+		int in_buf = nr_resident_frame_input_buf(f);
+		uint64_t in_bytes = (uint64_t)f->height * f->width * 16u * (f->rt->input_fp16 ? 2u : 4u);
+		if (xmx_buf_upload(in_buf, features_host, 0, in_bytes) != 0) {
+			set_err(err, err_cap, "xmx_buf_upload(features): %s", xmx_error());
+			return -1;
+		}
 	}
 
 	int passes = 0;
@@ -1969,12 +1971,14 @@ int nr_resident_frame_run(struct nr_resident_frame *f, const void *features_host
 	f->last_passes = passes;
 	if (out_passes) *out_passes = passes;
 
-	int head_buf = nr_resident_frame_head_buf(f);
-	int cols = f->rt->compact_head ? 4 : 16;
-	uint64_t out_bytes = (uint64_t)f->height * f->width * (uint64_t)cols * 4u;
-	if (xmx_buf_download(head_buf, head_host, 0, out_bytes) != 0) {
-		set_err(err, err_cap, "xmx_buf_download(head): %s", xmx_error());
-		return -1;
+	if (head_host) {
+		int head_buf = nr_resident_frame_head_buf(f);
+		int cols = f->rt->compact_head ? 4 : 16;
+		uint64_t out_bytes = (uint64_t)f->height * f->width * (uint64_t)cols * 4u;
+		if (xmx_buf_download(head_buf, head_host, 0, out_bytes) != 0) {
+			set_err(err, err_cap, "xmx_buf_download(head): %s", xmx_error());
+			return -1;
+		}
 	}
 	return 0;
 }
