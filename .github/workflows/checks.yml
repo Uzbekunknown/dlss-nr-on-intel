@@ -1,0 +1,180 @@
+# What GitHub's own machines can check on every push to newnr and every pull request: the build
+# on Linux (gcc) and on Windows (MSVC, x64 and x86, and the XeSS and FSR 3.1 proxies), each with
+# no warning, and run_tests.py's CPU checks, which open no GPU and need no weights. These machines
+# have no GPU and never get NVIDIA's DLL or anything taken from it, so the GPU checks, the
+# network, timings and games stay where they are run now: `make test` on the exact commit before
+# a push is still the rule (notes/HANDOFF.md, "Rules for every change").
+#
+# Everything fetched is pinned: the actions by commit, glslang by its release's SHA-256, the
+# Vulkan headers and loader and MLX-DLSS by commit, Python's packages at the Windows release's
+# versions (dist-tools/python.json). The token reads only; no secret is used.
+name: checks
+
+on:
+  push:
+    branches: [newnr, ci]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The headers docs/DEVS.md builds with, and the loader of the same release.
+  VULKAN_HEADERS_COMMIT: 2cd90f9d20df57eac214c148f3aed885372ddcfe   # Vulkan-Headers v1.4.321
+  VULKAN_LOADER_COMMIT: da8d2caad9341ca8c5a7c3deba217d7da50a7c24    # Vulkan-Loader v1.4.321
+  GLSLANG_VERSION: "16.6.0"
+  GLSLANG_LINUX_SHA256: 2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce
+  GLSLANG_WINDOWS_SHA256: 82bf434e69b9bb4829de7e2b4bc2c5e7a7861e53d66cf75e5cc70f5f694a8d9b
+  MLX_DLSS_COMMIT: 06a3e11a8b68817127406ace5c764463543f699b         # as docs/DEVS.md
+  PYTHON_VERSION: "3.14"
+  NUMPY_VERSION: "2.5.4"
+  SAFETENSORS_VERSION: "0.8.0"
+
+jobs:
+  linux:
+    name: Linux (gcc)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        # Named, so that it runs with pipefail: the default bash has only -e, and `make | tee`
+        # then passes whatever make returned.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Python's packages
+        run: python -m pip install --disable-pip-version-check "numpy==$NUMPY_VERSION" "safetensors==$SAFETENSORS_VERSION"
+
+      # The layer takes Xlib's surface types through vulkan.h (VK_USE_PLATFORM_XLIB_KHR).
+      - name: The Vulkan loader and headers, Xlib's headers, glslang, MLX-DLSS
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libvulkan1 libx11-dev
+          fetch() {  # repository, commit, folder
+            git init -q "$3"
+            git -C "$3" fetch -q --depth 1 "https://github.com/$1" "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+          fetch KhronosGroup/Vulkan-Headers "$VULKAN_HEADERS_COMMIT" work/vulkan-headers
+          fetch iamwavecut/MLX-DLSS "$MLX_DLSS_COMMIT" work/mlx-dlss
+          curl -fsSL -o "$RUNNER_TEMP/glslang.tar.gz" \
+            "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/glslang-$GLSLANG_VERSION-linux-x86_64-release.tar.gz"
+          echo "$GLSLANG_LINUX_SHA256  $RUNNER_TEMP/glslang.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/glslang"
+          tar -xzf "$RUNNER_TEMP/glslang.tar.gz" -C "$RUNNER_TEMP/glslang"
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+
+      # The pinned headers, not whatever the image has; the loader by its file, since only the
+      # runtime package is installed.
+      - name: Build, with no warning (make)
+        run: |
+          make CMAKE_ARGS="-DNR_VULKAN_INCLUDE=$PWD/work/vulkan-headers/include -DNR_VULKAN_LOADER=/usr/lib/x86_64-linux-gnu/libvulkan.so.1" 2>&1 | tee "$RUNNER_TEMP/build.log"
+          if grep -in 'warning' "$RUNNER_TEMP/build.log"; then
+            echo "::error::the build printed warnings"
+            exit 1
+          fi
+
+      - name: The CPU checks (run_tests.py --only cpu)
+        run: python src/tools/run_tests.py --only cpu
+
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Python's packages
+        run: python -m pip install --disable-pip-version-check "numpy==$env:NUMPY_VERSION" "safetensors==$env:SAFETENSORS_VERSION"
+
+      # What build_win.bat and build_xess.bat take from VULKAN_SDK, and no more: the headers,
+      # vulkan-1.lib from the loader built at the same release, and glslang, whose Windows build
+      # is named glslang.exe and is found as glslangValidator.exe.
+      - id: vksdk
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}\vksdk
+          key: vksdk-windows-${{ env.VULKAN_HEADERS_COMMIT }}-${{ env.VULKAN_LOADER_COMMIT }}-glslang-${{ env.GLSLANG_VERSION }}
+
+      - name: The Vulkan headers, loader and glslang, as a small SDK
+        if: steps.vksdk.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = "$env:RUNNER_TEMP\vksrc"
+          $sdk = "$env:RUNNER_TEMP\vksdk"
+          function Fetch($repo, $commit, $dir) {
+            git init -q $dir
+            git -C $dir fetch -q --depth 1 "https://github.com/$repo" $commit
+            git -C $dir checkout -q FETCH_HEAD
+          }
+          Fetch KhronosGroup/Vulkan-Headers $env:VULKAN_HEADERS_COMMIT "$src\Vulkan-Headers"
+          Fetch KhronosGroup/Vulkan-Loader $env:VULKAN_LOADER_COMMIT "$src\Vulkan-Loader"
+          cmake -S "$src\Vulkan-Headers" -B "$src\build-headers" -DCMAKE_INSTALL_PREFIX="$sdk"
+          cmake --install "$src\build-headers"
+          cmake -S "$src\Vulkan-Loader" -B "$src\build-loader" -A x64 -DCMAKE_PREFIX_PATH="$sdk" -DVULKAN_HEADERS_INSTALL_DIR="$sdk" -DCMAKE_INSTALL_PREFIX="$sdk"
+          cmake --build "$src\build-loader" --config Release
+          cmake --install "$src\build-loader" --config Release
+          $zip = "$src\glslang.zip"
+          Invoke-WebRequest -Uri "https://github.com/KhronosGroup/glslang/releases/download/$env:GLSLANG_VERSION/glslang-$env:GLSLANG_VERSION-windows-x86_64-release.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:GLSLANG_WINDOWS_SHA256) { throw "glslang's zip has SHA-256 $hash" }
+          Expand-Archive $zip "$src\glslang"
+          New-Item -ItemType Directory -Force "$sdk\Bin" | Out-Null
+          Copy-Item "$src\glslang\bin\glslang.exe" "$sdk\Bin\glslangValidator.exe"
+          Get-ChildItem "$sdk\Lib\vulkan-1.lib", "$sdk\Include\vulkan\vulkan.h", "$sdk\Bin\glslangValidator.exe"
+
+      - name: The environment the build scripts read
+        run: |
+          "VULKAN_SDK=$env:RUNNER_TEMP\vksdk" >> $env:GITHUB_ENV
+          "NR_PYTHON=${{ steps.python.outputs.python-path }}" >> $env:GITHUB_ENV
+
+      - name: MLX-DLSS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q work\mlx-dlss
+          git -C work\mlx-dlss fetch -q --depth 1 https://github.com/iamwavecut/MLX-DLSS $env:MLX_DLSS_COMMIT
+          git -C work\mlx-dlss checkout -q FETCH_HEAD
+
+      - name: Build x64 and x86, with no warning (tools\build_win.bat)
+        shell: cmd
+        run: |
+          call tools\build_win.bat > "%RUNNER_TEMP%\build-win.log" 2>&1
+          set rc=%errorlevel%
+          type "%RUNNER_TEMP%\build-win.log"
+          if not "%rc%"=="0" exit /b %rc%
+          findstr /i /n /c:"warning" "%RUNNER_TEMP%\build-win.log" && (echo ::error::build_win.bat printed warnings & exit /b 1)
+          exit /b 0
+
+      - name: The XeSS and FSR 3.1 proxies, with no warning (src\xess\build_xess.bat)
+        shell: cmd
+        run: |
+          call src\xess\build_xess.bat > "%RUNNER_TEMP%\build-xess.log" 2>&1
+          set rc=%errorlevel%
+          type "%RUNNER_TEMP%\build-xess.log"
+          if not "%rc%"=="0" exit /b %rc%
+          findstr /i /n /c:"warning" "%RUNNER_TEMP%\build-xess.log" && (echo ::error::build_xess.bat printed warnings & exit /b 1)
+          exit /b 0
+
+      - name: The CPU checks (run_tests.py --only cpu)
+        run: python src\tools\run_tests.py --only cpu

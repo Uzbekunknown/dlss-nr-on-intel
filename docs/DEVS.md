@@ -544,7 +544,7 @@ make test                      # every check, once
 XMX_STAGING=1 make test-gpu    # the ones that open the device, with its buffers unmapped
 ```
 
-71 checks on Linux, including the layer's wire protocol, the native host passes
+72 checks on Linux, including the layer's wire protocol, the native host passes
 against the NumPy they replace byte for byte, the interface mask down to the
 byte, the temporal path against MLX-DLSS's own composition, and the panel driven through
 a pseudo-terminal. The pages are checked too: the knob and frame-time tables in
@@ -575,3 +575,10 @@ suite when a script `make test` runs is missing from it.
 `src/tools/publish_check.py` keeps NVIDIA's binaries and weights out of the repository: it checks
 the tracked tree on every `make test`, and `make publish-check` walks the whole history as well,
 since a deleted file still ships with a repository.
+
+**On GitHub** (`.github/workflows/checks.yml`), every push to `newnr` and every pull request is
+built on Linux with gcc and on Windows with MSVC (`build_win.bat`, x64 and x86, and
+`src\xess\build_xess.bat`), failing on any warning, and both run `run_tests.py --only cpu`: the
+checks that open no GPU and need no weights, with MLX-DLSS's code at the commit above. Those
+machines have no GPU and never get NVIDIA's files, so the GPU checks, the network, timings and
+games do not run there: a green run on GitHub is not `make test`.
