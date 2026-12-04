@@ -47,7 +47,13 @@ is deleted here, and its entry keeps the story.
     `CMakeLists.txt` changes.
   - Windows: `tools\build_win.bat` (CMake with MSVC, x64 and x86) and `src\xess\build_xess.bat`
     with no warning; CTest in `work\cmake-msvc`; `src/tools/run_tests.py --only cpu,gpu`, whose
-    four Unix-only cases fail there.
+    three Unix-only cases fail there (`test_ui_mask`, `test_present.py --negative-control`,
+    `test_temporal`).
+  - GitHub (`.github/workflows/checks.yml`) builds every push to `newnr` or `ci` and every pull
+    request on Linux and Windows with no warning and runs the CPU checks: a signal, not the
+    checks above. Once its run of the exact commit has passed, `make test` (and Windows'
+    `run_tests.py`) leave out the 22 CPU checks whose result is the same on any machine and run
+    the rest; so a commit goes to `ci` first. `--here` runs them here anyway.
   - A change on a frame's path keeps the same bytes, or says by how much and why not
     (`src/bench/gpu_frame_stages.py` compares the paths).
   - Say what ran on which GPU, driver and system, and what did not run.
@@ -250,6 +256,95 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## GitHub's machines build every push and run the CPU checks, and `make test` leaves them those; the README's outdated lines; 12-04's pushes (2026-12-04, later still, Linux, branch `newnr`)
+
+At the owner's word: the four commits of the entry below pushed, `master` and `alchemist` with
+`newnr`, the reply to #55; the README's outdated data; GitHub Actions, tried on a branch `ci`.
+
+- **Pushed:** `newnr` to `f22c7e5`, then `master` and `alchemist` to it; #55 answered with 0.0.8,
+  asking for a GDK game's Check and Install NR (issuecomment-7400790999); the README (`25275f7`)
+  on all three.
+- **The README** (`25275f7`):
+  - DLSSNR-AMD's repository and its author's account answer 404 on GitHub. The credit keeps the
+    author and the MIT licence without the link; `NOTICE` keeps the old address, as where
+    `nr_xess_split.cpp` came from, marked gone; `licenses/dlssnr-amd-MIT.txt` is as it was.
+    Software Heritage's archive refused an anonymous request, so no archived copy is linked.
+  - Mortal Kombat 11's row says 50-53 fps at 1280x720, render scale 0.4, network B (the runs of
+    11-29), where it said 46 (11-12); "about 20 to 45 fps" read below that row and says 20 to 50.
+    `NOTICE`: safetensors' repository moved to `safetensors/safetensors`.
+  - Every other link in the README, `NOTICE` and `docs/` answers, and the issues and anchors the
+    README names exist.
+  - **Left:** Hogwarts through FSR 3.1, "about 16 fps in play" (0.0.7, 11-20): the newer figures
+    are standing still (22.7 fps on 11-30, 25-27 over 5 s on 12-03 with 0.0.8), so a run in play
+    on 0.0.8 would replace it; `docs/SETTINGS.md`'s speed-test rows of the Arc 140V date from
+    11-12, before the 12-03 kernels; Ko-fi answers curl with Cloudflare's 403, unchecked; #51
+    (Bloodborne PC Recompile on a B580) is not in the table of games.
+- **GitHub Actions** (`.github/workflows/checks.yml`, `edcb577`), on every push to `newnr`, every
+  pull request, a branch named `ci` (for trying changes to the workflow) and by hand:
+  - Linux (ubuntu-24.04, gcc 13.3): `make`, failing on any warning, then `run_tests.py --only
+    cpu`. Windows (windows-2022, MSVC): `build_win.bat` x64 and x86 and `build_xess.bat`, each
+    failing on a warning, then the same checks.
+  - Those are the checks that open no GPU: 27 of Linux's 72, and 25 on Windows. The GPU
+    checks, the network, timings and games stay with `make test` on the exact commit; the rules
+    above say so.
+  - Pinned: the actions by commit; glslang 16.6.0 by its release's SHA-256; Vulkan-Headers and
+    the loader at v1.4.321 by commit (Windows builds a small SDK of the headers, the loader's
+    `vulkan-1.lib` and glslang, and caches it; glslang's Windows build is `glslang.exe` alone,
+    copied as `glslangValidator.exe`); MLX-DLSS at `docs/DEVS.md`'s commit; NumPy 2.5.4 and
+    safetensors 0.8.0, the Windows release's. The token reads only; no secret is used.
+  - Tried here first: a fresh worktree of `f22c7e5`, no Vulkan driver (`VK_DRIVER_FILES` pointing
+    nowhere) and no weights: 20 of the 28 CPU checks, the other 8 for want of MLX-DLSS's code; 28
+    of 28 with it.
+  - **The first run (47270420285) found three things**, fixed in the workflow and `da4c868`:
+    - a step's default bash has `-e` and no `pipefail`, so `make | tee` passed a Linux build that
+      had stopped at the layer for want of `X11/Xlib.h` (`vulkan.h` with
+      `VK_USE_PLATFORM_XLIB_KHR`). The job names its shell now and installs `libx11-dev`;
+    - `work/test_transfer_resources` and `work/test_settled` are built only with CMake's
+      `NR_BUILD_LAYER`, which MSVC's build leaves out. They are posix checks now, so Windows'
+      `run_tests.py --only cpu,gpu` has three Unix-only failures, not four (the rules above);
+    - `test_windows_wizard.py` compared a folder's `iterdir()` with a sorted list. NTFS lists by
+      name and ext4 by hash, so it passed on Windows and here by chance, and failed on GitHub's
+      Linux machine.
+  - **Run 47271098722, green:** Linux 28 of 28 in 46 s, the layer and its fixtures built; Windows
+    26 of 26 in 2 min 52 s with the SDK built, `nr_layer32.dll` and the proxies too; neither
+    build printed a warning.
+  - A workflow is pushed only with the token's `workflow` scope, which the owner added (`gh auth
+    refresh -s workflow`).
+- **`make test` leaves to GitHub what GitHub passed** (`9278e7e`, at the owner's word: those
+  results do not depend on the machine). Measured rather than assumed: the 28 CPU checks, run
+  in a fresh worktree with the weights and without, and with the built libraries and fixtures
+  and without, printed the same but for six:
+  - `test_nr_model.py` runs its graph checks on the 649 tensors where the weights are (63 s
+    here, 0.4 s on GitHub, which skips them);
+  - `test_temporal_controls.py` runs the network on the device (`ResidentBackend`) where the
+    weights are, and exits 0 with "skipped" elsewhere: it opened the device from the CPU pool,
+    beside the GPU queue. It is a heavy check now, so `XMX_STAGING=1 make test-gpu` has 42;
+  - `test_native_image.py` checks `libnr_image` as this machine's gcc 16 built it (GitHub's is
+    gcc 13), and NumPy alone without it; the three fixtures `work/test_*` are gcc 16's too.
+
+  Those five CPU checks are `here` in `run_tests.py` and always run here. For the other 22,
+  `run_tests.py` asks `gh` for a run of `checks.yml` on the commit checked out (a push's or one
+  started by hand; a pull request's tests a merge) whose job for this system passed its CPU
+  step; with one, and nothing changed beside the commit, it leaves them out and the summary
+  names the run. Without `gh`, a network or such a run, everything runs here; `--here` and `-k`
+  always run here, and the workflow passes `--here`. Asking takes 2.2-2.3 s.
+  - Run 47274241325 of `9278e7e` green: Linux 27 of 27, Windows 25 of 25. Then `make test`
+    here: "22 cpu checks passed on GitHub for 9278e7e (run 47274241325): not run again here",
+    50 of 50.
+  - **It saves no time:** 3 min 20 s for the 50 against 3 min 18 s for the 72 (a first run read
+    3 min 49 s, with 2.7 min more outside the checks, not traced). The CPU pool always ran beside
+    the GPU queue and is done at 65 s, `test_nr_model.py` alone; the GPU queue sets the pace, 42
+    checks one at a time in 176 s, then 24 s of checks alone. What goes is ~25 s of CPU work.
+- With these commits: `make test` 72 of 72 at `edcb577`'s code; at the last commit, 50 of 50
+  here with 22 passed on GitHub's run of it, and `XMX_STAGING=1 make test-gpu` 42 of 42.
+
+**Next on Linux:** the owner's word on pushing this, and on keeping `ci` as the branch a commit
+goes to before `newnr`, so that `make test` finds GitHub's run. **Next on Windows:** `git fetch`
+and fast-forward; `run_tests.py --only cpu,gpu` leaves out `test_settled` and
+`test_transfer_resources` there now, so three Unix-only failures are expected, runs
+`test_temporal_controls.py` as a heavy check, and, where `gh` is logged in, leaves to GitHub the
+22 CPU checks its Windows job passed on the same commit.
+
 ## `fromgemini` is on `newnr`; the packed loads on the daemon's path; the Windows-only defaults on Mesa again; the published frame times measured again (2026-12-04, later, Linux, branch `newnr`)
 
 At the owner's word: carry on with Linux's work while away, and look at the Windows side's local
@@ -312,7 +407,7 @@ laptop awake through the runs.
   - The profile was set to balanced for those runs and back to power-saver after each.
 - **Not run:** a game, B in a game (Open items, Linux); the clock hint on battery.
 
-**Next on Linux:** the owner's word on pushing `4c4debb`, `044c641` and this entry. **Next on
+**Next on Linux:** nothing: pushed at the owner's word on 12-04 (the entry above). **Next on
 Windows:** nothing.
 
 ## The 12-03 paths on Mesa: the same bytes; the window gather's packed loads on by default there, the other three off (2026-12-04, Linux, branch `newnr`)
