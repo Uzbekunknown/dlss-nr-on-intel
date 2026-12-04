@@ -1386,7 +1386,7 @@ class WizardFixture(unittest.TestCase):
         # Written under a new name, then moved to the weights' own: nothing left beside them.
         self.assertEqual(Path(calls[0][4]).parent, self.preset_b_weights().parent)
         self.assertNotEqual(Path(calls[0][4]), self.preset_b_weights())
-        self.assertEqual([path.name for path in self.preset_b_weights().parent.iterdir()],
+        self.assertEqual(sorted(path.name for path in self.preset_b_weights().parent.iterdir()),
                          sorted([self.weights.name, self.preset_b_weights().name]))
         self.assertEqual(self.weights.read_bytes(), weights)
         self.assertIn("unpacked", (self.root / core.WEIGHTS_LOG).read_text(encoding="utf-8"))

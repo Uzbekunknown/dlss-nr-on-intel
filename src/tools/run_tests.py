@@ -104,8 +104,9 @@ CHECKS = [
     py("src/layer/test_gpu_only.py", kind="cpu"),
     py("src/layer/test_gpu_transport.py", kind="cpu"),
     exe("work/test_surface_policy", "cpu"),
-    exe("work/test_transfer_resources", "cpu"),
-    exe("work/test_settled", "cpu"),
+    # Built only with the layer's own build (CMake's NR_BUILD_LAYER), which MSVC's leaves out.
+    exe("work/test_transfer_resources", "cpu", system="posix"),
+    exe("work/test_settled", "cpu", system="posix"),
     exe("work/test_menu_rows", "alone", system="windows"),
     py("src/layer/test_menu_rows.py", kind="alone", system="windows"),
     exe("work/test_menu_persist", "alone", system="windows"),
