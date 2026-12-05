@@ -604,6 +604,15 @@ def _hidden_options():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
+def _python_tool(python, script, *arguments):
+    """The command for one of the release's own Python scripts, whose output `_run` reads as UTF-8.
+    -I keeps the PC's PYTHON* variables out, PYTHONUTF8 among them, so -X utf8 says it here: by
+    itself Python writes a pipe in Windows' ANSI code page, in which get_weights.py's dash came
+    back as U+FFFD (#58's report), and a character the code page lacks, in a path it prints,
+    would stop the script as one stopped the window's list of games (issue #55)."""
+    return [python, "-I", "-X", "utf8", script, *arguments]
+
+
 def _run(command, timeout=10, env=None, emit=None, cwd=None):
     """Capture both bounded streams, emitting progress without shell expansion."""
     command = [str(value) for value in command]
@@ -2525,8 +2534,8 @@ def install(profile, emit=None):
     if not checked["weights"]["ready"]:
         if emit:
             emit("Extracting logical weights from your local NVIDIA DLL\n")
-        extracted = _run([profile.python, "-I", str(profile.root / "scripts/get_weights.py"),
-                          profile.dll, "--work-dir", str(profile.root / "work")],
+        extracted = _run(_python_tool(profile.python, str(profile.root / "scripts/get_weights.py"),
+                                      profile.dll, "--work-dir", str(profile.root / "work")),
                          timeout=900, cwd=profile.root, emit=emit)
         commands.append(extracted)
         keep_log()
@@ -2546,8 +2555,8 @@ def install(profile, emit=None):
         # The unpacker writes no file over another: a new name, then the weights' own.
         fresh = target.with_name(target.name + ".new")
         fresh.unlink(missing_ok=True)
-        extracted = _run([profile.python, "-I", str(profile.root / "src/tools/unpack_preset.py"),
-                          profile.dll, fresh], timeout=900, cwd=profile.root, emit=emit)
+        extracted = _run(_python_tool(profile.python, str(profile.root / "src/tools/unpack_preset.py"),
+                                      profile.dll, fresh), timeout=900, cwd=profile.root, emit=emit)
         commands.append(extracted)
         keep_log()
         if extracted["returncode"] == 0 and not extracted["timed_out"] and fresh.is_file():
@@ -3101,8 +3110,8 @@ def speed_test(profile, emit=None, preset=None):
         run.unlink(missing_ok=True)
         # The path a game's frames take: on the GPU where setup's GPU path keeps them there
         # (layer_environment), over the daemon's pipe where it is off.
-        got = _run([profile.python, "-I", script, "--root", profile.root, "--json", run,
-                    "--preset", name, "--path", "gpu" if profile.gpu_image_path else "pipe"],
+        got = _run(_python_tool(profile.python, script, "--root", profile.root, "--json", run,
+                                "--preset", name, "--path", "gpu" if profile.gpu_image_path else "pipe"),
                    timeout=900, emit=emit, cwd=profile.root)
         try:
             measured = _read_json(run, limit=256 * 1024)

@@ -1338,7 +1338,7 @@ class WizardFixture(unittest.TestCase):
             command = [str(part) for part in command]
             calls.append(command)
             if succeed:
-                write_weights(command[4], count=core.PRESETS["B"][1])
+                write_weights(command[-1], count=core.PRESETS["B"][1])
             return {"command": command, "returncode": 0 if succeed else 1, "stdout": "", "stderr": "",
                     "output": "unpacked" if succeed else "no decoder", "timed_out": False}
         return run
@@ -1361,7 +1361,9 @@ class WizardFixture(unittest.TestCase):
             result = core.install(replace(self.profile, dll=dll))
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(calls), 1)
-        self.assertIn("get_weights.py", calls[0][2])
+        # In UTF-8, as _run reads it, though -I keeps PYTHONUTF8 out.
+        self.assertEqual(calls[0][:4], [str(self.python), "-I", "-X", "utf8"])
+        self.assertIn("get_weights.py", calls[0][4])
         self.assertEqual(result["profile"]["preset"], "B")
         self.assertIn("NR_PRESET=B", (core.installed_path(self.profile) / core.ENV_FILE).read_text(encoding="utf-8"))
         self.assertTrue(core.uninstall(self.profile)["ok"])
@@ -1382,10 +1384,11 @@ class WizardFixture(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["presets"], {"A": True, "B": True})
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][:4], [str(self.python), "-I", str(self.root / "src/tools/unpack_preset.py"), str(dll)])
+        self.assertEqual(calls[0][:6], [str(self.python), "-I", "-X", "utf8",
+                                        str(self.root / "src/tools/unpack_preset.py"), str(dll)])
         # Written under a new name, then moved to the weights' own: nothing left beside them.
-        self.assertEqual(Path(calls[0][4]).parent, self.preset_b_weights().parent)
-        self.assertNotEqual(Path(calls[0][4]), self.preset_b_weights())
+        self.assertEqual(Path(calls[0][6]).parent, self.preset_b_weights().parent)
+        self.assertNotEqual(Path(calls[0][6]), self.preset_b_weights())
         self.assertEqual(sorted(path.name for path in self.preset_b_weights().parent.iterdir()),
                          sorted([self.weights.name, self.preset_b_weights().name]))
         self.assertEqual(self.weights.read_bytes(), weights)
@@ -1946,7 +1949,7 @@ class WizardFixture(unittest.TestCase):
             result = core.install(profile)
         self.assertFalse(result["ok"])
         self.assertIn("version unknown (tested: 310.8.0.0, 310.9.16.0)", result["error"])
-        self.assertEqual(run.call_args.args[0][3], dll)
+        self.assertEqual(run.call_args.args[0][5], dll)
         self.assertFalse(core.installed_path(profile).exists())
         # What the extractor said outlives the window's next action, for Save report.
         self.assertEqual((self.root / core.WEIGHTS_LOG).read_text(encoding="utf-8"), "Done without usable weights")
@@ -2329,7 +2332,7 @@ class WizardFixture(unittest.TestCase):
 
         def run(command, timeout=10, env=None, emit=None, cwd=None):
             command = [str(part) for part in command]
-            self.assertEqual(command[:3], [str(self.python), "-I", str(script)])
+            self.assertEqual(command[:5], [str(self.python), "-I", "-X", "utf8", str(script)])
             self.assertEqual(command[command.index("--root") + 1], str(self.root))
             asked.append(command[command.index("--preset") + 1])
             paths.append(command[command.index("--path") + 1])
