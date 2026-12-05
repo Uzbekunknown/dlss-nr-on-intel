@@ -54,6 +54,33 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual((data['action'], data['games']), ('games', [{'name': 'DOOM'}]))
             self.assertNotIn('profile', data)
 
+    def test_a_game_named_with_a_character_the_code_page_lacks_reaches_the_list(self):
+        # The window keeps the bridge's output in a file, which Python writes in Windows' ANSI code
+        # page: on a Chinese Windows GBK, which has no ®, ™ or ©, and the first game named with one
+        # stopped the list of games (issue #55). PYTHONIOENCODING stands in for that code page.
+        name = 'Looking at Intel® Arc™ Control ©'
+        with tempfile.TemporaryDirectory(prefix='nr games code page ') as room:
+            root = Path(room)
+            result, output, runner = root / 'result.json', root / 'stdout.log', root / 'runner.py'
+            runner.write_text(
+                'import sys\n'
+                f'sys.path.insert(0, {str(Path(bridge.__file__).resolve().parent)!r})\n'
+                'import game_library, windows_wizard\n'
+                'def find_games(root, refresh=False, emit=None):\n'
+                f'    emit({name!r})\n'
+                "    return {'ok': True, 'games': [], 'counts': {}, 'errors': [], 'seconds': 0.0}\n"
+                'game_library.find_games = find_games\n'
+                f"sys.argv = ['wizard', 'games', '--root', {str(root)!r}, '--output', {str(result)!r}]\n"
+                'sys.exit(windows_wizard.main())\n', encoding='utf-8')
+            with output.open('wb') as stdout:
+                done = subprocess.run([sys.executable, str(runner)], stdout=stdout, stderr=subprocess.PIPE,
+                                      env=dict(os.environ, PYTHONIOENCODING='gbk'), timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr.decode('utf-8', 'replace'))
+            data = json.loads(result.read_text(encoding='utf-8'))
+            self.assertTrue(data['ok'], data)
+            self.assertEqual(data['events'], [name])
+            self.assertIn(name, output.read_text(encoding='utf-8'))
+
     def test_pacing_bridge_keeps_gpu_image_choice_and_requested_pacing(self):
         with tempfile.TemporaryDirectory(prefix='nr gpu profile bridge ') as room:
             root = Path(room)

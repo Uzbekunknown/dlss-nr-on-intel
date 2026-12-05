@@ -78,6 +78,13 @@ def install_nr(profile, emit):
 
 
 def main() -> int:
+    # The window keeps this process's output in files and reads them as UTF-8, while Python writes
+    # a file in Windows' ANSI code page. On a Chinese Windows that is GBK, which has no ®, ™ or ©,
+    # so the first game named with one stopped the list of games (issue #55). In UTF-8 every name
+    # goes out whole; a character no encoding can write (a lone surrogate) goes out escaped.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('discover', 'check', 'dependencies', 'install', 'uninstall',
         'launch', 'on', 'off', 'status', 'report', 'save', 'settings', 'settings-save', 'settings-reset',
