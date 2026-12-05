@@ -2016,20 +2016,42 @@ def _dxvk_log_report(profile):
                 if not path.is_absolute() or path.is_symlink() or not path.is_file() or _canonical(path) in seen:
                     continue
                 seen.add(_canonical(path))
-                stat = path.stat()
-                with path.open("rb") as handle:
-                    if stat.st_size <= 2 * DXVK_LOG_PART:
-                        text = handle.read(2 * DXVK_LOG_PART)
-                    else:
-                        text = handle.read(DXVK_LOG_PART)
-                        handle.seek(stat.st_size - DXVK_LOG_PART)
-                        text += b"\n[...]\n" + handle.read(DXVK_LOG_PART)
-                logs.append({"path": str(path), "size": stat.st_size,
-                             "modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
-                             "text": text.decode("utf-8", errors="replace")})
+                logs.append(_log_part(path))
             except OSError:
                 continue
     return logs
+
+
+def _log_part(path):
+    """A log for Save report: whole, or its first and last DXVK_LOG_PART."""
+    stat = path.stat()
+    with path.open("rb") as handle:
+        if stat.st_size <= 2 * DXVK_LOG_PART:
+            text = handle.read(2 * DXVK_LOG_PART)
+        else:
+            text = handle.read(DXVK_LOG_PART)
+            handle.seek(stat.st_size - DXVK_LOG_PART)
+            text += b"\n[...]\n" + handle.read(DXVK_LOG_PART)
+    return {"path": str(path), "size": stat.st_size,
+            "modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            "text": text.decode("utf-8", errors="replace")}
+
+
+def _xess_log_report(profile):
+    """NR's DirectX 12 log, for Save report: the `nr-xess.log` NR's libxess.dll or FidelityFX DLL
+    writes beside itself, in the folder of the game's upscaler it stands in front of. Whether the
+    game's upscaler reached NR at all, and why a frame was turned down, is there and nowhere else
+    (issue #58). Whole, or its start and end as a DXVK log's; None without an installation."""
+    if profile.api != "d3d12":
+        return None
+    try:
+        placed = _upscaler_placed(_game_record(installed_path(profile)), profile)
+        path = placed[0] / XESS_LOG if placed else None
+        if path is None or path.is_symlink() or not path.is_file():
+            return None
+        return _log_part(path)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
 
 
 def _game_record(folder):
@@ -3265,6 +3287,7 @@ def export_report(profile, destination):
                   "dll": _dll_info(profile.dll), "weights_log_tail": weights_tail,
                   "settings": settings, "settings_error": settings_error,
                   "status": observation, "daemon_log_tail": tail, "dxvk_logs": _dxvk_log_report(profile),
+                  "nr_xess_log": _xess_log_report(profile),
                   "layer_timings": _layer_timing_report(profile),
                   "speed_test": speed,
                   "note": "Daemon timings and observed frame counts are not game FPS. No DLL or weights are included."}

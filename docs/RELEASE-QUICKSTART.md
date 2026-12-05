@@ -219,7 +219,8 @@ passes the switches the game's own Steam launch options carry — a game that ch
 with one, such as `-VULKAN`, needs it there as well.
 
 **Save report** exports settings, version/driver information, what **Check** says, the speed
-test, the game's DXVK logs and diagnostic log data without NVIDIA DLLs or weights. The release's private profile and extracted
+test, the game's DXVK logs or, for a DirectX 12 game, NR's `nr-xess.log`, and diagnostic log data
+without NVIDIA DLLs or weights. The release's private profile and extracted
 weights stay on this PC and must not be added to a distributable.
 The window supports English, Chinese, Russian and Spanish, chooses its initial language from
 Windows, and has a language selector at the top. The manual setup below remains available.

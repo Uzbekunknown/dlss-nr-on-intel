@@ -2316,6 +2316,34 @@ class WizardFixture(unittest.TestCase):
         self.assertTrue(long.startswith("head ") and long.endswith(" tail") and "[...]" in long, long[:40])
         self.assertLess(len(long), 2 * core.DXVK_LOG_PART + 16)
 
+    def test_report_carries_nrs_directx_12_log_from_beside_the_upscaler(self):
+        # Whether the game's XeSS reached NR, and why a frame was turned down, is in the log NR's
+        # libxess.dll writes beside itself, and in no other file a report carries (issue #58).
+        profile, xess = self.unreal_game()
+        report = self.base / "DirectX 12 report.json"
+
+        def saved(profile):
+            with patch.object(core, "_system_metadata", return_value={}):
+                self.assertTrue(core.export_report(profile, report)["ok"])
+            return core._read_json(report)["nr_xess_log"]
+
+        self.assertIsNone(saved(profile))   # NR not installed
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertIsNone(saved(profile))   # installed, the game not started yet
+        log = b"NR in front of XeSS 2.0.2.68\n" + b"x" * (3 * core.DXVK_LOG_PART) + b"\ndeclined: format 28\n"
+        (xess / core.XESS_LOG).write_bytes(log)
+        carried = saved(profile)
+        self.assertEqual(Path(carried["path"]), xess / core.XESS_LOG)
+        self.assertEqual(carried["size"], len(log))
+        # A long log as its start, which names the upscaler, and its end, the latest declines.
+        self.assertTrue(carried["text"].startswith("NR in front of XeSS 2.0.2.68\n"))
+        self.assertTrue(carried["text"].endswith("declined: format 28\n"))
+        self.assertLess(len(carried["text"]), 2 * core.DXVK_LOG_PART + 16)
+        # Another way into the game carries none: the log belongs to the DirectX 12 one.
+        self.assertIsNone(saved(replace(profile, api="dxvk")))
+        self.assertTrue(core.uninstall(profile)["ok"])
+        self.assertIsNone(saved(profile))
+
     def speed_script(self):
         script = self.root / "src/bench/speed_test.py"
         script.parent.mkdir(parents=True, exist_ok=True)
