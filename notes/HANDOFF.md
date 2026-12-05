@@ -181,7 +181,11 @@ under that date. A closed item is deleted; its entry keeps the story.
   (archive, 10-30). #46: Cyberpunk 2077's XeSS 1.3.0.28 on an A750 never reached the proxy's HELLO,
   cause unknown until its reporter sends `nr-xess.log`. #52: Spider-Man 2's 8-bit XeSS output on an
   A750 is not the finished picture, so NR's change turns its shadows green; the fix (composing at
-  the present, or reading that output as linear) is not chosen.
+  the present, or reading that output as linear) is not chosen. #58: Rehaunted (Unreal 5.7's XeSS
+  plugin 3.2.0, XeSS 2.0.2.68) on a B580: the player saw NR's counters at 0.0 with XeSS and FSR,
+  under DirectX 12 and Vulkan, while the report's daemon log ends with 373 frames of 2560x1009
+  processed in a run whose API the report does not say; its `nr-xess.log` is asked for
+  (issuecomment-7435739468).
 - How the proxy reads a 10-bit output (R10G10B10A2 as linear light, `60a7312`) and an 8-bit one
   (display-encoded, even where FSR 3.1 was told its colour is linear): no game has confirmed
   either (archive, 11-20).
@@ -255,6 +259,51 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Setup's Python writes UTF-8: the list of games no longer stops at a name with ® (#55); Save report carries `nr-xess.log` (#58) (2026-12-05, Windows, branch `setup-utf8-report`)
+
+Two players' reports on 0.0.8. No GPU work ran: Windows 11, native Python 3.12 for the suites and
+the release's own Python 3.14.10.
+
+- **#55: the list of games stopped on a Chinese Windows**, the window saying "Could not look for
+  games: 'gbk' codec can't encode character '\xae' in position 17" (the reporter's screenshot).
+  The window keeps the bridge's standard output in a file, which Python writes in Windows' ANSI
+  code page, GBK there, and GBK has no ®, ™ or ©. `games` prints "Looking at <name>" for each game
+  it reads, so the first name with one of them ended the whole look; any code page lacks some
+  names (a Chinese one on cp1252). `windows_wizard.main` now writes its standard output and error
+  in UTF-8, as the window reads them, a character no encoding writes (a lone surrogate) escaped.
+  - 0.0.8's bridge on the release's Python under `PYTHONIOENCODING=gbk`, with a game named with
+    all three: the reporter's message. With the change: the list's result, the name whole in
+    UTF-8.
+  - The reply (issuecomment-7435739223) gave the reporter `set PYTHONUTF8=1` before NR-Setup.cmd
+    until a release carries this. The release's Python honours it, its `._pth` notwithstanding:
+    checked.
+- **The release's own Python scripts write UTF-8.** `_run` reads a child's output as UTF-8, and the
+  children run with `-I`, which keeps PYTHONUTF8 out: get_weights.py's "—" came back as U+FFFD in
+  #58's report (cp1252), and a character the code page lacks in a path they print would stop them.
+  `get_weights.py`, `unpack_preset.py` and `speed_test.py` run with `-X utf8` now (`_python_tool`).
+  None of them opens a text file by the default encoding or decodes a child's output, so only
+  their output changes. get_weights.py's own children (`nr_weights.py`, MLX-DLSS's unpacker) still
+  write the code page; their lines are ASCII but for a path.
+- **#58: Save report carries `nr-xess.log`** (`nr_xess_log`). A DirectX 12 report had nothing from
+  NR's proxy, and whether the game's upscaler reached NR, and why a frame was turned down, is in
+  that log only. It is the one NR's libxess.dll or FidelityFX DLL writes beside itself, found by
+  the installation's record, whole or its first and last 8 KB as a DXVK log's; None for another
+  API, without an installation or without a log. `docs/RELEASE-QUICKSTART.md` says so. The reply
+  (issuecomment-7435739468) asks the player for the file itself.
+- **Checked:** `test_windows_wizard_bridge` 9 (new: a game named with ®, ™ and © under GBK reaches
+  the list, its name whole in the output file); `test_windows_wizard` 122, 1 skipped (new: the log
+  in a report, its start and end, none for another API or without an installation; four tests
+  that read the child commands by position take `-X utf8`); `test_player_reports` 8,
+  `test_game_library` 21, `test_release` 22 (5 skipped), `test_windows_setup` 14. Seven mutations,
+  each caught: the bridge left in the code page, the log left out, the log for any API, and the
+  scripts without `-X utf8` (four tests). publish_check, claims_check, build_check, knob_doc,
+  `git diff --check`.
+- **Not run:** a Chinese Windows; the window itself (its bridge ran in the suite and on the
+  release's Python); a release built with this; Linux.
+
+**Next on Linux:** `make test` runs both changed suites (Python only). **Next on Windows:** the
+next release carries it.
 
 ## GitHub's machines build every push and run the CPU checks, and `make test` leaves them those; the README's outdated lines; 12-04's pushes (2026-12-04, later still, Linux, branch `newnr`)
 
