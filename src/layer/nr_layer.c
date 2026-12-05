@@ -584,16 +584,15 @@ static void ensure_daemon(void)
 		}
 	}
 
-	const char *py = getenv("NR_PYTHON");
-	if (!py || !*py) py = nr_default_python();
-	/* The daemon script lives next to *this library*. /proc/self/exe is the game
+	/* The daemon lives next to *this library*. /proc/self/exe is the game
 	 * (a Wine binary under Proton), so ask the loader for our own path instead. */
 	char self[1024];
 	self[0] = '\0';
 #ifdef _WIN32
 	{
 		HMODULE hmod;
-		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+				       | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 				       (LPCWSTR)(const void *)&ensure_daemon, &hmod)) {
 			WCHAR w[1024];
 			if (GetModuleFileNameW(hmod, w, 1024))
@@ -612,30 +611,102 @@ static void ensure_daemon(void)
 		return;
 	}
 
+	char self_dir[1024];
+	snprintf(self_dir, sizeof self_dir, "%s", self);
+	{
+		char *slash = NULL;
+		for (char *p = self_dir; *p; p++) if (*p == '/' || *p == '\\') slash = p;
+		if (slash) *slash = '\0';
+	}
+
+	const char *force_py = getenv("NR_DAEMON_PYTHON");
+	int prefer_native = !(force_py && strcmp(force_py, "1") == 0);
+	const char *env_daemon = getenv("NR_DAEMON");
+	int is_native = 0;
 	char daemon_buf[1024];
-	const char *daemon = getenv("NR_DAEMON");
-	if (!daemon || !*daemon) {
-		/* Where the daemon sits relative to the library, in the layouts this tree and
-		 * its build produce:
-		 *   <dir>/nr_daemon.py              flat deployment
-		 *   <dir>/src/layer/nr_daemon.py    a checkout, library beside the sources
-		 *   ../src/layer/nr_daemon.py       `make` builds the library into work/ and
-		 *                                   prepare_layer.py points the manifest there,
-		 *                                   so work/ is the directory beside it
-		 * The first that exists wins. */
-		char *slash = self;
-		for (char *p = self; *p; p++) if (*p == '/' || *p == '\\') slash = p;
-		*slash = '\0';
-		const char *cands[] = { "/nr_daemon.py", "/src/layer/nr_daemon.py",
-					"/../src/layer/nr_daemon.py" };
-		daemon = NULL;
-		for (size_t i = 0; i < sizeof cands / sizeof *cands; i++) {
-			snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self, cands[i]);
-			if (access(daemon_buf, R_OK) == 0) { daemon = daemon_buf; break; }
+	const char *daemon = NULL;
+
+	/* Inspect env NR_DAEMON: a custom script name (like daemon.py in tests) keeps Python;
+	 * empty or nr_daemon[.py/.exe] prefers a sibling native binary when present. */
+	if (env_daemon && *env_daemon) {
+		const char *base = env_daemon;
+		for (const char *p = env_daemon; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+#ifdef _WIN32
+		int is_std_py = _stricmp(base, "nr_daemon.py") == 0;
+		int is_std_exe = _stricmp(base, "nr_daemon.exe") == 0 || _stricmp(base, "nr_daemon") == 0;
+#else
+		int is_std_py = strcmp(base, "nr_daemon.py") == 0;
+		int is_std_exe = strcmp(base, "nr_daemon") == 0;
+#endif
+		if (is_std_exe && access(env_daemon, F_OK) == 0) {
+			daemon = env_daemon;
+			is_native = 1;
+		} else if (!is_std_py || !prefer_native) {
+			daemon = env_daemon;
+		} else {
+			/* Caller passed nr_daemon.py (e.g. nr-env.txt): check native beside it or beside us. */
+			char env_dir[1024];
+			snprintf(env_dir, sizeof env_dir, "%s", env_daemon);
+			char *es = NULL;
+			for (char *p = env_dir; *p; p++) if (*p == '/' || *p == '\\') es = p;
+			if (es) *es = '\0'; else snprintf(env_dir, sizeof env_dir, ".");
+#ifdef _WIN32
+			const char *bin_cands[6];
+			char cand_store[6][1024];
+			snprintf(cand_store[0], 1024, "%s/nr_daemon.exe", self_dir);
+			snprintf(cand_store[1], 1024, "%s/work/nr_daemon.exe", self_dir);
+			snprintf(cand_store[2], 1024, "%s/../work/nr_daemon.exe", self_dir);
+			snprintf(cand_store[3], 1024, "%s/nr_daemon.exe", env_dir);
+			snprintf(cand_store[4], 1024, "%s/../../work/nr_daemon.exe", env_dir);
+			snprintf(cand_store[5], 1024, "%s/../nr_daemon.exe", self_dir);
+#else
+			const char *bin_cands[6];
+			char cand_store[6][1024];
+			snprintf(cand_store[0], 1024, "%s/nr_daemon", self_dir);
+			snprintf(cand_store[1], 1024, "%s/work/nr_daemon", self_dir);
+			snprintf(cand_store[2], 1024, "%s/../work/nr_daemon", self_dir);
+			snprintf(cand_store[3], 1024, "%s/nr_daemon", env_dir);
+			snprintf(cand_store[4], 1024, "%s/../../work/nr_daemon", env_dir);
+			snprintf(cand_store[5], 1024, "%s/../nr_daemon", self_dir);
+#endif
+			for (int i = 0; i < 6; i++) bin_cands[i] = cand_store[i];
+			for (int i = 0; i < 6; i++) {
+				if (access(bin_cands[i], F_OK) == 0) {
+					snprintf(daemon_buf, sizeof daemon_buf, "%s", bin_cands[i]);
+					daemon = daemon_buf;
+					is_native = 1;
+					break;
+				}
+			}
+			if (!daemon) daemon = env_daemon;
+		}
+	} else {
+		if (prefer_native) {
+#ifdef _WIN32
+			const char *ncands[] = { "/nr_daemon.exe", "/work/nr_daemon.exe",
+						 "/../work/nr_daemon.exe", "/../nr_daemon.exe" };
+#else
+			const char *ncands[] = { "/nr_daemon", "/work/nr_daemon",
+						 "/../work/nr_daemon", "/../nr_daemon" };
+#endif
+			for (size_t i = 0; i < sizeof ncands / sizeof *ncands; i++) {
+				snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, ncands[i]);
+				if (access(daemon_buf, F_OK) == 0) {
+					daemon = daemon_buf;
+					is_native = 1;
+					break;
+				}
+			}
+		}
+		if (!daemon) {
+			const char *cands[] = { "/nr_daemon.py", "/src/layer/nr_daemon.py",
+						"/../src/layer/nr_daemon.py" };
+			for (size_t i = 0; i < sizeof cands / sizeof *cands; i++) {
+				snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, cands[i]);
+				if (access(daemon_buf, R_OK) == 0) { daemon = daemon_buf; break; }
+			}
 		}
 		if (daemon) {
-			/* The root is derived by stripping two levels off this path, so it must
-			 * not still contain a ".." when that happens. */
 			char resolved[1024];
 #ifdef _WIN32
 			void *ok = _fullpath(resolved, daemon, sizeof resolved);
@@ -648,28 +719,31 @@ static void ensure_daemon(void)
 			}
 		}
 		if (!daemon) {
-			fprintf(stderr, "[nr_layer] could not find nr_daemon.py next to the "
+			fprintf(stderr, "[nr_layer] could not find nr_daemon next to the "
 				"layer; set NR_DAEMON to its path\n");
 			return;
 		}
 	}
 
+	const char *py = is_native ? NULL : getenv("NR_PYTHON");
+	if (!is_native && (!py || !*py)) py = nr_default_python();
+
 	/* The daemon's module root is two levels above src/layer/nr_daemon.py; for a flat
-	 * deployment it is the directory holding the script. NR_ROOT overrides both. */
+	 * deployment or native work/ binary it is the directory holding it. NR_ROOT overrides both. */
 	char root_buf[1024];
 	const char *root = getenv("NR_ROOT");
 	if (!root || !*root) {
 		snprintf(root_buf, sizeof root_buf, "%s", daemon);
 		char *slash = root_buf;
 		for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
-		*slash = '\0';                                  /* .../src/layer */
+		*slash = '\0';
 		if (strstr(root_buf, "/src/layer") || strstr(root_buf, "\\src\\layer")) {
 			slash = root_buf;
 			for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
-			*slash = '\0';                              /* .../src */
+			*slash = '\0';
 			slash = root_buf;
 			for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
-			*slash = '\0';                              /* ... (the root) */
+			*slash = '\0';
 		}
 		root = root_buf;
 	}
@@ -685,9 +759,13 @@ static void ensure_daemon(void)
 	if (!settings || !*settings) settings = settings_def;
 
 	char cmd[4096];
-	int written = snprintf(cmd, sizeof cmd,
-			       "\"%s\" \"%s\" --socket \"%s\" --settings \"%s\" --root \"%s\"",
-			       py, daemon, socket_path, settings, root);
+	int written = is_native
+		? snprintf(cmd, sizeof cmd,
+			   "\"%s\" --socket \"%s\" --settings \"%s\" --root \"%s\"",
+			   daemon, socket_path, settings, root)
+		: snprintf(cmd, sizeof cmd,
+			   "\"%s\" \"%s\" --socket \"%s\" --settings \"%s\" --root \"%s\"",
+			   py, daemon, socket_path, settings, root);
 	if (written < 0 || (size_t)written >= sizeof cmd) {
 		/* a cut command line would start some other program than the daemon */
 		fprintf(stderr, "[nr_layer] the daemon's command line is longer than %zu "
@@ -830,7 +908,7 @@ static void ensure_daemon(void)
 
 		char *argv[10];
 		int i = 0;
-		argv[i++] = (char *)py;
+		if (!is_native) argv[i++] = (char *)py;
 		argv[i++] = (char *)daemon;
 		argv[i++] = "--socket";   argv[i++] = (char *)socket_path;
 		argv[i++] = "--settings"; argv[i++] = (char *)settings;
@@ -838,7 +916,7 @@ static void ensure_daemon(void)
 		argv[i] = NULL;
 
 		pid_t pid;
-		if (posix_spawnp(&pid, py, &fa, NULL, argv, child_env) != 0)
+		if (posix_spawnp(&pid, argv[0], &fa, NULL, argv, child_env) != 0)
 			fprintf(stderr, "[nr_layer] daemon spawn failed; frame stays as the "
 				"game drew it\n");
 		free(child_env);

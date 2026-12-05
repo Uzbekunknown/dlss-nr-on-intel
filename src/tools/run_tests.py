@@ -113,6 +113,8 @@ CHECKS = [
     py("src/layer/test_daemon.py", kind="heavy"),
     py("src/layer/test_daemon_owner.py", kind="cpu"),
     py("src/layer/test_gpu_only.py", kind="cpu"),
+    exe("work/test_daemon_c", "cpu"),
+    py("src/layer/test_daemon_c.py", kind="heavy"),
     py("src/layer/test_gpu_transport.py", kind="cpu"),
     exe("work/test_surface_policy", "cpu"),
     # Built only with the layer's own build (CMake's NR_BUILD_LAYER), which MSVC's leaves out.

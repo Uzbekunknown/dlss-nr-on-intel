@@ -627,7 +627,51 @@ static void start_daemon(void)
 	const wchar_t *python = env_value(L"NR_PYTHON"), *script = env_value(L"NR_DAEMON");
 	const wchar_t *root = env_value(L"NR_ROOT"), *settings = env_value(L"NR_SETTINGS");
 	const wchar_t *log = env_value(L"NR_LAYER_LOG");
-	if (!python || !script || !root || !settings) {
+	const wchar_t *force_py = env_value(L"NR_DAEMON_PYTHON");
+	int prefer_native = !(force_py && !wcscmp(force_py, L"1"));
+	wchar_t native[1024] = L"";
+	if (prefer_native) {
+		const wchar_t *base = script;
+		if (script) {
+			for (const wchar_t *p = script; *p; p++)
+				if (*p == L'/' || *p == L'\\') base = p + 1;
+		}
+		int is_std_py = !base || !_wcsicmp(base, L"nr_daemon.py");
+		int is_std_exe = base && (!_wcsicmp(base, L"nr_daemon.exe") || !_wcsicmp(base, L"nr_daemon"));
+		if (is_std_exe && script && GetFileAttributesW(script) != INVALID_FILE_ATTRIBUTES) {
+			wcsncpy_s(native, 1024, script, _TRUNCATE);
+		} else if (is_std_py) {
+			wchar_t self_dir[1024] = L"";
+			HMODULE hmod = NULL;
+			if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+					       | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					       (LPCWSTR)(const void *)&start_daemon, &hmod)
+			    && GetModuleFileNameW(hmod, self_dir, 1024)) {
+				wchar_t *sl = wcsrchr(self_dir, L'\\');
+				wchar_t *fsl = wcsrchr(self_dir, L'/');
+				if (fsl && (!sl || fsl > sl)) sl = fsl;
+				if (sl) *sl = L'\0';
+			}
+			wchar_t cands[4][1024];
+			int nc = 0;
+			if (self_dir[0]) {
+				_snwprintf_s(cands[nc++], 1024, _TRUNCATE, L"%ls\\nr_daemon.exe", self_dir);
+				_snwprintf_s(cands[nc++], 1024, _TRUNCATE, L"%ls\\..\\nr_daemon.exe", self_dir);
+			}
+			if (root) {
+				_snwprintf_s(cands[nc++], 1024, _TRUNCATE, L"%ls\\nr_daemon.exe", root);
+				_snwprintf_s(cands[nc++], 1024, _TRUNCATE, L"%ls\\work\\nr_daemon.exe", root);
+			}
+			for (int i = 0; i < nc; i++) {
+				DWORD attr = GetFileAttributesW(cands[i]);
+				if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+					wcsncpy_s(native, 1024, cands[i], _TRUNCATE);
+					break;
+				}
+			}
+		}
+	}
+	if (!root || !settings || (!native[0] && (!python || !script))) {
 		say("%s names no daemon to start (NR_PYTHON, NR_DAEMON, NR_ROOT, NR_SETTINGS); Install NR "
 		    "again\n", config.env);
 		daemon_starts = 3;
@@ -637,8 +681,11 @@ static void start_daemon(void)
 	daemon_started = GetTickCount64();
 	wchar_t pipe[256], command[4096];
 	MultiByteToWideChar(CP_UTF8, 0, config.pipe, -1, pipe, 256);
-	int length = _snwprintf(command, 4096, L"\"%ls\" \"%ls\" --socket \"%ls\" --settings \"%ls\" --root \"%ls\"",
-				python, script, pipe, settings, root);
+	int length = native[0]
+		? _snwprintf(command, 4096, L"\"%ls\" --socket \"%ls\" --settings \"%ls\" --root \"%ls\"",
+			     native, pipe, settings, root)
+		: _snwprintf(command, 4096, L"\"%ls\" \"%ls\" --socket \"%ls\" --settings \"%ls\" --root \"%ls\"",
+			     python, script, pipe, settings, root);
 	if (length < 0 || length >= 4096) {
 		say("the daemon's command line is longer than 4096 characters; none is started\n");
 		return;
