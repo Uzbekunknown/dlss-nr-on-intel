@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""nr-setup - get a DLSS-NR release ready to run games on Linux.
+
+    ./nr-setup --dll /path/to/nvngx_dlssnr.dll    the first time: everything below
+    ./nr-setup                                    again: checks and repairs; the weights stay
+    ./nr-setup --preset A                         run network A rather than B
+    ./nr-setup --check                            say what is ready and change nothing
+
+In order:
+
+ 1. The Python NR's daemon runs on. This one, if it has NumPy and safetensors; otherwise a virtual
+    environment in work/venv, with the two from PyPI. --python names another interpreter.
+ 2. The GPU check the daemon makes at every start: the driver's half rounding and NR's matrix
+    shape (8x16x16 in float16 into float32), each compared exactly.
+ 3. The network's weights, out of YOUR nvngx_dlssnr.dll, into work/mlxw: network A from any copy,
+    B as well from 310.9.16 or later. No NVIDIA file comes with the release, and nothing here
+    downloads one.
+ 4. The Vulkan layer's manifests, 64- and 32-bit, in work/layer.
+ 5. work/nr-linux.env, which nr-run reads: the network and the Python.
+
+Then it prints the line to put in a Steam game's launch options: "<this folder>/nr-run" %command%.
+"""
+import argparse
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+# In a release this script sits at the top; in a checkout it is dist-tools/nr-setup.
+ROOT = HERE if (HERE / "src/layer/nr_daemon.py").is_file() else HERE.parent
+WORK = ROOT / "work"
+ENV_FILE = WORK / "nr-linux.env"
+VENV = WORK / "venv"
+# What the daemon and the weights' extraction import beyond the standard library. Ranges, not
+# pins: a distribution's own Python decides which NumPy builds exist for it.
+PACKAGES = ("numpy>=1.26,<3", "safetensors>=0.4,<1")
+MINIMUM_PYTHON = (3, 10)
+LAYERS = (("64", "libnr_layer.so", "VkLayer_dlss_nr.json"),
+          ("32", "libnr_layer32.so", "VkLayer_dlss_nr32.json"))
+
+sys.path.insert(0, str(ROOT / "src" / "ref"))
+import nr_weight_models                                                # noqa: E402
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def read_env():
+    values = {}
+    try:
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() and not key.startswith("#"):
+                values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+def write_env(values):
+    WORK.mkdir(parents=True, exist_ok=True)
+    lines = ["# Written by nr-setup; nr-run reads it. The game's own environment wins over it."]
+    lines += [f"{key}={value}" for key, value in values.items()]
+    temporary = ENV_FILE.with_suffix(".new")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temporary.replace(ENV_FILE)
+
+
+def packages_of(python):
+    """(python version, numpy, safetensors) for an interpreter that has both, else None."""
+    probe = ("import sys, numpy, safetensors; "
+             "print('%d.%d' % sys.version_info[:2], numpy.__version__, safetensors.__version__)")
+    try:
+        got = subprocess.run([str(python), "-c", probe], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    parts = got.stdout.split()
+    if got.returncode != 0 or len(parts) != 3:
+        return None
+    major, minor = (int(v) for v in parts[0].split("."))
+    if (major, minor) < MINIMUM_PYTHON:
+        return None
+    return parts
+
+
+def ensure_python(args):
+    """The interpreter nr-run will start the daemon with, made ready if it is not."""
+    candidates = []
+    if args.python:
+        candidates.append(pathlib.Path(args.python))
+    elif read_env().get("NR_PYTHON"):
+        candidates.append(pathlib.Path(read_env()["NR_PYTHON"]))
+    candidates += [VENV / "bin" / "python", pathlib.Path(sys.executable)]
+    for python in candidates:
+        found = packages_of(python)
+        if found:
+            say(f"[1/5] Python {found[0]} with NumPy {found[1]} and safetensors {found[2]}: {python}")
+            return python
+    if args.python:
+        sys.exit(f"[1/5] {args.python} is not Python {'.'.join(map(str, MINIMUM_PYTHON))} or later "
+                 "with NumPy and safetensors. Install them for it, or leave out --python.")
+    if args.check:
+        say("[1/5] no Python with NumPy and safetensors yet: nr-setup makes work/venv for them")
+        return None
+    if sys.version_info[:2] < MINIMUM_PYTHON:
+        sys.exit(f"[1/5] this is Python {sys.version.split()[0]}; NR needs "
+                 f"{'.'.join(map(str, MINIMUM_PYTHON))} or later.")
+    say(f"[1/5] making a Python environment in {VENV} for NumPy and safetensors ...")
+    made = subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(VENV)])
+    if made.returncode != 0:
+        sys.exit("      could not make it. On Debian and Ubuntu that needs the python3-venv package:\n"
+                 "        sudo apt install python3-venv\n"
+                 "      Or name a Python that has NumPy and safetensors with --python.")
+    python = VENV / "bin" / "python"
+    installed = subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                                "--quiet", *PACKAGES])
+    found = packages_of(python) if installed.returncode == 0 else None
+    if not found:
+        sys.exit("      pip could not install NumPy and safetensors into it (is there a network?).\n"
+                 f"      Run it again, or: {python} -m pip install {' '.join(PACKAGES)}")
+    say(f"      Python {found[0]} with NumPy {found[1]} and safetensors {found[2]}")
+    return python
+
+
+def gpu_check(python):
+    """The daemon's own start-up check, in a process of its own as the daemon runs it."""
+    env = {**os.environ, "NR_ROOT": str(ROOT),
+           "PYTHONPATH": os.pathsep.join(str(ROOT / "src" / d) for d in ("gpu", "ref", "layer"))}
+    try:
+        got = subprocess.run([str(python), str(ROOT / "src/layer/nr_daemon.py"), "--device-probe"],
+                             env=env, capture_output=True, text=True, timeout=300,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        say("[2/5] the GPU check did not finish in 5 minutes")
+        return False
+    for line in (got.stdout + got.stderr).splitlines():
+        if line.strip():
+            say("      " + line)
+    if got.returncode != 0:
+        say("[2/5] the GPU check FAILED: NR would draw a wrong picture on this GPU and driver. "
+            "NR is tested on Intel Arc with Mesa's ANV driver.")
+        return False
+    say("[2/5] the GPU check passed")
+    return True
+
+
+def weights(args, python):
+    """Which networks this release can run, extracting them first when given a DLL."""
+    if args.dll:
+        dll = pathlib.Path(args.dll).expanduser()
+        if not dll.is_file():
+            sys.exit(f"[3/5] no file at {dll}")
+        say(f"[3/5] extracting the weights from {dll} ...")
+        got = subprocess.run([str(python), str(ROOT / "scripts/get_weights.py"), str(dll),
+                              "--work-dir", str(WORK)])
+        if got.returncode != 0:
+            sys.exit("[3/5] the extraction failed; its output is above.")
+    present = [p for p in nr_weight_models.PRESETS if nr_weight_models.installed(WORK, p)]
+    if not present:
+        if args.check:
+            say("[3/5] no weights yet: run nr-setup --dll /path/to/nvngx_dlssnr.dll")
+            return present
+        sys.exit("[3/5] no weights yet. Point nr-setup at your own copy of NVIDIA's DLL:\n"
+                 "        ./nr-setup --dll /path/to/nvngx_dlssnr.dll\n"
+                 "      It comes with games that offer DLSS 5's neural rendering, and with "
+                 "NVIDIA's app; the release does not carry it.")
+    say(f"[3/5] weights for network{'s' if len(present) > 1 else ''} {' and '.join(present)}"
+        + ("" if "B" in present else " (B needs a nvngx_dlssnr.dll of 310.9.16 or later)"))
+    return present
+
+
+def manifests(args, python):
+    layer_dir = WORK / "layer"
+    missing = [name for _, name, _ in LAYERS if not (WORK / name).is_file()]
+    if "libnr_layer.so" in missing:
+        sys.exit(f"[4/5] {WORK / 'libnr_layer.so'} is missing: this is not a complete release.")
+    if not args.check:
+        got = subprocess.run([str(python or sys.executable), str(ROOT / "src/layer/prepare_layer.py"),
+                              str(layer_dir), "--platform", "linux"], capture_output=True, text=True)
+        if got.returncode != 0:
+            sys.exit("[4/5] could not write the layer's manifests:\n" + got.stdout + got.stderr)
+    written = [manifest for _, _, manifest in LAYERS if (layer_dir / manifest).is_file()]
+    say(f"[4/5] the layer's manifests in {layer_dir}: {', '.join(written) or 'none yet'}"
+        + ("; no 32-bit layer, so 32-bit games (DirectX 9 ones, often) get no NR"
+           if "libnr_layer32.so" in missing else ""))
+    # The layer is built against glibc 2.38. Inside the Steam Linux Runtime 4 container, where
+    # Proton 10 and later run games, the newer of its glibc and the system's is used, so it loads
+    # whatever the system has; a native game, or Proton 9's older container, uses the system's.
+    try:
+        version = os.confstr("CS_GNU_LIBC_VERSION").split()[1]
+        if tuple(int(part) for part in version.split(".")[:2]) < (2, 38):
+            say(f"      this system's glibc is {version}: the layer needs 2.38 or later outside "
+                "Proton 10's container, so native Linux games and Proton 9 get no NR here")
+    except (ValueError, IndexError, OSError):
+        pass
+    return written
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dll", help="your own nvngx_dlssnr.dll, to extract the weights from")
+    parser.add_argument("--preset", choices=nr_weight_models.PRESETS,
+                        help="the network to run: B is about twice as fast, A is NVIDIA's first")
+    parser.add_argument("--python", help="the Python to run NR's daemon on (with NumPy and safetensors)")
+    parser.add_argument("--check", action="store_true", help="say what is ready, change nothing")
+    parser.add_argument("--skip-gpu-check", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    say(f"DLSS-NR on Intel, for Linux: {ROOT}")
+    python = ensure_python(args)
+    gpu_ok = True
+    if python and not args.skip_gpu_check:
+        gpu_ok = gpu_check(python)
+    elif args.skip_gpu_check:
+        say("[2/5] the GPU check: skipped")
+    present = weights(args, python) if python or args.check else []
+    written = manifests(args, python)
+
+    env = read_env()
+    preset = args.preset or env.get("NR_PRESET") or ("B" if "B" in present else "A")
+    if present and preset not in present:
+        sys.exit(f"[5/5] network {preset} has no weights here; extract them from a DLL that has it, "
+                 f"or choose {' or '.join(present)}.")
+    if args.check:
+        say(f"[5/5] nr-run would start network {preset} on {env.get('NR_PYTHON', python)}")
+    else:
+        env.update(NR_PYTHON=str(python), NR_PRESET=preset)
+        write_env(env)
+        say(f"[5/5] network {preset}, on {python}: written to {ENV_FILE}")
+
+    ready = bool(python and present and written and gpu_ok)
+    say()
+    if not ready:
+        say("Not ready yet: see above.")
+        return 1
+    run = shlex.quote(str(ROOT / "nr-run"))
+    say("Ready. In Steam, a game's Properties > Launch Options:")
+    say()
+    say(f"    {run} %command%")
+    say()
+    say("Lutris, Heroic or a script: put the same nr-run in front of the game's command.")
+    say("NR is on from the first frame. To switch it while you play, bind this to a key in the")
+    say("desktop's settings (System Settings > Shortcuts > Add Command on KDE):")
+    say(f"    {shlex.quote(str(ROOT / 'nr-toggle'))}")
+    say(f"Render scale, intensity and the rest, while the game runs: {shlex.quote(str(ROOT / 'nr-panel'))}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

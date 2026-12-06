@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -32,7 +33,10 @@ class ReleaseTests(unittest.TestCase):
                  "src/layer/VkLayer_dlss_nr.json", "src/layer/nr_knobs.py",
                  "src/layer/nr_setup_proxy.py", "scripts/get_weights.py", release.UNPACK_PRESET,
                  "scripts/build_release.py", "tools/deploy.sh", "dist-tools/setup.sh",
-                 "dist-tools/setup.bat", "docs/RELEASE-QUICKSTART.md", "LICENSE", "NOTICE"]
+                 "dist-tools/setup.bat", "docs/RELEASE-QUICKSTART.md", "LICENSE", "NOTICE",
+                 release.LINUX_QUICKSTART]
+        paths += ["dist-tools/" + name for name in release.LINUX_TOOLS]
+        paths += ["src/layer/" + name for name in release.LINUX_CONTROLS]
         paths += ["dist-tools/" + name for name in release.WINDOWS_UI]
         paths += ["src/tools/" + name for name in release.WINDOWS_TOOLS]
         for name in paths:
@@ -49,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
                      "work/mlx-dlss/python/mlxdlss/tools/unpack_dlssnr_weights.py"):
             self.write(name, "fixture\n")
         for name in ("nr_layer.dll", "libxmx.dll", "libnr_image.dll", "libnr_alloc.dll",
-                     "libnr_layer.so", "libxmx.so", "libnr_image.so"):
+                     "libnr_layer.so", "libnr_layer32.so", "libxmx.so", "libnr_image.so"):
             self.write("work/" + name, name)
         self.write("work/NR-Setup.exe", "own x64 GUI host fixture")
         self.write("work/nr-setup.ico", "the drawn icon fixture")
@@ -137,18 +141,47 @@ class ReleaseTests(unittest.TestCase):
                      "work/mlx-dlss/python/mlxdlss/cache.npy"):
             self.assertFalse((self.target / name).exists(), name)
 
-    def test_linux_payload_has_the_setup_layer_name(self):
+    def test_linux_payload_has_its_tools_and_both_layers(self):
         self.target.mkdir()
         release.assemble(self.root, self.target, "linux")
-        self.assertEqual((self.target / "nr_layer.so").read_text(), "libnr_layer.so")
+        # Both layers stay in work/, where src/layer/prepare_layer.py looks for them.
+        self.assertEqual((self.target / "work/libnr_layer.so").read_text(), "libnr_layer.so")
+        self.assertEqual((self.target / "work/libnr_layer32.so").read_text(), "libnr_layer32.so")
         self.assertTrue((self.target / "work/libnr_image.so").is_file())
-        self.assertTrue((self.target / "README.md").is_file())
+        self.assertEqual((self.target / "README.md").read_text(),
+                         (self.root / release.LINUX_QUICKSTART).read_text())
         if os.name != "nt":
-            self.assertTrue(os.access(self.target / "setup.sh", os.X_OK))
+            for name in release.LINUX_TOOLS:
+                self.assertTrue(os.access(self.target / name, os.X_OK), name)
+            for name in release.LINUX_CONTROLS:
+                link = self.target / name
+                self.assertTrue(link.is_symlink(), name)
+                self.assertEqual(link.resolve(), (self.target / "src/layer" / name).resolve())
+        # The old flow - setup.sh installing into a game's folder - is not Linux's any more.
+        for gone in ("setup.sh", "setup.bat", "nr_layer.so", "VkLayer_dlss_nr.json"):
+            self.assertFalse((self.target / gone).exists(), gone)
         self.assertFalse((self.target / "work/libnr_alloc.dll").exists())
-        # Linux users run their own Python.
+        # Linux users run their own Python; nr-setup gives it NumPy and safetensors.
         self.assertFalse((self.target / "python").exists())
         self.assertIsNone(json.loads((self.target / "release-metadata.json").read_text())["python"])
+
+    def test_linux_release_needs_no_shader_of_the_windows_panel(self):
+        # The in-game panel is built for Windows alone, so a Linux build has no menu.spv: the
+        # panel's source names it, and only a Windows release may ask for it.
+        shutil.copy2(ROOT / "src/layer/nr_menu.c", self.root / "src/layer/nr_menu.c")
+        self.assertIn("menu.spv", release.required_shaders(self.root))
+        self.assertNotIn("menu.spv", release.required_shaders(self.root, "linux"))
+        release.assemble(self.root, self.target, "linux")
+        self.assertFalse((self.target / "work/menu.spv").exists())
+        self.assertTrue((self.target / "work/half_probe.spv").is_file())
+        with self.assertRaisesRegex(ValueError, "menu.spv"):
+            release.assemble(self.root, self.base / "windows package", "windows")
+
+    def test_linux_release_needs_the_32bit_layer(self):
+        (self.root / "work/libnr_layer32.so").unlink()
+        with self.assertRaisesRegex(ValueError, "libnr_layer32.so"):
+            release.assemble(self.root, self.target, "linux")
+        self.assertFalse(self.target.exists())
 
     def test_windows_wizard_ships_without_git_or_local_profiles(self):
         self.write("work/windows-profile.json", "local paths must stay private")
@@ -406,96 +439,178 @@ class ReleaseTests(unittest.TestCase):
     def test_linux_deploy_release_works_without_game_or_weights(self):
         got = self.cli("tools/deploy.sh", "--release", self.target, "--skip-build", "--skip-weights")
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertTrue((self.target / "nr_layer.so").is_file())
+        self.assertTrue((self.target / "work/libnr_layer.so").is_file())
         self.assertFalse((self.target / "work/mlxw").exists())
 
-    @unittest.skipIf(os.name == "nt", "Linux setup needs bash")
-    def test_linux_setup_checks_weights_before_installing(self):
-        release.assemble(self.root, self.target, "linux")
-        game = self.base / "game (empty)"
-        game.mkdir()
-        got = subprocess.run([str(self.target / "setup.sh"), "--game", str(game),
-                              "--skip-weights"], capture_output=True, text=True, timeout=30)
-        self.assertEqual(got.returncode, 3, got.stdout + got.stderr)
-        self.assertFalse((game / "dlss-nr").exists())
+    # ---- nr-setup and nr-run, Linux's two commands, against a release assembled from fixtures.
 
-    @unittest.skipIf(os.name == "nt", "Linux setup needs bash")
-    def test_linux_setup_dry_run_preserves_the_game(self):
+    def linux_release(self):
+        """A Linux release whose nr-setup can import the weights table and write real manifests."""
+        for name in ("src/ref/nr_weight_models.py", "src/layer/prepare_layer.py"):
+            shutil.copy2(ROOT / name, self.root / name)
         release.assemble(self.root, self.target, "linux")
-        weights = self.target / "work/mlxw/dlssnr-logical.safetensors"
-        weights.parent.mkdir()
-        weights.write_bytes(b"local extraction fixture")
-        game = self.base / "game (dry run)"
-        game.mkdir()
-        got = subprocess.run([str(self.target / "setup.sh"), "--game", str(game),
-                              "--skip-weights", "--dry-run"],
-                             capture_output=True, text=True, timeout=30)
-        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(list(game.iterdir()), [])
+        return self.target
 
-    @unittest.skipIf(os.name == "nt", "Linux setup needs bash")
-    def test_linux_setup_honours_the_selected_python_for_extraction(self):
-        release.assemble(self.root, self.target, "linux")
-        game = self.base / "game (extraction)"
-        game.mkdir()
+    def fake_python(self, listening=False):
+        """An interpreter that says it has NumPy and safetensors, passes the GPU check, extracts
+        both networks from any file, records a daemon start and then waits as a daemon does, and
+        hands everything else (prepare_layer.py, nr-run's socket check) to this Python."""
+        script = self.base / "python (fixture)"
+        script.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['-c'] and 'safetensors' in args[1]:\n"
+            "    print('3.12 2.1.0 0.5.3'); sys.exit(0)\n"
+            "if args[:1] == ['-']:\n"
+            f"    sys.exit(0 if {listening!r} else 1)\n"
+            "if args and args[0].endswith('nr_daemon.py') and '--device-probe' in args:\n"
+            "    print('matrix shape: float16 8x16x16 into float32 exact on 8192 of 8192 values')\n"
+            "    sys.exit(0)\n"
+            "if args and args[0].endswith('get_weights.py'):\n"
+            "    work = Path(args[args.index('--work-dir') + 1])\n"
+            "    (work / 'mlxw').mkdir(parents=True, exist_ok=True)\n"
+            "    for name in ('dlssnr-logical.safetensors', 'dlssnr-b-logical.safetensors'):\n"
+            "        (work / 'mlxw' / name).write_bytes(b'fixture')\n"
+            "    Path(os.environ['NR_TEST_REPORT'] + '.weights').write_text(json.dumps(args))\n"
+            "    sys.exit(0)\n"
+            "if args and args[0].endswith('nr_daemon.py'):\n"
+            "    keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG')\n"
+            "    Path(os.environ['NR_TEST_REPORT'] + '.daemon').write_text(json.dumps(\n"
+            "        {'argv': args, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
+            "    time.sleep(60); sys.exit(0)\n"
+            "os.execv(sys.executable, [sys.executable] + args)\n")
+        script.chmod(0o755)
+        return script
+
+    def run_setup(self, *args, python=None):
+        environment = {**os.environ, "NR_TEST_REPORT": str(self.base / "report")}
+        command = [str(self.target / "nr-setup"), *map(str, args)]
+        if python:
+            command += ["--python", str(python)]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60, env=environment)
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_extracts_writes_the_manifests_and_names_nr_run(self):
+        target = self.linux_release()
+        python = self.fake_python()
         dll = self.base / "own files (input)" / "nvngx_dlssnr.dll"
         dll.parent.mkdir()
         dll.write_bytes(b"fixture, not a vendor DLL")
-        interpreter = self.base / "chosen python (fixture)"
-        interpreter.write_text(
-            '#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\n'
-            'if sys.argv[1] != "-c":\n'
-            '    Path(os.environ["NR_TEST_PYTHON_REPORT"]).write_text(json.dumps(sys.argv))\n'
-            '    work = Path(sys.argv[sys.argv.index("--work-dir") + 1])\n'
-            '    (work / "mlxw").mkdir()\n'
-            '    (work / "mlxw/dlssnr-logical.safetensors").write_bytes(b"fixture")\n')
-        interpreter.chmod(0o755)
-        report = self.base / "interpreter.json"
-        got = subprocess.run([str(self.target / "setup.sh"), "--game", str(game),
-                              "--dll", str(dll), "--dry-run"], capture_output=True,
-                             text=True, timeout=30, env={**os.environ, "NR_PYTHON": str(interpreter),
-                                                        "NR_TEST_PYTHON_REPORT": str(report)})
+        got = self.run_setup("--dll", dll, python=python)
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        arguments = json.loads(report.read_text())
-        self.assertEqual(arguments[0], str(interpreter))
-        self.assertEqual(arguments[2], str(dll))
-        self.assertEqual(arguments[-1], str(self.target / "work"))
-        self.assertEqual(list(game.iterdir()), [])
+        extraction = json.loads((self.base / "report.weights").read_text())
+        self.assertEqual(extraction[1:], [str(dll), "--work-dir", str(target / "work")])
+        for arch, library, manifest in (("64", "libnr_layer.so", "VkLayer_dlss_nr.json"),
+                                        ("32", "libnr_layer32.so", "VkLayer_dlss_nr32.json")):
+            layer = json.loads((target / "work/layer" / manifest).read_text())["layer"]
+            self.assertEqual(layer["library_path"], str(target / "work" / library))
+            self.assertEqual(layer["library_arch"], arch)
+        values = dict(line.split("=", 1) for line in
+                      (target / "work/nr-linux.env").read_text().splitlines() if "=" in line)
+        # Both networks came out, so B, the faster: the setup window's choice is not here to ask.
+        self.assertEqual(values, {"NR_PYTHON": str(python), "NR_PRESET": "B"})
+        self.assertIn(str(target / "nr-run") + " %command%", got.stdout.replace("'", ""))
 
-    @unittest.skipIf(os.name == "nt", "Linux setup needs bash")
-    def test_linux_setup_installs_and_launches_with_the_release_paths(self):
-        release.assemble(self.root, self.target, "linux")
-        weights = self.target / "work/mlxw/dlssnr-logical.safetensors"
-        weights.parent.mkdir()
-        weights.write_bytes(b"local extraction fixture")
-        game = self.base / "game (new) ' $"
-        game.mkdir()
-        got = subprocess.run([str(self.target / "setup.sh"), "--game", str(game),
-                              "--name", "test_layer.so", "--skip-weights"],
-                             capture_output=True, text=True, timeout=30)
-        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        installed = game / "dlss-nr"
-        manifest = json.loads((installed / "VkLayer_dlss_nr.json").read_text())
-        self.assertEqual(manifest["layer"]["library_path"], "./test_layer.so")
-        self.assertEqual((installed / "test_layer.so").read_bytes(), (self.target / "nr_layer.so").read_bytes())
-        self.assertTrue((installed / "work/half_probe.spv").is_file())
-        self.assertFalse((installed / "work/mlxw").exists())
-        executable = game / "game.py"
-        executable.write_text('#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\n'
-                              'keys = ("NR_ROOT", "NR_SETTINGS", "NR_LAYER_LOG", "NR_LAYER_TRIGGER")\n'
-                              'Path(os.environ["NR_TEST_LAUNCH_REPORT"]).write_text('
-                              'json.dumps({key: os.environ[key] for key in keys}))\n')
-        executable.chmod(0o755)
-        report = self.base / "launch.json"
-        got = subprocess.run([str(installed / "launch-nr.sh")], capture_output=True, text=True,
-                             timeout=30, env={**os.environ, "GAME_EXE": str(executable),
-                                             "NR_TEST_LAUNCH_REPORT": str(report)})
-        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        paths = json.loads(report.read_text())
-        self.assertEqual(paths["NR_ROOT"], str(self.target))
-        self.assertEqual(paths["NR_SETTINGS"], str(self.target / "work/nr_settings.json"))
-        self.assertEqual(paths["NR_LAYER_LOG"], str(self.target / "work/nr_daemon.log"))
-        self.assertEqual(paths["NR_LAYER_TRIGGER"], str(self.target / "work/nr_trigger"))
+        again = self.run_setup("--preset", "A", python=python)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("NR_PRESET=A", (target / "work/nr-linux.env").read_text())
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_without_weights_asks_for_the_dll_and_writes_nothing(self):
+        target = self.linux_release()
+        got = self.run_setup(python=self.fake_python())
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("--dll", got.stdout + got.stderr)
+        self.assertFalse((target / "work/nr-linux.env").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_check_changes_nothing(self):
+        target = self.linux_release()
+        got = self.run_setup("--check", python=self.fake_python())
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertFalse((target / "work/nr-linux.env").exists())
+        self.assertFalse((target / "work/layer").exists())
+
+    def run_nr_run(self, *game, listening=False, extra=None):
+        python = self.fake_python(listening)
+        game_script = self.base / "game (fixture).py"
+        game_script.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys, time\n"
+            "# A game outlives its daemon's start; this one would not without waiting for it.\n"
+            "deadline = time.monotonic() + 10\n"
+            "while os.environ.get('NR_TEST_EXPECT_DAEMON') and time.monotonic() < deadline \\\n"
+            "        and not os.path.exists(os.environ['NR_TEST_REPORT'] + '.daemon'):\n"
+            "    time.sleep(0.05)\n"
+            "keys = ('VK_LAYER_PATH', 'VK_INSTANCE_LAYERS', 'ENABLE_NR_LAYER', 'NR_LAYER_LIVE',\n"
+            "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT')\n"
+            "open(os.environ['NR_TEST_REPORT'] + '.game', 'w').write(json.dumps(\n"
+            "    {'argv': sys.argv[1:], **{k: os.environ.get(k) for k in keys}}))\n"
+            "sys.exit(7)\n")
+        game_script.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("NR_", "VK_"))}
+        environment.update(NR_PYTHON=str(python), NR_TEST_REPORT=str(self.base / "report"),
+                           NR_LAYER_TRIGGER=str(self.base / "trigger"),
+                           NR_LAYER_SOCKET=str(self.base / "nr.sock"), **(extra or {}))
+        return subprocess.run([str(self.target / "nr-run"), str(game_script), *game],
+                              capture_output=True, text=True, timeout=60, env=environment)
+
+    def set_up_release_for_nr_run(self):
+        target = self.linux_release()
+        (target / "work/layer").mkdir()
+        (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_PYTHON=/nowhere/python\n")
+        return target
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_gives_the_game_the_layer_and_starts_and_ends_the_daemon(self):
+        target = self.set_up_release_for_nr_run()
+        got = self.run_nr_run("--fullscreen", "two words", extra={"NR_TEST_EXPECT_DAEMON": "1"})
+        # The game's own exit status comes back to Steam.
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        self.assertEqual(game["argv"], ["--fullscreen", "two words"])
+        self.assertEqual(game["VK_LAYER_PATH"].split(":")[0], str(target / "work/layer"))
+        self.assertIn("VK_LAYER_dlssnr_intel", game["VK_INSTANCE_LAYERS"].split(":"))
+        self.assertEqual((game["ENABLE_NR_LAYER"], game["NR_LAYER_LIVE"]), ("1", "1"))
+        self.assertEqual(game["NR_LAYER_SOCKET"], str(self.base / "nr.sock"))
+        self.assertEqual(game["NR_SETTINGS"], str(target / "work/nr_settings.json"))
+        self.assertTrue((self.base / "trigger").exists(), "NR is on from the first frame")
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        argv = daemon["argv"]
+        self.assertEqual(argv[0], str(target / "src/layer/nr_daemon.py"))
+        self.assertEqual(argv[argv.index("--root") + 1], str(target))
+        self.assertEqual(argv[argv.index("--settings") + 1], str(target / "work/nr_settings.json"))
+        self.assertEqual(argv[argv.index("--socket") + 1], str(self.base / "nr.sock"))
+        # The env file's network; its NR_PYTHON lost to the one the game was started with.
+        self.assertEqual(argv[argv.index("--preset") + 1], "B")
+        self.assertEqual(daemon["NR_LAYER_LOG"], str(target / "work/nr_daemon.log"))
+        # The daemon this started ended with the game.
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{daemon['pid']}").exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(Path(f"/proc/{daemon['pid']}").exists(), "the daemon outlived the game")
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_leaves_a_running_daemon_alone_and_can_start_with_nr_off(self):
+        self.set_up_release_for_nr_run()
+        got = self.run_nr_run(listening=True, extra={"NR_START": "off"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        self.assertTrue((self.base / "report.game").is_file())
+        self.assertFalse((self.base / "report.daemon").exists())
+        self.assertFalse((self.base / "trigger").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_starts_the_game_without_nr_where_setup_has_not_run(self):
+        self.linux_release()
+        got = self.run_nr_run()
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        self.assertIn("nr-setup", got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        self.assertIsNone(game["ENABLE_NR_LAYER"])
+        self.assertFalse((self.base / "report.daemon").exists())
 
 
 if __name__ == "__main__":

@@ -19,6 +19,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DIRS = ("layer", "ref", "gpu", "bench")
 WINDOWS_UI = ("NR-Setup.cmd", "windows-wizard.ps1")
+# Linux's two commands at a release's top (dist-tools/): nr-setup prepares the Python, the weights
+# and the layer's manifests once; nr-run is what a game's Steam launch option runs.
+LINUX_TOOLS = ("nr-setup", "nr-run")
+# ... and the three controls from src/layer, linked at the top where the quick start names them.
+LINUX_CONTROLS = ("nr-toggle", "nr-panel", "nr-ctl")
+# The 64- and 32-bit layers, kept in work/ where src/layer/prepare_layer.py looks for them.
+LINUX_LAYERS = ("libnr_layer.so", "libnr_layer32.so")
+LINUX_QUICKSTART = "docs/LINUX-QUICKSTART.md"
 WINDOWS_TOOLS = ("windows_wizard.py", "windows_wizard_core.py", "windows_launch.py", "game_library.py")
 # Preset B's weights out of a 310.9.16 or later DLL, beside A's (scripts/get_weights.py).
 UNPACK_PRESET = "src/tools/unpack_preset.py"
@@ -72,7 +80,7 @@ IGNORE = shutil.ignore_patterns(
 )
 
 
-def required_shaders(root: Path) -> set[str]:
+def required_shaders(root: Path, platform: str = "windows") -> set[str]:
     """Use the filenames the runtime loads, plus the daemon's startup probe.
 
     Every source that NAMES a shader is scanned, not just the graph's. The list used to be the
@@ -83,11 +91,17 @@ def required_shaders(root: Path) -> set[str]:
 
     `src/layer` is scanned whole rather than by filename, so a shader named in the layer's own
     sources cannot be forgotten again.
+
+    Except the menu's own sources on Linux. The in-game panel is built for Windows alone
+    (CMakeLists.txt's `nr_menu_objects`), so a Linux build makes no `menu.spv`, and a Linux
+    release that asked for it could not be assembled at all - which went unseen from 12-01, when
+    the panel left Linux's build, until the Linux release was assembled again on 12-07.
     """
     names = {"half_probe.spv", "coopmat_bench8.spv", "coopmat_bench16.spv"}
     sources = ["src/gpu/libxmx.c", "src/gpu/xmx.py", "src/gpu/xmxres.py"]
     sources += [str(p.relative_to(root)).replace("\\", "/")
-                for p in sorted((root / "src" / "layer").glob("*.c"))]
+                for p in sorted((root / "src" / "layer").glob("*.c"))
+                if platform == "windows" or not p.name.startswith("nr_menu")]
     sources += [str(p.relative_to(root)).replace("\\", "/")
                 for p in sorted((root / "src" / "layer").glob("*.h"))]
     for source in sources:
@@ -155,27 +169,32 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
             raise ValueError(f"Release destination overlaps source files: {target}")
 
     windows = platform == "windows"
-    layer = "nr_layer.dll" if windows else "libnr_layer.so"
+    layers = ("nr_layer.dll",) if windows else LINUX_LAYERS
     libraries = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll") if windows else (
         "libxmx.so", "libnr_image.so")
-    shaders = required_shaders(root)
+    shaders = required_shaders(root, platform)
     package = root / "work/mlx-dlss/python/mlxdlss"
-    files = [root / "work" / name for name in (layer, *libraries, *sorted(shaders))]
+    files = [root / "work" / name for name in (*layers, *libraries, *sorted(shaders))]
     files += [
         root / "src/layer/nr_daemon.py", root / "src/layer/nr_knobs.py", root / "src/ref/nr_frame.py",
         # Which weight model an install has lives in one table; the daemon and the installer both
         # import it, so a release without it installs weights and then cannot load them.
         root / "src/ref/nr_weight_models.py", root / "scripts/nr_weights.py",
         root / "src/layer/VkLayer_dlss_nr.json", root / "scripts/get_weights.py",
-        root / UNPACK_PRESET, root / "dist-tools/setup.sh", root / "dist-tools/setup.bat",
-        root / "docs/RELEASE-QUICKSTART.md", root / "docs/WEIGHTS.md", root / "LICENSE", root / "NOTICE",
+        root / UNPACK_PRESET, root / "docs/WEIGHTS.md", root / "LICENSE", root / "NOTICE",
         # The release's number, which the setup window shows and compares with GitHub's latest.
         root / "VERSION",
         root / "work/mlx-dlss/LICENSE", package / "features.py",
         package / "tools/extract_dlssnr_weights.py",
         package / "tools/unpack_dlssnr_weights.py",
     ]
+    if not windows:
+        files += [root / "dist-tools" / name for name in LINUX_TOOLS]
+        files += [root / "src/layer" / name for name in LINUX_CONTROLS]
+        files.append(root / LINUX_QUICKSTART)
     if windows:
+        files += [root / "dist-tools/setup.sh", root / "dist-tools/setup.bat",
+                  root / "docs/RELEASE-QUICKSTART.md"]
         files.append(root / "work/NR-Setup.exe")
         # Its icon, which tools/make_icon.ps1 draws beside it, for the setup window as well.
         files.append(root / "work/nr-setup.ico")
@@ -209,12 +228,15 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
         # Runtime + extractor only, without the upstream checkout's .git or assets.
         shutil.copytree(package, stage / "work/mlx-dlss/python/mlxdlss", ignore=IGNORE)
         shutil.copy2(root / "work/mlx-dlss/LICENSE", stage / "work/mlx-dlss/LICENSE")
-        shutil.copy2(root / "work" / layer, stage / ("nr_layer.dll" if windows else "nr_layer.so"))
-        for name in (*libraries, *sorted(shaders)):
+        if windows:
+            shutil.copy2(root / "work/nr_layer.dll", stage / "nr_layer.dll")
+        for name in ((*libraries, *sorted(shaders)) if windows else
+                     (*LINUX_LAYERS, *libraries, *sorted(shaders))):
             shutil.copy2(root / "work" / name, stage / "work" / name)
         (stage / "work/nr_settings.json").write_text(
             json.dumps({"render_scale": 0.4, "min_extent": 320}) + "\n", encoding="utf-8")
-        shutil.copy2(root / "src/layer/VkLayer_dlss_nr.json", stage / "VkLayer_dlss_nr.json")
+        if windows:
+            shutil.copy2(root / "src/layer/VkLayer_dlss_nr.json", stage / "VkLayer_dlss_nr.json")
         shutil.copy2(root / "scripts/get_weights.py", stage / "scripts/get_weights.py")
         # Where it is in a checkout, which is where it finds the release's root from.
         (stage / UNPACK_PRESET).parent.mkdir(parents=True)
@@ -227,9 +249,16 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
         shutil.copy2(root / "scripts/nr_weights.py", stage / "scripts/nr_weights.py")
         # The weight architecture doc, beside the quick start a release already carries.
         shutil.copy2(root / "docs/WEIGHTS.md", stage / "WEIGHTS.md")
-        for name in ("setup.sh", "setup.bat"):
-            shutil.copy2(root / "dist-tools" / name, stage / name)
+        if not windows:
+            for name in LINUX_TOOLS:
+                shutil.copy2(root / "dist-tools" / name, stage / name)
+                (stage / name).chmod(0o755)
+            # Links, not copies: each finds nr_paths beside its real file, and a link keeps one copy.
+            for name in LINUX_CONTROLS:
+                (stage / name).symlink_to(Path("src/layer") / name)
         if windows:
+            for name in ("setup.sh", "setup.bat"):
+                shutil.copy2(root / "dist-tools" / name, stage / name)
             shutil.copy2(root / "work/NR-Setup.exe", stage / "NR-Setup.exe")
             shutil.copy2(root / "work/nr-setup.ico", stage / "nr-setup.ico")
             shutil.copy2(root / "work/nr_layer32.dll", stage / "nr_layer32.dll")
@@ -262,7 +291,8 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
                         "python": runtime["python"] if runtime else None,
                         "python_packages": runtime["packages"] if runtime else None}, indent=2) + "\n",
             encoding="utf-8")
-        (stage / "setup.sh").chmod(0o755)
+        if windows:
+            (stage / "setup.sh").chmod(0o755)
         for name in ("LICENSE", "NOTICE"):
             shutil.copy2(root / name, stage / name)
         # Beside LICENSE and NOTICE, so a package carries every notice its binaries and sources
@@ -272,7 +302,8 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
             path = stage / destination
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(root / source, path)
-        shutil.copy2(root / "docs/RELEASE-QUICKSTART.md", stage / "README.md")
+        shutil.copy2(root / ("docs/RELEASE-QUICKSTART.md" if windows else LINUX_QUICKSTART),
+                     stage / "README.md")
         # All copying succeeds before the destination becomes a release. rmdir refuses
         # to remove a destination another process filled while we were assembling.
         if target.exists():

@@ -21,10 +21,18 @@ import time
 # land in the user's temp folder there instead. The env overrides above them are how
 # a launcher names the same endpoints for both the layer and the daemon.
 _TMP = pathlib.Path(tempfile.gettempdir()) if os.name == "nt" else pathlib.Path("/tmp")
-SETTINGS = pathlib.Path(os.environ.get("NR_SETTINGS", str(_TMP / "nr_settings.json")))
+# A Linux release keeps its settings and the daemon's log in its own work/, where `nr-run` starts
+# the daemon on them, so `nr-panel` and `nr-toggle` from that release reach the same file and a
+# chosen render scale survives a reboot. The trigger and the socket stay in /tmp, which the Steam
+# Linux Runtime's container shares with the layer inside the game. A checkout, and Windows, whose
+# proxies name every path themselves, keep the /tmp (or temp folder) defaults.
+_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_HOME = (_ROOT / "work" if os.name != "nt" and (_ROOT / "release-metadata.json").is_file()
+         else _TMP)
+SETTINGS = pathlib.Path(os.environ.get("NR_SETTINGS", str(_HOME / "nr_settings.json")))
 TRIGGER = pathlib.Path(os.environ.get("NR_LAYER_TRIGGER", str(_TMP / "nr_trigger")))
 SOCKET = pathlib.Path(os.environ.get("NR_LAYER_SOCKET", str(_TMP / "nr_layer.sock")))
-LOG = pathlib.Path(os.environ.get("NR_LAYER_LOG", str(_TMP / "nr_daemon.log")))
+LOG = pathlib.Path(os.environ.get("NR_LAYER_LOG", str(_HOME / "nr_daemon.log")))
 DAEMON = pathlib.Path(__file__).resolve().parent / "nr_daemon.py"
 
 # The compromise this project measured: below it the picture is not worth the frame, above
