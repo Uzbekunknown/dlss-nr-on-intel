@@ -162,13 +162,22 @@ under that date. A closed item is deleted; its entry keeps the story.
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
 
 **Linux**
-- Network B in a game: `NR_PRESET=B` beside A, the look and the frame rate (archive, 10-17).
+- The Linux release (below, 12-07): `linux-release` holds it, on `ci` and checked by GitHub;
+  0.0.8.1 is to carry it beside the Windows ZIP, at the owner's word. Not run: a launch from Steam
+  itself (this laptop's game disk is full, below), another distribution, a B580 or A-series card
+  under Mesa, a DirectX 12 game through VKD3D-Proton.
+- Dead or Alive 5 hangs before its first frame with NR's layer while Proton's esync and fsync are
+  on, NR on or off; it starts with them off, and without the layer with them on. DOOM and NEEDY
+  GIRL OVERDOSE, 64-bit, run with them on. Cause not found (below, 12-07).
+- The layer needs glibc 2.38 (`__isoc23_strtol`, `strtoul` and `strtoull`, which glibc 2.38 and
+  later substitute under `_GNU_SOURCE`): outside Proton 10's container, on an older glibc, it does
+  not load. A build on an older glibc or four calls parsed by hand would lift it (below, 12-07).
+- `nr-photo --proton` runs Proton outside the Steam Linux Runtime, which hangs 32-bit games: it
+  should go through the runtime's `_v2-entry-point` as Steam does (below, 12-07).
 - B's four full-resolution passes, proposed for the network's speed after the staged GEMM's walk
   (`6ef670e`): not started (archive, 11-04).
 - The clock hint (`XMX_LOW_LATENCY`, on by default since 10-18): what it costs in power and heat,
   on battery above all, is unmeasured (archive, 10-18).
-- `deploy.sh --release` builds no 32-bit layer, so a 32-bit game under Proton (DoA5) could not use
-  a Linux release. Left until a Linux release is planned (archive, 10-07).
 - A daemon started by a short-lived process (a launcher that makes a Vulkan instance before the
   game) ends with it, and the game's instance gets none: the layer starts a daemon only in
   `vkCreateInstance`. The same on Windows. Not seen in a game (archive, 10-18).
@@ -264,6 +273,107 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Games on Linux again: Dead or Alive 5, DOOM, NEEDY GIRL OVERDOSE; the Linux release, `nr-setup` and `nr-run`; `--preset` (2026-12-07, Linux, branch `linux-release`)
+
+At the owner's word, with the owner away and the decisions left to this side: games on Linux,
+driven from here, and a Linux utility for 0.0.8.1. Arc 140V, Mesa 26.2.7, Linux 7.2.15, on AC,
+power profile performance (not power-saver, as since 12-01).
+
+- **Driving the desktop with nobody at it** (KDE Plasma 6, Wayland): windows found and brought
+  forward through KWin's window runner over D-Bus (`org.kde.KWin /WindowsRunner`, krunner1's
+  Match and Run); keys and clicks through a short-lived uinput device (`/dev/uinput` is the
+  user's by ACL); screenshots with `spectacle -b -n -a -e -S`. Before any key the active window's
+  capture is checked by its size: a Konsole with another session of the owner's sat behind the
+  games. Steam's own dialogs ignore uinput keys, and take a click. The scripts are not in the tree.
+- **Steam cannot launch a Proton game here.** `/mnt/gamedisk` (NTFS, 256 GB) is full to the last
+  byte, so Steam cannot finish Proton Experimental's update, whose folder has had no `proton`
+  script since 11-18 to 11-26, nor a game's shader depot, and a launch waits at "downloading"
+  for good. Games were started as Steam starts them, `SteamLinuxRuntime_4/_v2-entry-point
+  --verb=waitforexitandrun -- "<Proton Hotfix>/proton" waitforexitandrun <exe>` with Steam's
+  `STEAM_COMPAT_*` variables, without its update check. Nothing was deleted: that is the owner's.
+- **`nr-photo --proton` hangs 32-bit games now.** Outside the runtime Dead or Alive 5 found no
+  32-bit GStreamer or audio on the host (`mmdevapi: Unable to load UNIX functions`, faults in
+  winegstreamer) and hung on its first video; in the runtime it ran (Open items).
+- **The games**, NR live, the daemon started by hand, the GPU image path (`gpu-image-host`), NR's
+  time a frame from the daemon's lines:
+
+  | | the path | NR a frame |
+  | --- | --- | --- |
+  | Dead or Alive 5 LR, 1280x720 | DirectX 9, 32-bit, DXVK, `libnr_layer32.so` | A: 42 ms at 0.5 (576x384), 138 at 1.0 (1344x768); B: 24 at 0.5 (640x384), 75 at 1.0 |
+  | DOOM (2016), a 960x540 window | Vulkan, 64-bit | B: 17-18 ms at 0.5 (512x320), 44 at 1.0 (960x576) |
+  | NEEDY GIRL OVERDOSE, 1920x1080 | DirectX 11, 64-bit, DXVK | B: 39 ms at 0.5 (768x576, its pillarbox cut off) |
+
+  - Dead or Alive 5's character select (phase34's frame) and a training fight; DOOM in play; NGO's
+    first screen, a 2D picture NR hardly changes. B draws close to A at about half A's time; 1.0
+    puts texture on skin that 0.5 does not. In the fight `cut` stayed below 0.052 against the
+    limit's 0.15, so the history was kept. No OOM, GPU hang or error in the kernel's log.
+  - DOOM's folder still has NR's Windows proxy from 0.0.1 (`vulkan-1.dll`), which Proton would
+    load before Wine's: it ran with `WINEDLLOVERRIDES=vulkan-1=b`, the folder left as it was.
+  - This closes the open item "Network B in a game" (archive, 10-17).
+- **Dead or Alive 5 and fsync.** With NR's layer and Proton's esync and fsync on, the game never
+  makes its swapchain: a white window, its threads in `futex_wait_multiple`. NR on or off at the
+  start changes nothing; without the layer it starts with them on; with them off it runs, as its
+  Steam launch options have had them off since September, unrecorded. DOOM and NGO ran with fsync
+  on. Not followed further: `ptrace_scope` is 1 here, so no debugger reaches a process it did not
+  start (Open items).
+- **The daemon's `--preset` was ignored** without `NR_PRESET` in its environment, so a daemon
+  started by hand with `--preset B` ran A (`b0bf31a`; `test_settings_live` +3).
+- **The Linux release** (`85e343e`, `31c3266`, `391dae5`). Two commands at the top of the folder:
+  `nr-setup`, run once (the daemon's Python, the GPU check, the weights out of the player's DLL,
+  the 64- and 32-bit manifests, `work/nr-linux.env`), and `nr-run`, the launch option
+  `"<folder>/nr-run" %command%`. Decided here, and why:
+  - **A launcher before `%command%`, the daemon on the host**, not the layer spawning it as
+    `setup.sh`'s launcher had it: Steam runs a launch option's prefix on the host before its
+    container, and inside the container there is no NumPy. The layer reaches the host's daemon
+    over `/tmp`, which the container shares (seen in all three games). The daemon `nr-run`
+    started ends with the game; one already running is left alone. The same line serves Lutris,
+    Heroic, native games and a checkout (`dist-tools/nr-run`).
+  - **Commands, not a window.** Linux has no in-game panel (Windows only, by the maintainers'
+    choice on 12-01), and the controls already exist as commands: `nr-toggle` on a desktop
+    shortcut, `nr-panel` and `nr-ctl` in a terminal, linked at the folder's top. A window would
+    be a toolkit to pick and ship; it can come later over the same two commands.
+  - **The system's Python, and a venv for what it lacks** (NumPy and safetensors from PyPI, by
+    range), not a Python of our own as on Windows: Linux has one, a bundled CPython would be
+    another 60 MB and its builds to pin, and the daemon needs nothing but NumPy.
+  - **B by default when the DLL has it:** about half A's time, so the playable choice on an iGPU.
+    `nr-setup --preset A` switches.
+  - **NR on from the first frame:** the player who puts `nr-run` in a launch option wants NR, and
+    with no panel there is no button to find. `NR_START=off` starts with it off.
+  - **Settings and the log in the release's `work/`** (`nr_paths`, Linux releases only), so they
+    survive a reboot and the three controls find them; the trigger and the socket stay in `/tmp`.
+  - **Built here, on glibc 2.44:** the libraries need 2.17 and 2.14, the layer 2.38 (Open
+    items). Inside the runtime of Proton 10 and later the container's glibc is newer, and an Xe2
+    needs a recent Mesa, so a recent distribution, anyway. `nr-setup` says so on an older glibc.
+  - **`setup.sh` is not shipped for Linux any more**; Windows' payload is as it was.
+  - **Found on the way:** no Linux release could be assembled since 12-01. `required_shaders` read
+    `nr_menu.c`, which names `menu.spv`, and Linux builds no menu. It skips the menu's sources on
+    Linux now (`test_release`).
+- **Checked:**
+  - `test_release` 27, 11 of them new or rewritten for Linux, the game fixture waiting for the
+    daemon it expects; eight mutations of `nr-run` and `nr-setup`, each caught; `make test` 72 of
+    72 at `31c3266`; publish_check, claims_check, build_check, `git diff --check`;
+  - a release assembled by `deploy.sh --release` into a scratch folder: its `nr-setup` made
+    `work/venv` (NumPy 2.5.4, safetensors 0.8.0), passed the GPU check and extracted A and B from
+    the 310.9.16 DLL in 5 s;
+  - Dead or Alive 5 through that release's `nr-run`, in front of Steam's own command: B at 0.4
+    from the first frame (448x320, 16 ms), `nr-toggle off` and `on` (0 frames, then 201 in 4 s),
+    `nr-ctl set scale 0.5` taken at once (576x384), the daemon gone after each of three exits;
+  - GitHub's run 47714975355 of `31c3266` on `ci`: Linux and Windows built with no warning and
+    passed their CPU checks;
+  - a candidate archive from `31c3266`: `dlss-nr-linux-0.0.8.1.tar.gz`, 1.9 MB, 366 files, no
+    weights, DLL or venv; its metadata still says 0.0.8, as `VERSION` does.
+- **Not run:** a launch from Steam itself (the disk); Steam's own `PROTON_*` launch-option
+  handling with `nr-run`; another distribution; a DirectX 12 game on Linux; a B580 under Mesa.
+
+**Next on Linux:** at the owner's word, `newnr` fast-forwarded to `linux-release`; then 0.0.8.1:
+`VERSION`, "Where things stand", the archive built from that commit by `tools/deploy.sh --release`
+and `tar`, published with the Windows ZIP. Once the game disk has room, one game launched from
+Steam with the `nr-run` launch option. **Next on Windows:** with `linux-release` on `newnr`,
+`build_win.bat`, CTest, `test_release` and `test_windows_setup`: `build_release.py` changed (the
+Windows payload should be as it was, setup.sh and setup.bat in it), `nr_paths` (no change on
+Windows) and the daemon's `--preset`; then 0.0.8.1's ZIP from the same commit as Linux's archive.
+DOOM's NR from 0.0.1 (above) is the Windows side's to update or remove when convenient.
 
 ## Setup's Python writes UTF-8: the list of games no longer stops at a name with ® (#55); Save report carries `nr-xess.log` (#58) (2026-12-05, Windows, branch `setup-utf8-report`)
 
