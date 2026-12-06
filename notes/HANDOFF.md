@@ -183,9 +183,14 @@ under that date. A closed item is deleted; its entry keeps the story.
   A750 is not the finished picture, so NR's change turns its shadows green; the fix (composing at
   the present, or reading that output as linear) is not chosen. #58: Rehaunted (Unreal 5.7's XeSS
   plugin 3.2.0, XeSS 2.0.2.68) on a B580: the player saw NR's counters at 0.0 with XeSS and FSR,
-  under DirectX 12 and Vulkan, while the report's daemon log ends with 373 frames of 2560x1009
-  processed in a run whose API the report does not say; its `nr-xess.log` is asked for
-  (issuecomment-7435739468).
+  under DirectX 12 and Vulkan. Its `nr-xess.log` (12-05, issuecomment-7440823170) has NR's
+  proxy loaded in the game and its panel working for six minutes, and no `XeSS init:` line: the
+  game never set XeSS up through it, so no frame and no daemon. The first report's 2560x1009
+  frames (`gpu-shared`, `history=still`) match the player's Tomb Raider in #49, not Rehaunted;
+  the second report's daemon log ends with a DirectX 12 game through NR's proxy at 2560x1080,
+  render scale 0.45, processed without error (12-05, 06:51 UTC), game unknown. Asked (12-07,
+  issuecomment-7462303629): XeSS chosen and the game restarted, the game's config and log if
+  still no `XeSS init:`, and which game the 06:51 run was.
 - How the proxy reads a 10-bit output (R10G10B10A2 as linear light, `60a7312`) and an 8-bit one
   (display-encoded, even where FSR 3.1 was told its colour is linear): no game has confirmed
   either (archive, 11-20).
