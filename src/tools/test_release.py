@@ -560,7 +560,6 @@ class ReleaseTests(unittest.TestCase):
 
     def set_up_release_for_nr_run(self):
         target = self.linux_release()
-        (target / "work/layer").mkdir()
         (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_PYTHON=/nowhere/python\n")
         return target
 
@@ -578,6 +577,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(game["NR_LAYER_SOCKET"], str(self.base / "nr.sock"))
         self.assertEqual(game["NR_SETTINGS"], str(target / "work/nr_settings.json"))
         self.assertTrue((self.base / "trigger").exists(), "NR is on from the first frame")
+        # The manifests it wrote name this release's layers, as nr-setup's do.
+        layer = json.loads((target / "work/layer/VkLayer_dlss_nr.json").read_text())["layer"]
+        self.assertEqual(layer["library_path"], str(target / "work/libnr_layer.so"))
         daemon = json.loads((self.base / "report.daemon").read_text())
         argv = daemon["argv"]
         self.assertEqual(argv[0], str(target / "src/layer/nr_daemon.py"))
@@ -601,6 +603,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue((self.base / "report.game").is_file())
         self.assertFalse((self.base / "report.daemon").exists())
         self.assertFalse((self.base / "trigger").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_writes_the_manifests_again_for_a_moved_release(self):
+        target = self.set_up_release_for_nr_run()
+        (target / "work/layer").mkdir()
+        stale = {"layer": {"library_path": "/where/it/was/work/libnr_layer.so"}}
+        (target / "work/layer/VkLayer_dlss_nr.json").write_text(json.dumps(stale))
+        got = self.run_nr_run(listening=True)
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        layer = json.loads((target / "work/layer/VkLayer_dlss_nr.json").read_text())["layer"]
+        self.assertEqual(layer["library_path"], str(target / "work/libnr_layer.so"))
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
     def test_nr_run_starts_the_game_without_nr_where_setup_has_not_run(self):

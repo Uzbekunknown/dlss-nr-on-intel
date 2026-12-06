@@ -22,7 +22,8 @@ if [ "$#" -eq 0 ]; then
   echo "usage: nr-run <game command> [args]    (in Steam: \"$root/nr-run\" %command%)" >&2
   exit 2
 fi
-if [ ! -f "$root/src/layer/nr_daemon.py" ] || [ ! -d "$root/work/layer" ]; then
+config="$root/work/nr-linux.env"
+if [ ! -f "$root/src/layer/nr_daemon.py" ] || [ ! -f "$config" ]; then
   # Never keep a game from starting: say why NR is not there, and start it as it is.
   echo "nr-run: $root is not set up (run nr-setup there); starting the game without NR" >&2
   exec "$@"
@@ -30,7 +31,6 @@ fi
 
 # What nr-setup chose: the network (NR_PRESET) and the Python it prepared (NR_PYTHON), as
 # KEY=VALUE lines. The environment the game was started with wins over the file.
-config="$root/work/nr-linux.env"
 if [ -f "$config" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
@@ -43,6 +43,13 @@ fi
 python="${NR_PYTHON:-}"
 if [ -z "$python" ]; then
   if [ -x "$root/work/venv/bin/python" ]; then python="$root/work/venv/bin/python"; else python=python3; fi
+fi
+# The manifests name the layer by its absolute path, so a release moved since nr-setup would
+# give the game a layer that is not there - and the loader says nothing. Write them again then.
+manifest="$root/work/layer/VkLayer_dlss_nr.json"
+if ! grep -qF "\"$root/work/libnr_layer.so\"" "$manifest" 2>/dev/null; then
+  "$python" "$root/src/layer/prepare_layer.py" "$root/work/layer" --platform linux > /dev/null 2>&1 ||
+    echo "nr-run: could not write the layer's manifests in $root/work/layer" >&2
 fi
 export NR_ROOT="$root"
 export NR_SETTINGS="${NR_SETTINGS:-$root/work/nr_settings.json}"
