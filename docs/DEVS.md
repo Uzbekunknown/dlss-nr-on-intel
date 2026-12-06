@@ -202,6 +202,13 @@ VK_LAYER_PATH=/path/to/your/clone/work/layer VK_INSTANCE_LAYERS=VK_LAYER_dlssnr_
 run it again. Leave out `NR_LIVE=1` for photo mode. For a native Vulkan game,
 `src/layer/nr-photo <game>` sets the environment itself.
 
+The Linux release's launcher runs from a clone too, once `work/layer` has its manifests
+(`python3 src/layer/prepare_layer.py work/layer`): the launch option
+`"/path/to/your/clone/dist-tools/nr-run" %command%` starts the daemon on the host, gives the
+game the layer and live mode, turns NR on, and ends the daemon with the game. `--proton`, which
+runs Proton outside the Steam Linux Runtime, no longer suits 32-bit games: on 2026-12-07 Dead or
+Alive 5 found no 32-bit GStreamer or audio on the host that way and hung on its first video.
+
 | variable | what it does |
 | --- | --- |
 | `VK_LAYER_PATH` | where the layer's manifest is — **your** clone's `work/layer` |
@@ -526,7 +533,8 @@ src/tools/    the DLL and weight-container readers, the players' reports read in
               (player_reports.py), and the checks that keep this page honest: what may
               be published, and what may still be claimed
 docs/         the recovered architecture, written as a specification, and the setup guides
-dist-tools/   what a release sets up with: the Windows setup window, setup.bat, setup.sh
+dist-tools/   what a release sets up with: the Windows setup window and setup.bat, and
+              Linux's nr-setup and nr-run (setup.sh is the old Linux installer, unshipped)
 scripts/      the release builder, DXVK's fetcher and the weight extractor
 tools/        the Windows build's driver (build_win.bat: CMake with MSVC) and the release
               scripts (deploy.bat, deploy.sh)

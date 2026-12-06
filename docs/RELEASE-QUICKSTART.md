@@ -8,8 +8,8 @@ needs installing.
 
 You need a supported Intel Xe2 GPU, a working Vulkan graphics driver and your own
 compatible `nvngx_dlssnr.dll` (Hogwarts Legacy carries one since its DLSS 5 update, in
-`Engine\Plugins\Runtime\Nvidia\StreamlineCore\Binaries\ThirdParty\Win64`); on Linux, also **Python 3** with `numpy` and
-`safetensors`. You do not need a compiler or the Vulkan SDK. Arc B570/B580
+`Engine\Plugins\Runtime\Nvidia\StreamlineCore\Binaries\ThirdParty\Win64`). The Linux release has a
+guide of its own, `docs/LINUX-QUICKSTART.md`. You do not need a compiler or the Vulkan SDK. Arc B570/B580
 and supported Lunar Lake Xe2 iGPUs are the current targets. Arc A-series (A310 to
 A770) is experimental: on Windows NR has computed correctly on every card reported so far (A380,
 A750, A770; issue #56), at speeds that vary. If you
@@ -246,14 +246,11 @@ Prompt (`cmd.exe`):
 setup.bat --game "C:\Games\MyGame" --dll "D:\MyFiles\nvngx_dlssnr.dll"
 ```
 
-On Linux:
-
-```sh
-./setup.sh --game "/path/to/MyGame" --dll "/path/to/nvngx_dlssnr.dll"
-```
+On Linux the release has its own two commands, `nr-setup` and `nr-run`
+(`docs/LINUX-QUICKSTART.md`).
 
 Setup extracts the weights locally, installs the layer and runtime into the
-game's `dlss-nr` subfolder, and writes `launch-nr.bat` or `launch-nr.sh` there.
+game's `dlss-nr` subfolder, and writes `launch-nr.bat` there.
 Keep the release folder: the launcher points the daemon at its weights and
 runtime. If setup reports an error, keep its output and stop before launching.
 

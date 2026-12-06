@@ -91,8 +91,26 @@ Then:
    game with NR from an older one says **NR needs updating**: choose it and press **Update NR**.
 
 Every button, the speed test, and setup without the window are in
-[the release guide](docs/RELEASE-QUICKSTART.md), which is also the README inside the ZIP. On
-Linux NR is built from source: [docs/DEVS.md](docs/DEVS.md).
+[the release guide](docs/RELEASE-QUICKSTART.md), which is also the README inside the ZIP.
+
+## Install on Linux
+
+You need an Intel Arc GPU with Mesa's Vulkan driver, Python 3.10 or later, and your own
+`nvngx_dlssnr.dll`, as above. From the release, take `dlss-nr-linux-<version>.tar.gz`. Then:
+
+1. Unpack it into a folder in your home directory and keep it there. In that folder run
+   `./nr-setup --dll /path/to/nvngx_dlssnr.dll`: it gives NR's Python NumPy and safetensors, checks
+   the GPU, takes the network out of your DLL, and prints a launch option.
+2. In Steam, paste that line into a game's **Properties > Launch Options**:
+   `"/path/to/dlss-nr-linux-<version>/nr-run" %command%`. In Lutris, Heroic or a script, put
+   `nr-run` in front of the game's command.
+3. NR is on from the first frame. **`nr-toggle`**, bound to a key in your desktop's settings,
+   turns it on and off; **`nr-panel`**, in a terminal, sets render scale, network and the rest
+   while you play. Linux has no in-game panel.
+4. To take it out, remove the launch option: NR writes nothing into a game's folder.
+
+[The Linux guide](docs/LINUX-QUICKSTART.md) is the README inside the archive. To build NR from
+source: [docs/DEVS.md](docs/DEVS.md).
 
 ## What to expect
 
@@ -143,6 +161,9 @@ date; a later release can do better or worse.
 | Batman: Arkham Knight | Arc B570, a player's report ([#19](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/19)) | Windows, DirectX 11 through DXVK | playable at 2560x1440 and render scale 0.4 | 2026-10-17 |
 | Mafia III | Arc B570, a player's report ([#15](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/15)) | Windows, DirectX 11 through DXVK | about 30 fps at 2560x1440, judged by eye | 2026-10-13 |
 | Assassin's Creed Unity | Arc B570, a player's report ([#15](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/15)) | Windows, DirectX 11 through DXVK | works | 2026-10-13 |
+| Dead or Alive 5 Last Round | Arc 140V | Linux, DirectX 9 (32-bit) through Proton, network B | about 50 fps at 1280x720 and render scale 0.4; NR 24 ms a frame at 0.5 and 75 at 1.0. Needs Proton's esync and fsync off (`PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1`) | 2026-12-07 |
+| DOOM (2016) | Arc 140V | Linux, Vulkan through Proton, network B | NR 18 ms a frame in a 960x540 window at render scale 0.5, 44 ms at 1.0 | 2026-12-07 |
+| NEEDY GIRL OVERDOSE | Arc 140V | Linux, DirectX 11 through Proton, network B | NR 39 ms a frame at 1920x1080 and render scale 0.5; a 2D game, which NR changes little | 2026-12-07 |
 | Tekken 7 | Arc 140V | Linux, DirectX 11 through Proton, network A | 30 fps at 800x450 and render scale 0.35 | 2026-09-27 |
 | Mortal Kombat 1 | Arc 140V | Linux, DirectX 12 through Proton, network A | works; at full render scale it ran out of memory beside the game | 2026-09-16 |
 

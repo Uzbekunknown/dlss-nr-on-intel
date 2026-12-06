@@ -44,7 +44,7 @@ flowchart TD
 
     subgraph install["install (release tree)"]
         setup["dist-tools/setup.bat<br/>Windows installer"]
-        sh["dist-tools/setup.sh<br/>Linux installer"]
+        sh["dist-tools/nr-setup<br/>Linux installer"]
         wiz["NR-Setup.exe -><br/>dist-tools/windows-wizard.ps1"]
         gw["scripts/get_weights.py<br/>(one call now)"]
         nw["scripts/nr_weights.py<br/>detect + extract + manifest"]
