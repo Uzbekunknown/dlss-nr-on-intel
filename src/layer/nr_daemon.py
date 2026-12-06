@@ -278,10 +278,13 @@ class Settings:
         # it through a manifest - two settings for one fact, which is how `NR_PRESET=B` came to run
         # A and how "network preset A" got logged for a B model. Both are gone; see
         # `nr_weight_models` for what replaced them.
-        if not getattr(self, "preset", None):
-            self.preset = nr_weight_models.preset_of(os.environ.get("NR_PRESET"))
-        else:
-            self.preset = nr_weight_models.preset_of(self.preset)
+        #
+        # From the namespace's `preset`, which is `--preset` (run_owned fills it from `NR_PRESET`
+        # when the command line gave none), else `NR_PRESET` itself. It is not in `KNOBS`, so the
+        # loop above never copies it: until 2026-12-07 this read `self.preset`, which nothing had
+        # set, and a daemon started by hand with `--preset B` and no `NR_PRESET` ran A.
+        given = getattr(args, "preset", None)
+        self.preset = nr_weight_models.preset_of(given if given else os.environ.get("NR_PRESET"))
         # Whether the `weights`-is-gone notice has been printed. Once, not every refresh.
         self._said_weights_gone = False
 

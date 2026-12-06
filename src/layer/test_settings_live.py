@@ -288,6 +288,22 @@ def main():
         net = make()
         checks.append(("a left-behind preview does not move the network",
                        net.preset == "A", f"preset={net.preset}"))
+        # `--preset` on the daemon's command line: a daemon started by hand, with no `NR_PRESET`.
+        live.unlink(missing_ok=True)
+        given = args_for(settings)
+        given.preset = "B"
+        net = daemon.Settings(given)
+        checks.append(("--preset chooses the network without NR_PRESET",
+                       net.preset == "B", f"preset={net.preset}"))
+        os.environ["NR_PRESET"] = "A"
+        given = args_for(settings)
+        given.preset = "B"
+        net = daemon.Settings(given)
+        checks.append(("--preset wins over NR_PRESET", net.preset == "B", f"preset={net.preset}"))
+        net = daemon.Settings(args_for(settings))
+        checks.append(("without --preset, NR_PRESET chooses", net.preset == "A",
+                       f"preset={net.preset}"))
+        os.environ.pop("NR_PRESET", None)
 
     width = max(len(name) for name, _, _ in checks)
     failed = 0
