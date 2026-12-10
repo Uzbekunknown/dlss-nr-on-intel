@@ -871,6 +871,58 @@ static float from_half(uint16_t h)
 	return value;
 }
 
+/* ---- The game's exposure, where it hands XeSS a texture of it ----
+ *
+ * XeSS multiplies the colour it is given by `exposureScale` and, under
+ * XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE, by the value in a 1x1 texture, and gives its output in the
+ * colour's own scale: the game applies its exposure after it. So NR is shown the light over a white
+ * that both divide. The texel is on the GPU: each execute copies it into a slot of a readback ring,
+ * the copy's number written after it once it is done (exposure_copy), and the newest slot done gives
+ * the value. A frame takes the exposure of a frame or two before, as an exposure moves slowly; until
+ * one is read, frames go to XeSS without NR. Marvel's Spider-Man Remastered through OptiScaler's
+ * XeSS hands one (#59, flags 0x6 and an R11G11B10 output): with the exposure taken as 1, NR was
+ * shown its light almost black, and the game's exposure after XeSS made NR's smallest changes green
+ * speckle. */
+#define XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE 4u
+#define EXPOSURE_SLOTS 16
+#define EXPOSURE_SLOT 512u        /* D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: the texel, then the copy's number */
+static struct {
+	ID3D12Device *device;           /* the ring's */
+	ID3D12Resource *ring;           /* READBACK, EXPOSURE_SLOTS slots of EXPOSURE_SLOT bytes, mapped */
+	const uint8_t *mapped;
+	uint64_t copy[EXPOSURE_SLOTS];  /* the copy each slot holds, counted from 1; 0 for none */
+	DXGI_FORMAT format[EXPOSURE_SLOTS];
+	uint64_t copies, since, newest; /* copies recorded; the last before the init; the newest read */
+	int state;                      /* 0 none read since the init, 1 `value` read, 2 not readable: as 1 */
+	float value, said;              /* the newest texel read; the value last said in the log */
+	int refused;                    /* a texture format said not readable, plus one */
+	int broken;                     /* no ring could be made: the exposure is taken as 1 */
+} game_exposure;
+
+/* This execute hands XeSS the game's exposure in a texture, and the proxy takes it. */
+static int exposure_given(const xess_d3d12_execute_params_t *p)
+{
+	return (xess.flags & XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) && p->pExposureScaleTexture && !game_exposure.broken;
+}
+
+/* The scene value NR is shown as display white for this execute's colour. A display picture takes
+ * none of it: the passes leave `white` alone for one. */
+static float scene_white(const xess_d3d12_execute_params_t *p)
+{
+	float white = config.white;
+	if (p->exposureScale > 0) white /= p->exposureScale;
+	if (exposure_given(p) && game_exposure.state == 1) white /= game_exposure.value;
+	return white;
+}
+
+/* The frame's exposure as a recording keeps it: both together, which a replay hands XeSS as
+ * `exposureScale` with no texture. */
+static float exposure_of(const xess_d3d12_execute_params_t *p)
+{
+	if (!exposure_given(p) || game_exposure.state != 1) return p->exposureScale;
+	return (p->exposureScale > 0 ? p->exposureScale : 1) * game_exposure.value;
+}
+
 /* Round to nearest even, as the GPU's f32tof16 does. */
 static uint16_t to_half(float value)
 {
@@ -2040,8 +2092,7 @@ static ID3D12Resource *record(ID3D12GraphicsCommandList *list, const xess_d3d12_
 		}
 	}
 
-	float white = config.white;
-	if (p->exposureScale > 0) white /= p->exposureScale;   /* XeSS multiplies the colour by it */
+	float white = scene_white(p);   /* XeSS multiplies the colour by the exposure */
 	uint32_t sequence = ++nr.sequence;
 	AcquireSRWLockExclusive(&nr.lock);
 	if (p->resetHistory) {                  /* a cut: the change belongs to the old shot */
@@ -2362,7 +2413,7 @@ static ID3D12Resource *record(ID3D12GraphicsCommandList *list, const xess_d3d12_
 		rec.slot[slot].index = rec.index++;
 		rec.slot[slot].jitter[0] = p->jitterOffsetX;
 		rec.slot[slot].jitter[1] = p->jitterOffsetY;
-		rec.slot[slot].exposure = p->exposureScale;
+		rec.slot[slot].exposure = exposure_of(p);
 		rec.slot[slot].reset = p->resetHistory;
 		InterlockedExchange(&rec.slot[slot].full, 1);
 		rec.next++;
@@ -3050,8 +3101,7 @@ static float depth_tolerance(uint64_t age)
 /* The carry passes' constants for this frame: the output has no jitter. */
 static struct constants cache_constants(const xess_d3d12_execute_params_t *p, const struct cache_frame *f)
 {
-	float white = config.white;
-	if (p->exposureScale > 0) white /= p->exposureScale;
+	float white = scene_white(p);
 	struct constants k = {
 		.width = nr.width, .height = nr.height, .pitch = nr.footprint.Footprint.RowPitch,
 		.kind = (uint32_t)nr.kind, .white = white, .strength = config.strength,
@@ -3587,7 +3637,7 @@ static void own_lay(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_param
 	add(&b, own_xess.carrier, dest, read);
 	add(&b, own_xess.carrier_buffer, source, common);
 	flush(l, &b);
-	/* Our XeSS on it with the game's guides and jitter, at unit exposure. Its history goes on from
+	/* Our XeSS on it with the game's guides and jitter, at unit game_exposure. Its history goes on from
 	 * the execute it last ran on, and starts over where the game's does, or a frame went without. */
 	xess_d3d12_execute_params_t mine = *p;
 	mine.pColorTexture = own_xess.carrier;
@@ -3867,10 +3917,9 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	}
 	if (!f) cache.newest = cache.older = -1;
 	/* XeSS multiplies the colour by the exposure; its output is taken to be in the colour's
-	 * own scale, as other upscalers' is (Hogwarts' exposure is 1, so this is untried). A display
-	 * picture takes neither: the passes leave `white` alone for it. */
-	float white = config.white;
-	if (p->exposureScale > 0) white /= p->exposureScale;
+	 * own scale, as other upscalers' is (`scene_white`). A display picture takes none of it:
+	 * the passes leave `white` alone for it. */
+	float white = scene_white(p);
 	/* the output is drawn without jitter */
 	float jitter[2] = { after ? 0 : p->jitterOffsetX * xess.jitter[0], after ? 0 : p->jitterOffsetY * xess.jitter[1] };
 	/* Where each pixel's surface was on the frame NR was given before, for the daemon's
@@ -4221,6 +4270,156 @@ static uint32_t cache_interval(void)
  * with `cache=N`, the newest change carried onto it, with a refresh every N executes at most and
  * whenever there is nothing to carry. `vectors_at` and `depth_at` are (D3D12_RESOURCE_STATES)-1 when
  * the upscaler said a state this file does not know; `reversed`, its depth's convention. */
+/* ---- The game's exposure texture, read back (`game_exposure` above) ---- */
+
+/* The ring on the device the game's list records for; another device gets a new one. */
+static int exposure_ring(ID3D12Device *device)
+{
+	if (game_exposure.ring && game_exposure.device == device) return 1;
+	if (game_exposure.ring) {
+		ID3D12Resource_Release(game_exposure.ring);   /* its last copies may be in flight: not unmapped */
+		game_exposure.ring = NULL;
+		game_exposure.mapped = NULL;
+	}
+	memset(game_exposure.copy, 0, sizeof game_exposure.copy);
+	D3D12_HEAP_PROPERTIES properties = { .Type = D3D12_HEAP_TYPE_READBACK };
+	D3D12_RESOURCE_DESC desc = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (UINT64)EXPOSURE_SLOTS * EXPOSURE_SLOT,
+		.Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_UNKNOWN,
+		.SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+	};
+	void *mapped = NULL;
+	if (FAILED(ID3D12Device_CreateCommittedResource(device, &properties, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&game_exposure.ring))
+	    || FAILED(ID3D12Resource_Map(game_exposure.ring, 0, NULL, &mapped))) {
+		if (game_exposure.ring) ID3D12Resource_Release(game_exposure.ring);
+		game_exposure.ring = NULL;
+		game_exposure.broken = 1;
+		say("the game's exposure texture cannot be read back here: NR takes the exposure as 1\n");
+		return 0;
+	}
+	game_exposure.device = device;
+	game_exposure.mapped = mapped;
+	return 1;
+}
+
+/* A texel's first channel, the exposure, in the formats a 1x1 exposure texture comes in; 0 for a
+ * format the proxy does not read. A typeless format is read as its float. */
+static int exposure_bytes(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+	case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT:
+	case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+	case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT:
+		return 4;
+	case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT:
+	case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+static float exposure_texel(const uint8_t *at, DXGI_FORMAT format)
+{
+	if (exposure_bytes(format) == 4) {
+		float value;
+		memcpy(&value, at, sizeof value);
+		return value;
+	}
+	uint16_t half;
+	memcpy(&half, at, sizeof half);
+	return from_half(half);
+}
+
+/* The newest copy the GPU has finished since the init: its number is in its slot. */
+static void exposure_harvest(void)
+{
+	for (int s = 0; s < EXPOSURE_SLOTS; s++) {
+		uint64_t n = game_exposure.copy[s];
+		if (!n || n <= game_exposure.newest || n <= game_exposure.since) continue;
+		uint32_t done;
+		memcpy(&done, game_exposure.mapped + (size_t)s * EXPOSURE_SLOT + 256, sizeof done);
+		if (done != (uint32_t)n) continue;
+		game_exposure.newest = n;
+		float value = exposure_texel(game_exposure.mapped + (size_t)s * EXPOSURE_SLOT, game_exposure.format[s]);
+		if (!(value > 0) || value > 1e30f) {
+			if (game_exposure.said != -1) say("the game's exposure texture reads %g, which NR does not take\n", value);
+			game_exposure.said = -1;
+			continue;
+		}
+		game_exposure.value = value;
+		game_exposure.state = 1;
+		if (!(game_exposure.said > 0) || value > 2 * game_exposure.said || 2 * value < game_exposure.said) {
+			say("the game's exposure texture reads %g: NR is shown the light at that exposure\n", value);
+			game_exposure.said = value;
+		}
+	}
+}
+
+/* This execute's texel into the next slot, then the copy's number, which the GPU writes once the
+ * copy is done (MARKER_OUT); the texture is in `at`, XeSS's NON_PIXEL_SHADER_RESOURCE. */
+static void exposure_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *texture, D3D12_RESOURCE_STATES at)
+{
+	D3D12_RESOURCE_DESC desc;
+	ID3D12Resource_GetDesc(texture, &desc);
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !exposure_bytes(desc.Format)) {
+		if (game_exposure.refused != (int)desc.Format + 1)
+			say("the game's exposure texture is format %d (dimension %d), which NR does not read: NR takes "
+			    "the exposure as 1\n", desc.Format, desc.Dimension);
+		game_exposure.refused = (int)desc.Format + 1;
+		game_exposure.state = 2;
+		return;
+	}
+	ID3D12Device *device = NULL;
+	ID3D12GraphicsCommandList2 *list2 = NULL;
+	if (FAILED(ID3D12GraphicsCommandList_GetDevice(list, &IID_ID3D12Device, (void **)&device))) return;
+	int ready = exposure_ring(device);
+	ID3D12Device_Release(device);
+	if (!ready) return;
+	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList2, (void **)&list2))) {
+		game_exposure.broken = 1;
+		say("the game's command list cannot mark a copy's end: NR takes the exposure as 1\n");
+		return;
+	}
+	int s = (int)(game_exposure.copies % EXPOSURE_SLOTS);
+	uint64_t n = ++game_exposure.copies;
+	game_exposure.copy[s] = n;
+	game_exposure.format[s] = desc.Format;
+	const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	D3D12_RESOURCE_BARRIER b = transition(texture, at, source);
+	if (at != source) ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+	D3D12_TEXTURE_COPY_LOCATION to = { .pResource = game_exposure.ring, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+		.PlacedFootprint = { .Offset = (UINT64)s * EXPOSURE_SLOT,
+				     .Footprint = { desc.Format, 1, 1, 1, 256 } } };
+	D3D12_TEXTURE_COPY_LOCATION from = { .pResource = texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+		.SubresourceIndex = 0 };
+	D3D12_BOX box = { 0, 0, 0, 1, 1, 1 };
+	ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &from, &box);
+	b = transition(texture, source, at);
+	if (at != source) ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);
+	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER mark = {
+		ID3D12Resource_GetGPUVirtualAddress(game_exposure.ring) + (UINT64)s * EXPOSURE_SLOT + 256, (UINT)n };
+	D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+	ID3D12GraphicsCommandList2_WriteBufferImmediate(list2, 1, &mark, &mode);
+	ID3D12GraphicsCommandList2_Release(list2);
+}
+
+/* Before a cut: the newest exposure read for this frame's white, and this execute's texel copied for
+ * the frames after. 0 while none has been read since the init: the frame goes to XeSS without NR. */
+static int exposure_watch(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
+			  D3D12_RESOURCE_STATES at)
+{
+	if (!exposure_given(p)) return 1;
+	if (game_exposure.ring) exposure_harvest();
+	exposure_copy(list, p->pExposureScaleTexture, at);
+	if (game_exposure.state != 0 || game_exposure.broken) return 1;
+	cut_said("waiting for the game's exposure, which it hands XeSS in a texture");
+	return 0;
+}
+
 static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
 			  D3D12_RESOURCE_STATES frame_at, D3D12_RESOURCE_STATES vectors_at,
 			  D3D12_RESOURCE_STATES depth_at, int reversed)
@@ -4313,7 +4512,7 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 		 * the daemon the colour XeSS was given, and lays NR's edit on its output through our own
 		 * XeSS; an execute it cannot take gets mode=after. */
 		xess_result_t result = real_execute(context, list, params);
-		if (result == 0 && params->pOutputTexture) {
+		if (result == 0 && params->pOutputTexture && exposure_watch(list, params, read)) {
 			if (config.cut == DEFERRED && own_ready(list, params))
 				record_cut(list, params, 0, read, read, NULL, CUT_DEFERRED);
 			else
@@ -4322,6 +4521,7 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 		}
 		return result;
 	}
+	if (!exposure_watch(list, params, read)) return real_execute(context, list, params);
 	ID3D12Resource *mixed = config.cut == BEFORE ? record_cut(list, params, 0, read, read, NULL, CUT_PLAIN)
 							 : record(list, params);
 	if (!mixed) return real_execute(context, list, params);
@@ -4345,6 +4545,10 @@ xess_result_t xessD3D12Init(xess_context_handle_t context, const xess_d3d12_init
 			xess.flags = params->initFlags;
 			xess.output = params->outputResolution;
 			xess.quality = params->qualitySetting;
+			/* a new context's exposure is read afresh */
+			game_exposure.since = game_exposure.copies;
+			game_exposure.state = 0;
+			game_exposure.said = 0;
 		}
 	}
 	return result;

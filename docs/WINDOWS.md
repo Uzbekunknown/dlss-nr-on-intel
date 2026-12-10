@@ -68,6 +68,15 @@ that upscales after its tone map, as OptiScaler's XeSS did in issue #46) is take
 picture since 0.0.7: NR is handed its bytes as they are, and the answer goes back with the game's
 alpha. Such an output never takes the edit cache, whose passes work in scene light.
 
+A wider output is the scene's light, which the game exposes after the upscaler: NR is shown it over
+a white that the exposure divides, so that it sees the picture about as the game shows it. XeSS's
+`exposureScale` always counted; since 2026-12-08 so does an exposure the game hands XeSS in a 1x1
+texture (`XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE`), read back a frame or two late, the frames before
+the first value going on without NR. Without it Marvel's Spider-Man Remastered, through
+OptiScaler's XeSS, gave NR its light almost black, and its exposure after XeSS made NR's smallest
+changes green speckle (issue #59). FSR 3.1's pre-exposure and exposure texture are not taken yet:
+its colour is taken at exposure 1, and the proxy's log says what a game hands.
+
 Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, since 0.0.7.5,
 on unless `nr-xess.txt` says `shrink=0`): the daemon gets the very frame it would make of the output
 at its render scale, and the change is laid on the whole output as the daemon lays it, so the

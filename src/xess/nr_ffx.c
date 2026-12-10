@@ -75,6 +75,7 @@ typedef struct {
 #define FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS (1u << 1)
 #define FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION (1u << 2)
 #define FFX_UPSCALE_ENABLE_DEPTH_INVERTED (1u << 3)
+#define FFX_UPSCALE_ENABLE_AUTO_EXPOSURE (1u << 5)
 #define FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE (1u << 8)
 
 /* FfxApiDispatchFsrUpscaleFlags: the colour's encoding, where a dispatch says it is not linear */
@@ -246,11 +247,12 @@ ffxReturnCode_t ffxCreateContext(ffxContext *context, ffxApiHeader *desc, const 
 	}
 	uint32_t f = upscale->flags;
 	say("%s upscale context %p: render up to %ux%u, output %ux%u, flags 0x%x (%s, vectors at the %s's "
-	    "resolution%s%s) -> %u\n", upscaler, context && result == FFX_API_RETURN_OK ? *context : NULL,
+	    "resolution%s%s%s) -> %u\n", upscaler, context && result == FFX_API_RETURN_OK ? *context : NULL,
 	    upscale->max_render.width, upscale->max_render.height, upscale->max_upscale.width,
 	    upscale->max_upscale.height, f, f & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE ? "HDR" : "LDR",
 	    f & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS ? "output" : "render",
 	    f & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION ? ", jitter in them" : "",
+	    f & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE ? ", its own exposure" : "",
 	    f & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE ? ", non-linear colour" : "", result);
 	if (result == FFX_API_RETURN_OK && context && *context) keep_context(*context, upscale);
 	return result;
@@ -302,12 +304,16 @@ static void cut_after_fsr(ffxContext context, const struct ffx_dispatch_upscale 
 	}
 	D3D12_RESOURCE_STATES output_at = ffx_state(d->output.state), vectors_at = ffx_state(d->motion.state),
 		depth_at = ffx_state(d->depth.state);
+	/* FSR's colour is taken at exposure 1, its pre-exposure and exposure texture aside. Hogwarts'
+	 * first dispatch has said a pre-exposure of 1 in some starts and about 0.0008 in others, and
+	 * NR's picture there looked right taken so; how the two go together in another game is not
+	 * checked. Said here, for a game whose picture says it needs them. */
 	if (made.dispatches == 1)
 		say("%s dispatch on context %p: render %ux%u, output %ux%u, output state 0x%x, vectors state "
-		    "0x%x and scale (%g, %g), pre-exposure %g, sharpening %d (%g), flags 0x%x\n", upscaler, context,
-		    d->render_size.width, d->render_size.height, d->upscale_size.width, d->upscale_size.height,
-		    d->output.state, d->motion.state, d->motion_scale.x, d->motion_scale.y, d->pre_exposure,
-		    d->sharpening, d->sharpness, d->flags);
+		    "0x%x and scale (%g, %g), pre-exposure %g, exposure texture %s, sharpening %d (%g), flags 0x%x\n",
+		    upscaler, context, d->render_size.width, d->render_size.height, d->upscale_size.width,
+		    d->upscale_size.height, d->output.state, d->motion.state, d->motion_scale.x, d->motion_scale.y,
+		    d->pre_exposure, d->exposure.resource ? "given" : "none", d->sharpening, d->sharpness, d->flags);
 	/* Non-linear colour is NR's only as a display picture, 8 bits a channel (nr_xess.c `display_kind`),
 	 * which is taken as display-encoded whatever FSR was told, as XeSS's is with no flag to say: 8-bit
 	 * linear light bands, and a game that upscales after its tone map need not set the flag. It is

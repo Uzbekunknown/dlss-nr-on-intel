@@ -286,14 +286,26 @@ static ID3D12Resource *texture(DXGI_FORMAT format, UINT width, UINT height, UINT
 			  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
-struct colour_how { int kind, sx, sy; };
+/* `exposure`: the light as a game that applies an exposure after XeSS hands it, the scene over it
+ * (0 for 1) */
+struct colour_how { int kind, sx, sy; float exposure; };
 
 static void fill_colour(int x, int y, uint8_t *out, const void *how)
 {
 	const struct colour_how *c = how;
 	float rgba[4];
 	scene(x + c->sx, y + c->sy, rgba);
+	if (c->exposure > 0)
+		for (int i = 0; i < 3; i++) rgba[i] /= c->exposure;
 	pack(c->kind, rgba, out);
+}
+
+/* A texture of one float: a game's 1x1 exposure */
+static void fill_float(int x, int y, uint8_t *out, const void *how)
+{
+	(void)x;
+	(void)y;
+	memcpy(out, how, sizeof(float));
 }
 
 /* Motion in texels: `how` is { x, y } everywhere, or { x, y, x0, y0, x1, y1 } inside a block
@@ -1835,13 +1847,14 @@ static int run_daemon_scale(void)
 }
 
 /* An output pixel's display level, as ENCODE gives it to NR */
-static void output_level(int kind, UINT x, UINT y, uint8_t level[4])
+static void output_level(int kind, UINT x, UINT y, float exposure, uint8_t level[4])
 {
 	float rgba[4];
 	uint8_t packed[8];
 	scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
+	for (int i = 0; i < 3; i++) rgba[i] /= exposure;
 	pack(kind, rgba, packed);
-	give_texel(packed, kind, 1 / config.white, level);
+	give_texel(packed, kind, exposure / config.white, level);
 }
 
 /* mode=after with `shrink`, the daemon's settings at render scale `scale` and minimum `minimum`, and an
@@ -1851,18 +1864,25 @@ static void output_level(int kind, UINT x, UINT y, uint8_t level[4])
  * daemon's `resample` makes them; and the FRAME says SHRUNK. The output the game goes on with is the
  * upscaler's (as the test filled it) with the stand-in's residual, read bilinearly at each output
  * pixel's place on the smaller frame, added to the pixel's own display level and the difference laid
- * on in linear light. The CPU's answer is made from the GPU's own frame and answer. */
+ * on in linear light. The CPU's answer is made from the GPU's own frame and answer.
+ *
+ * `exposure` other than 1: the game hands XeSS its exposure in a 1x1 texture
+ * (XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) and its light over it, as Spider-Man Remastered does
+ * (#59). NR is given the same frame as at exposure 1 and lays its change on at the game's scale; the
+ * first frame, before the texture is read back, goes to XeSS without NR. */
 static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out_h, double scale,
-		      unsigned minimum, UINT want_w, UINT want_h)
+		      unsigned minimum, UINT want_w, UINT want_h, float exposure)
 {
 	UINT texel;
 	int kind = kind_of(format, &texel), failures = 0;
-	struct colour_how how = { kind, 0, 0 };
+	struct colour_how how = { kind, 0, 0, exposure };
 	ID3D12Resource *tex = texture(format, W, H, texel, fill_colour, &how);
 	ID3D12Resource *out = texture_as(format, out_w + 2 * BASE_X, out_h + 2 * BASE_Y, texel, fill_colour, &how,
 					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	if (!tex || !out) {
+	ID3D12Resource *exposure_texture = exposure != 1 ? texture(DXGI_FORMAT_R32_FLOAT, 1, 1, 4, fill_float, &exposure)
+							 : NULL;
+	if (!tex || !out || (exposure != 1 && !exposure_texture)) {
 		printf("FAIL %s: no texture\n", name);
 		return 1;
 	}
@@ -1877,7 +1897,8 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 		       want_w, want_h);
 		return 1;
 	}
-	xess_d3d12_init_params_t init = { .outputResolution = { out_w, out_h } };
+	xess_d3d12_init_params_t init = { .outputResolution = { out_w, out_h },
+					  .initFlags = exposure_texture ? XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE : 0 };
 	xessD3D12Init((xess_context_handle_t)1, &init);
 	nr.width = 0;
 	config.strength = 1;
@@ -1894,7 +1915,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			if (whole) {
 				for (UINT dy = 0; dy < fy; dy++)
 					for (UINT dx = 0; dx < fx; dx++) {
-						output_level(kind, x * fx + dx, y * fy + dy, a);
+						output_level(kind, x * fx + dx, y * fy + dy, exposure, a);
 						for (int i = 0; i < 3; i++) v[i] += a[i];
 					}
 				for (int i = 0; i < 3; i++) v[i] /= (float)(fx * fy);
@@ -1905,10 +1926,10 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 				UINT ly = (UINT)clampf(floorf(cy), 0, (float)(out_h - 1));
 				UINT hx = lx + 1 < out_w ? lx + 1 : out_w - 1, hy = ly + 1 < out_h ? ly + 1 : out_h - 1;
 				float wx = clampf(cx - (float)lx, 0, 1), wy = clampf(cy - (float)ly, 0, 1);
-				output_level(kind, lx, ly, a);
-				output_level(kind, lx, hy, b);
-				output_level(kind, hx, ly, c);
-				output_level(kind, hx, hy, d);
+				output_level(kind, lx, ly, exposure, a);
+				output_level(kind, lx, hy, exposure, b);
+				output_level(kind, hx, ly, exposure, c);
+				output_level(kind, hx, hy, exposure, d);
 				for (int i = 0; i < 3; i++) {
 					float left = a[i] + wy * ((float)b[i] - a[i]), right = c[i] + wy * ((float)d[i] - c[i]);
 					v[i] = left + wx * (right - left);
@@ -1923,6 +1944,16 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 	params.pOutputTexture = out;
 	params.outputColorBase.x = BASE_X;
 	params.outputColorBase.y = BASE_Y;
+	params.pExposureScaleTexture = exposure_texture;
+	if (exposure_texture) {
+		/* nothing read back yet: this frame goes on without NR, its texel copied for the next */
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		if (cut_now || !strstr(cut.said, "exposure")) {
+			printf("FAIL %s: a frame was cut before the game's exposure was read (%s)\n", name, cut.said);
+			return 1;
+		}
+	}
 	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
 		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 		if (submit()) return 1;
@@ -1934,6 +1965,11 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 	}
 	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 	uint64_t value = cut.last;
+	if (exposure_texture && (game_exposure.state != 1 || game_exposure.value != exposure)) {
+		printf("FAIL %s: the game's exposure was read as %g (state %d), not %g\n", name, game_exposure.value,
+		       game_exposure.state, exposure);
+		failures++;
+	}
 	if (seen.pOutputTexture != out || !cut_now || shrunk.width != out_w || shrunk.height != out_h
 	    || nr.width != want_w || nr.height != want_h) {
 		printf("FAIL %s: NR was not given the output made smaller (%ux%u from %ux%u; %s)\n", name, nr.width,
@@ -1988,6 +2024,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			float o[4], got[4], rgba[4];
 			uint8_t packed[8];
 			scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
+			for (int c = 0; c < 3; c++) rgba[c] /= exposure;
 			pack(kind, rgba, packed);
 			load_texel(packed, kind, o);
 			load_texel(raw + (size_t)y * layout.Footprint.RowPitch + (size_t)x * texel, kind, got);
@@ -1995,7 +2032,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			float v = clampf((y + 0.5f) * sv - 0.5f, 0, (float)(want_h - 1));
 			int qx = (int)u, qy = (int)v;
 			int rx = qx + 1 < (int)want_w ? qx + 1 : qx, ry = qy + 1 < (int)want_h ? qy + 1 : qy;
-			float tx = u - qx, ty = v - qy, white = config.white;
+			float tx = u - qx, ty = v - qy, white = config.white / exposure;
 			float lit = (0.2126f * (o[0] > 0 ? o[0] : 0) + 0.7152f * (o[1] > 0 ? o[1] : 0)
 				     + 0.0722f * (o[2] > 0 ? o[2] : 0)) / white;
 			float roll = lit > 0.75f ? (0.75f + 0.25f * (1 - expf(-(lit - 0.75f) / 0.25f))) / lit : 1;
@@ -2015,10 +2052,12 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 				float want = o[c] + white * gain * delta;
 				if (want < 0) want = 0;
 				if (want > 1 && kind == KIND_R10G10B10A2) want = 1;
-				double tolerance = kind == KIND_RGBA16F ? 2e-3 * (1 + fabs(want)) : 4e-2 * (1 + fabs(want));
-				double error = fabs(got[c] - want);
+				/* judged at the scene's scale: the game's light is the scene over its exposure */
+				double seen_want = (double)want * exposure;
+				double tolerance = kind == KIND_RGBA16F ? 2e-3 * (1 + fabs(seen_want)) : 4e-2 * (1 + fabs(seen_want));
+				double error = fabs(got[c] - want) * exposure;
 				if (error > worst) worst = error;
-				added += fabs(got[c] - o[c]);
+				added += fabs(got[c] - o[c]) * exposure;
 				if (error > tolerance && failures++ < 3)
 					printf("FAIL %s: (%u, %u) channel %d is %.5f, expected %.5f\n", name, x, y, c, got[c], want);
 			}
@@ -2033,9 +2072,11 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 	stand.shrunk_bytes = 0;
 	init.outputResolution.x = IN_W;         /* the cases after this one take XeSS's output at the colour's extent */
 	init.outputResolution.y = IN_H;
+	init.initFlags = 0;                     /* ... and no exposure texture */
 	xessD3D12Init((xess_context_handle_t)1, &init);
 	ID3D12Resource_Release(out);
 	ID3D12Resource_Release(tex);
+	if (exposure_texture) ID3D12Resource_Release(exposure_texture);
 	return failures != 0;
 }
 
@@ -3132,13 +3173,18 @@ int main(int argc, char **argv)
 	}
 	daemon_settings_gone();
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, R16G16B16A16_FLOAT",
-			     384, 256, 0.5, 128, 192, 128);
+			     384, 256, 0.5, 128, 192, 128, 1);
 	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT",
-			     384, 256, 0.5, 128, 192, 128);
+			     384, 256, 0.5, 128, 192, 128, 1);
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT",
-			     300, 200, 0.45, 128, 192, 128);
+			     300, 200, 0.45, 128, 192, 128, 1);
 	failed += run_shrink(DXGI_FORMAT_R10G10B10A2_UNORM, "after XeSS, shrink by 1.5625, R10G10B10A2_UNORM",
-			     300, 200, 0.45, 128, 192, 128);
+			     300, 200, 0.45, 128, 192, 128, 1);
+	/* #59: the game's exposure in a texture, its light 4 times darker than the scene */
+	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT, exposure 4 in a "
+			     "texture", 384, 256, 0.5, 128, 192, 128, 4);
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT, exposure "
+			     "4 in a texture", 300, 200, 0.45, 128, 192, 128, 4);
 	failed += run_reopen(moving);
 	failed += run_cache();
 	failed += run_cache_display();

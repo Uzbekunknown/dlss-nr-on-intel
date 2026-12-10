@@ -57,6 +57,11 @@ DELIBERATE = {
     # purpose, the one file NR-Setup.exe runs and a release ships beside it. It passed 200 KB on
     # 2026-12-03 with the list of games, most of it the four languages' texts.
     "dist-tools/windows-wizard.ps1",
+    # NR's DirectX 12 proxy: one translation unit on purpose, which the FSR 3.1 proxy, the replay
+    # and the deferred mode's prototype each include whole, its state in a few static structs. It
+    # passed 200 KB on 2026-12-08 with the game's exposure texture read back (#59); its comments
+    # say why each pass and state is as it is, so they stay rather than being trimmed to fit.
+    "src/xess/nr_xess.c",
 }
 # Before/after comparison frames, on the orphan `media` branch so the code history stays
 # text only. Each one is chosen by the owner, not by whoever builds the image — they are
