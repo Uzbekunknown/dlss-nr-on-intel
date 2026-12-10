@@ -192,16 +192,22 @@ under that date. A closed item is deleted; its entry keeps the story.
   (archive, 10-30). #46: Cyberpunk 2077's XeSS 1.3.0.28 on an A750 never reached the proxy's HELLO,
   cause unknown until its reporter sends `nr-xess.log`. #52: Spider-Man 2's 8-bit XeSS output on an
   A750 is not the finished picture, so NR's change turns its shadows green; the fix (composing at
-  the present, or reading that output as linear) is not chosen. #58: Rehaunted (Unreal 5.7's XeSS
+  the present, or reading that output as linear) is not chosen. #59: Spider-Man Remastered's
+  exposure texture, read since 12-08 (below); not yet run in that game, though the player's
+  `white=` by hand took the speckle away (below). #60: A.I.L.A through
+  OptiScaler's XeSS on a B580, 7932 frames with none turned down (reported). #61: Farming
+  Simulator 25 through its own XeSS 2.0.2.68 on a B580, 9855 frames with none turned down, network
+  A at render scale 1.0 (reported). #58: Rehaunted (Unreal 5.7's XeSS
   plugin 3.2.0, XeSS 2.0.2.68) on a B580: the player saw NR's counters at 0.0 with XeSS and FSR,
   under DirectX 12 and Vulkan. Its `nr-xess.log` (12-05, issuecomment-7440823170) has NR's
   proxy loaded in the game and its panel working for six minutes, and no `XeSS init:` line: the
   game never set XeSS up through it, so no frame and no daemon. The first report's 2560x1009
   frames (`gpu-shared`, `history=still`) match the player's Tomb Raider in #49, not Rehaunted;
   the second report's daemon log ends with a DirectX 12 game through NR's proxy at 2560x1080,
-  render scale 0.45, processed without error (12-05, 06:51 UTC), game unknown. Asked (12-07,
+  render scale 0.45, processed without error (12-05, 06:51 UTC): A.I.L.A's, by the player's
+  screenshots of it in #60 taken that minute, so no Rehaunted frame has reached NR. Asked (12-07,
   issuecomment-7462303629): XeSS chosen and the game restarted, the game's config and log if
-  still no `XeSS init:`, and which game the 06:51 run was.
+  still no `XeSS init:`; the player will test again (12-08).
 - How the proxy reads a 10-bit output (R10G10B10A2 as linear light, `60a7312`) and an 8-bit one
   (display-encoded, even where FSR 3.1 was told its colour is linear): no game has confirmed
   either (archive, 11-20).
@@ -275,6 +281,66 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The game's exposure texture read back: Spider-Man Remastered's green speckle (#59) (2026-12-08, Windows, branch `xess-exposure`)
+
+#59 (Arc A770, Intel 101.9175; Marvel's Spider-Man Remastered through OptiScaler's XeSS 2.0.2.68,
+0.0.8, network B): with NR on, green speckle over every dark area at the size of the network's
+pixels, and the lit areas yellowed. The work here: Arc 140V, Intel 101.9150, Windows 11.
+
+- **Cause.** The player's `nr-xess.log` says `XeSS init: ... flags 0x6` (inverted depth and
+  `XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE`), an output of format 26 (R11G11B10_FLOAT) and
+  `exposure 1`: the game hands XeSS its exposure in a 1x1 texture, and the proxy took only the
+  float `exposureScale`, so NR was shown the scene's light at exposure 1. Not #52's cause, an 8-bit
+  output.
+- **Shown offline**, on the player's NR-off and NR-on screenshots of one still spot (1920x1080, the
+  panel and the moving character masked). NR on less NR off: green +24 to +26 levels in the darks,
+  red +1.7, blue +0.3; blue -20 to -30 in the lit areas; in the darks green either unchanged (29 %
+  of the pixels) or +40 to +100 (39 %). Network B here, through 0.0.8's GPU pipeline, was given the
+  NR-off shot as SHRINK makes it from light whose exposure E is left out (the game's display taken
+  as sRGB(E x light)), its change laid on as SPREAD does and shown at E. At E = 200: green +19 in the
+  darks, red +2.4, blue +0.1; blue -10 to -19 in the lit areas; the same speckle (high-pass green
+  14.7 levels against the player's 17.3). At E = 1: +0.6 in the darks, no speckle. The screenshots
+  are the player's (reported); the runs are ours. The player was asked to try `white=0.005` in
+  `nr-xess.txt`, which stands in for an exposure of 200 by hand (issuecomment-7508689600).
+- **Confirmed by the player** (12-11): shots with `white=0.005`, `0.002` and `0.01` (12-08) show
+  no speckle at any of them. The green high-pass over the darks (dark neighbourhoods; the HUD and
+  the character masked) is 0.46 at each value against 0.44 with NR off, where the first NR-on shot
+  gave 4.28 (the screenshots are the player's; the measure is ours). With this build a `white=`
+  line left in `nr-xess.txt` would count the exposure twice, so the player was told to delete it
+  first (issuecomment-7595046599).
+- **Fixed** (`nr_xess.c`):
+  - With the flag, each execute copies the texture's texel into one of 16 slots of a readback
+    ring, and `WriteBufferImmediate` (MARKER_OUT) writes the copy's number after it. The newest
+    slot whose number has landed gives the value, so a frame takes the exposure of a frame or two
+    before; formats R32 and R16 float, a typeless one read as float, the first channel.
+  - `scene_white` divides `white` by it as by `exposureScale`, in the cut, the edit cache and the
+    carry path. A recording keeps the two multiplied as its frame's exposure, which a replay hands
+    XeSS as `exposureScale`.
+  - Until a value is read after the context's init, the frame goes to XeSS without NR ("waiting
+    for the game's exposure"). A texture in another format, a value not positive and finite, or no
+    ring: said once in the log, and the exposure taken as 1, as before.
+  - Without the flag nothing changes: Hogwarts' XeSS says 0x101, its own exposure.
+- **FSR 3.1** (`nr_ffx.c`) is unchanged, its colour taken at exposure 1. Hogwarts' first dispatch
+  has said a pre-exposure of 1 in some starts and about 0.0008 in others, with NR's picture right
+  taken so; how FSR's pre-exposure and exposure texture go together is left until a game shows it.
+  The log says whether a dispatch hands an exposure texture and whether the context computes its
+  own exposure (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`).
+- `nr_xess.c` passed `publish_check`'s 200 KB (202 KB): it is in `DELIBERATE`, one translation
+  unit on purpose. `docs/WINDOWS.md` says what is taken.
+- **Checked:** `build_xess.bat` with no warning; `test_nr_xess` all passed, with two new cases:
+  after XeSS with shrink, R11G11B10 and R16G16B16A16, the light a quarter of the scene and 4 in a
+  1x1 R32 texture. The first frame goes without NR with the waiting reason; the value read is 4;
+  SHRINK gives NR the bytes it gives at exposure 1; the output moves as at exposure 1, judged at the
+  scene's scale (0.2517 and 0.2090 on average, as the cases without the texture). With the value
+  ignored they fail (SHRINK's bytes half, 52 against 104; the output moving 0.56 against 0.25),
+  and with no wait for the first value they fail. `test_xess_panel`; publish_check, claims_check,
+  build_check, knob_doc, `git diff --check`.
+- **Not run:** a game with the flag (Spider-Man Remastered is the player's); Hogwarts with this
+  build; Linux, where `src/xess` is not built.
+
+**Next on Linux:** nothing: `src/xess` builds on Windows only. **Next on Windows:** a build for
+#59's player, at the maintainers' word; the FSR side once a game shows what its exposure needs.
 
 ## This file cut to the entries since 0.0.8; the game disk has room again (2026-12-08, Windows, branch `ci`)
 
