@@ -952,7 +952,10 @@ int nr_gpu_packet_validate(const struct nr_gpu_header *hdr,
 		set_err(err, err_cap, "GPU control extent or byte count is invalid");
 		return -1;
 	}
-	if (!nr_format_supported((int)hdr->format)) {
+	/* The formats the layer's GPU bridge and the D3D12 proxies share (nr_gpu_bridge_configure):
+	 * eight-bit RGBA and BGRA. A2B10G10R10 and an interface mask come as host frames. */
+	if (hdr->format != NR_VK_FORMAT_R8G8B8A8_UNORM && hdr->format != NR_VK_FORMAT_R8G8B8A8_SRGB &&
+	    hdr->format != NR_VK_FORMAT_B8G8R8A8_UNORM && hdr->format != NR_VK_FORMAT_B8G8R8A8_SRGB) {
 		set_err(err, err_cap, "GPU transport supports SDR RGBA/BGRA only");
 		return -1;
 	}
@@ -1069,14 +1072,18 @@ int nr_format_line_parts(const struct nr_frame_line *f, char *head, size_t head_
 
 int nr_format_frame_line(const struct nr_frame_line *f, char *out, size_t cap)
 {
-	char head[160], middle[224], change[32];
+	char head[160], middle[224], change[32], left_alone[48];
 	if (nr_format_line_parts(f, head, sizeof head, middle, sizeof middle) != 0) return -1;
 	if (f->has_change) snprintf(change, sizeof change, "%.5f", f->change);
 	else snprintf(change, sizeof change, "off");
+	left_alone[0] = '\0';
+	if (f->has_interface)
+		snprintf(left_alone, sizeof left_alone, "  interface %.0f%% left alone",
+			 100.0 * f->interface_share);
 	int n = snprintf(out, cap,
-			 "%s%.3fs  change %s  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms "
+			 "%s%.3fs  change %s%s  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms "
 			 "history=%s%s%s%s%s%s",
-			 head, f->total_s, change, f->cut, f->network_ms, middle, f->prep_ms,
+			 head, f->total_s, change, left_alone, f->cut, f->network_ms, middle, f->prep_ms,
 			 f->compose_ms,
 			 f->history ? (f->motion ? "moved" : "still") : "none",
 			 f->game_reset ? " game-reset" : "",

@@ -125,7 +125,30 @@ int nr_format_supported(int vk_format)
 	return vk_format == NR_VK_FORMAT_R8G8B8A8_UNORM ||
 	       vk_format == NR_VK_FORMAT_R8G8B8A8_SRGB ||
 	       vk_format == NR_VK_FORMAT_B8G8R8A8_UNORM ||
-	       vk_format == NR_VK_FORMAT_B8G8R8A8_SRGB;
+	       vk_format == NR_VK_FORMAT_B8G8R8A8_SRGB ||
+	       vk_format == NR_VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+/* A2B10G10R10's ten-bit channels: TEN in the preprocessing and composition shaders, and `channels`
+ * 10 in image_stats.comp's scans for bars. */
+static int format_is_ten(int vk_format)
+{
+	return vk_format == NR_VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+static int scan_channels(int vk_format)
+{
+	return format_is_ten(vk_format) ? 10 : 3;
+}
+
+uint32_t nr_interface_limit(uint64_t area)
+{
+	if (area == 0) return 0;
+	uint64_t count = (uint64_t)((double)area * NR_MASK_COVERAGE_LIMIT);
+	if (count > area) count = area;
+	while (count < area && (double)(count + 1) / (double)area <= NR_MASK_COVERAGE_LIMIT) count++;
+	while (count > 0 && (double)count / (double)area > NR_MASK_COVERAGE_LIMIT) count--;
+	return count > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)count;
 }
 
 int nr_format_is_bgra(int vk_format)
@@ -553,7 +576,8 @@ int nr_img_prep_record_resample(const struct nr_img_prep *p, int source_buf, int
 	}
 	uint32_t flags = NR_IMG_PREP_OUTPUT_RGB32 |
 			 (p->vk_format < 0 ? NR_IMG_PREP_SOURCE_RGB32 : 0u) |
-			 (nr_format_is_bgra(p->vk_format) ? NR_IMG_PREP_BGRA : 0u);
+			 (nr_format_is_bgra(p->vk_format) ? NR_IMG_PREP_BGRA : 0u) |
+			 (format_is_ten(p->vk_format) ? NR_IMG_PREP_TEN : 0u);
 	struct image_preprocess_push push = {
 		xmx_buf_address(source_buf), 0ULL, xmx_buf_address(target_buf), 0ULL,
 		(uint32_t)p->width, (uint32_t)p->height,
@@ -603,6 +627,7 @@ int nr_img_prep_record(const struct nr_img_prep *p, int raw_buf, int target_buf,
 			 has_automatic_mask, skin_structure_strength,
 			 automatic_mask_structure_strength, lanes);
 	uint32_t flags = (nr_format_is_bgra(p->vk_format) ? NR_IMG_PREP_BGRA : 0u) |
+			 (format_is_ten(p->vk_format) ? NR_IMG_PREP_TEN : 0u) |
 			 (history_buf >= 0 ? NR_IMG_PREP_HISTORY : 0u);
 	struct image_preprocess_push push = {
 		xmx_buf_address(raw_buf),
@@ -639,12 +664,9 @@ int nr_img_compose_fallback_reason(int vk_format, float detail_strength,
 				   float colour_strength, int has_interface,
 				   char *reason, size_t reason_cap)
 {
+	(void)has_interface;   /* the interface mask is composed here since 2026-12-11 (MASK) */
 	if (!nr_format_supported(vk_format)) {
-		set_err(reason, reason_cap, "GPU composition handles SDR RGBA8/BGRA8 only");
-		return 1;
-	}
-	if (has_interface) {
-		set_err(reason, reason_cap, "GPU composition handles no control masks");
+		set_err(reason, reason_cap, "GPU composition supports RGBA8, BGRA8 and A2B10G10R10 only");
 		return 1;
 	}
 	if (!isfinite(detail_strength) || !isfinite(colour_strength)) {
@@ -705,6 +727,9 @@ int nr_img_compose_init(struct nr_img_compose *c, const struct nr_rt *rt,
 	c->height = ah;
 	c->width = aw;
 	c->bgra = nr_format_is_bgra(vk_format);
+	c->ten = format_is_ten(vk_format);
+	c->masked = 0;
+	memset(c->mask_words, 0, sizeof(c->mask_words));
 	c->detail_strength = 1.0f;
 	c->colour_strength = 1.0f;
 
@@ -786,6 +811,7 @@ int nr_img_compose_configure(struct nr_img_compose *c, float intensity,
 	c->settings[9] = (float)((double)c->head_w / (double)c->width);
 	c->settings[10] = (float)((double)c->head_h / (double)c->height);
 	c->settings[11] = 6.0f;
+	memcpy(&c->settings[12], c->mask_words, sizeof(c->mask_words));
 
 	if (!c->has_uploaded_blend_scale || c->uploaded_blend_scale != blend_scale) {
 		size_t total = 16 + 256 + 65536;
@@ -930,7 +956,13 @@ int nr_img_compose_record(struct nr_img_compose *c, int raw_buf, int head_buf,
 		}
 	}
 
+	if (c->masked && !c->mask_words[0] && !c->mask_words[1]) {
+		set_err(err, err_cap, "a masked composition needs nr_img_compose_set_mask first");
+		return -1;
+	}
 	uint32_t flags = (c->bgra ? NR_IMG_COMP_BGRA : 0u) |
+			 (c->ten ? NR_IMG_COMP_TEN : 0u) |
+			 (c->masked ? NR_IMG_COMP_MASK : 0u) |
 			 (history_buf >= 0 ? NR_IMG_COMP_HISTORY : 0u) |
 			 (previous_buf >= 0 ? NR_IMG_COMP_PREVIOUS : 0u) |
 			 (c->keep_neural ? NR_IMG_COMP_KEEP : 0u) |
@@ -986,7 +1018,8 @@ int nr_img_compose_record(struct nr_img_compose *c, int raw_buf, int head_buf,
 			dp.params[3] = (uint32_t)c->crop.top;
 			dp.params[4] = (uint32_t)c->width;
 			dp.params[5] = (uint32_t)c->height;
-			dp.params[10] = modes[m] | (c->bgra ? NR_IMG_COMP_BGRA : 0u);
+			dp.params[10] = modes[m] | (c->bgra ? NR_IMG_COMP_BGRA : 0u) |
+					(c->ten ? NR_IMG_COMP_TEN : 0u) | (c->masked ? NR_IMG_COMP_MASK : 0u);
 			dp.params[11] = f32_bits(c->colour_strength);
 			dp.params[12] = f32_bits(c->detail_strength);
 			dp.params[13] = (uint32_t)c->taps;
@@ -997,6 +1030,31 @@ int nr_img_compose_record(struct nr_img_compose *c, int raw_buf, int head_buf,
 		}
 	}
 	if (out_encoded_buf) *out_encoded_buf = encoded;
+	return 0;
+}
+
+int nr_img_compose_set_mask(struct nr_img_compose *c, int mask_buf, uint32_t limit,
+			    char *err, size_t err_cap)
+{
+	if (!c || c->settings_buf < 0) {
+		set_err(err, err_cap, "GPUImageComposer is closed");
+		return -1;
+	}
+	if (mask_buf < 0) {
+		set_err(err, err_cap, "the interface mask needs a live buffer");
+		return -1;
+	}
+	uint64_t address = xmx_buf_address(mask_buf);
+	uint32_t words[3] = { (uint32_t)(address & 0xFFFFFFFFull), (uint32_t)(address >> 32), limit };
+	if (memcmp(words, c->mask_words, sizeof(words)) == 0) return 0;
+	memcpy(c->mask_words, words, sizeof(words));
+	memcpy(&c->settings[12], words, sizeof(words));
+	if (xmx_buf_upload(c->settings_buf, c->settings, 0, sizeof(c->settings)) != 0) {
+		set_err(err, err_cap, "settings upload (mask): %s", xmx_error());
+		return -1;
+	}
+	memcpy(c->uploaded_settings, c->settings, sizeof(c->settings));
+	c->has_uploaded_settings = 1;
 	return 0;
 }
 
@@ -1277,7 +1335,7 @@ int nr_img_stats_find_region(struct nr_img_stats *s, int raw_buf, int width, int
 			     char *err, size_t err_cap)
 {
 	if (!nr_format_supported(vk_format)) {
-		set_err(err, err_cap, "GPU letterbox metadata supports SDR RGBA8/BGRA8 only");
+		set_err(err, err_cap, "GPU letterbox metadata supports RGBA8, BGRA8 and A2B10G10R10 only");
 		return -1;
 	}
 	uint32_t n = (uint32_t)(width + height);
@@ -1286,7 +1344,8 @@ int nr_img_stats_find_region(struct nr_img_stats *s, int raw_buf, int width, int
 		set_err(err, err_cap, "out of host memory for letterbox maxima");
 		return -1;
 	}
-	int rc = stats_run_sync(s, raw_buf, -1, width, height, 0, 3, NULL, maxima, n, err, err_cap);
+	int rc = stats_run_sync(s, raw_buf, -1, width, height, 0, scan_channels(vk_format), NULL,
+				maxima, n, err, err_cap);
 	if (rc == 0) {
 		nr_stats_scan_letterbox(maxima, width, height, &s->bounds);
 		s->key_valid = 1;
@@ -1305,7 +1364,7 @@ int nr_img_stats_region(struct nr_img_stats *s, int raw_buf, int width, int heig
 {
 	if (nr_img_stats_cached_region(s, width, height, vk_format, out_crop)) {
 		uint32_t checks[8];
-		if (stats_run_sync(s, raw_buf, -1, width, height, 3, 3, &s->bounds,
+		if (stats_run_sync(s, raw_buf, -1, width, height, 3, scan_channels(vk_format), &s->bounds,
 				   checks, 8u, err, err_cap) != 0)
 			return -1;
 		if (nr_stats_bounds_hold(checks)) {
@@ -1319,8 +1378,42 @@ int nr_img_stats_region(struct nr_img_stats *s, int raw_buf, int width, int heig
 int nr_img_stats_record_region_check(struct nr_img_stats *s, int raw_buf, int width, int height,
 				     char *err, size_t err_cap)
 {
-	return stats_plan_and_emit(s, raw_buf, -1, width, height, 3, 3,
+	return stats_plan_and_emit(s, raw_buf, -1, width, height, 3,
+				   scan_channels(s->key_vk_format),
 				   &s->bounds, NULL, NULL, NULL, NULL, err, err_cap);
+}
+
+int nr_img_stats_record_interface(struct nr_img_stats *s, int mask_buf, int width, int height,
+				  const struct nr_crop *bounds, char *err, size_t err_cap)
+{
+	if (!s || s->pipeline_id < 0) {
+		set_err(err, err_cap, "GPUImageStats is closed");
+		return -1;
+	}
+	if (!bounds || width < 1 || height < 1 || bounds->top < 0 || bounds->top >= bounds->bottom ||
+	    bounds->bottom > height || bounds->left < 0 || bounds->left >= bounds->right ||
+	    bounds->right > width) {
+		set_err(err, err_cap, "the mask's bounds must lie inside the frame");
+		return -1;
+	}
+	if (check_buf_ok(mask_buf, 16ull + (uint64_t)width * (uint64_t)height, "mask",
+			 err, err_cap) != 0)
+		return -1;
+	struct image_stats_push push = {
+		xmx_buf_address(mask_buf), 0ULL, xmx_buf_address(mask_buf),
+		(uint32_t)width, (uint32_t)height, 6u, 1u,
+		{ (uint32_t)bounds->top, (uint32_t)bounds->bottom,
+		  (uint32_t)bounds->left, (uint32_t)bounds->right }
+	};
+	uint64_t pixels = (uint64_t)(bounds->bottom - bounds->top) *
+			  (uint64_t)(bounds->right - bounds->left);
+	uint32_t gx = 0, gy = 0;
+	nr_linear_grid((uint32_t)((pixels + 255ull) / 256ull), &gx, &gy);
+	if (xmx_rec_image_pipeline(s->pipeline_id, &push, sizeof(push), gx, gy, 1u) != 0) {
+		set_err(err, err_cap, "xmx_rec_image_pipeline(interface): %s", xmx_error());
+		return -1;
+	}
+	return 0;
 }
 
 int nr_img_stats_eval_region_check(const struct nr_img_stats *s, int *out_holds,
@@ -1882,6 +1975,7 @@ int nr_img_pipe_init(struct nr_img_pipe *p, struct nr_rt *rt,
 	p->previous_inner_buf = p->previous_active_buf = -1;
 	p->previous_neural_buf = p->previous_raw_buf = -1;
 	p->history_inner_buf = -1;
+	p->mask_buf = -1;
 	for (int i = 0; i < NR_FG_MAX_GRAPHS; ++i) p->fg_entries[i].graph_id = -1;
 
 	p->history_swap = env_flag_img("NR_HISTORY_SWAP", 1);
@@ -2584,6 +2678,9 @@ static int frame_layout_ok(void)
 	return xmx_frame_sizes() == expected;
 }
 
+static int pipe_interface(struct nr_img_pipe *p, const uint8_t *ui_mask, int width, int height,
+			  char *err, size_t err_cap);
+
 int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int height,
 			int vk_format, const struct nr_live_settings *live,
 			uint64_t motion_addr, int out_buf, int game_reset,
@@ -2594,7 +2691,18 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 		set_err(err, err_cap, "GPU image pipeline is closed");
 		return -1;
 	}
-	if (!nr_img_pipe_supported(p, width, height, vk_format, live, 0, 0, err, err_cap))
+	/* The interface mask is this call's alone, and a host frame's: a shared one has none. */
+	const uint8_t *ui_mask = p->ui_mask;
+	p->ui_mask = NULL;
+	p->interface_count = 0;
+	p->interface_area = 0;
+	uint64_t area = 0;
+	if (ui_mask && own && (own->enabled || own->taken_only)) {
+		set_err(err, err_cap, "an interface mask comes with a host frame, not a shared one");
+		return -1;
+	}
+	if (!nr_img_pipe_supported(p, width, height, vk_format, live, ui_mask != NULL, 0,
+				   err, err_cap))
 		return -1;
 
 	p->c_last_valid = 0;
@@ -2720,6 +2828,16 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 	int cut_over = (history && cut > (double)live->cut_limit) ? 1 : 0;
 	if (!history) p->history_frames = 0;
 
+	/* The interface mask, set before the recording: the composer's settings take its address
+	 * and the count past which it is dropped, for this frame's active region. */
+	if (ui_mask) {
+		if (pipe_interface(p, ui_mask, width, height, err, err_cap) != 0) goto fail;
+		area = (uint64_t)(crop.bottom - crop.top) * (uint64_t)(crop.right - crop.left);
+		if (nr_img_compose_set_mask(&p->compose, p->mask_buf, nr_interface_limit(area),
+					    err, err_cap) != 0)
+			goto fail;
+	}
+
 	if (xmx_begin() != 0) {
 		set_err(err, err_cap, "xmx_begin(prep): %s", xmx_error());
 		goto fail;
@@ -2774,9 +2892,14 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 					  hch, "head", err, err_cap) != 0) {
 		xmx_abort(); goto fail;
 	}
+	if (ui_mask && nr_img_stats_record_interface(&p->stats, p->mask_buf, width, height, &crop,
+						       err, err_cap) != 0) {
+		xmx_abort(); goto fail;
+	}
 
 	int encoded_buf = -1;
 	int rec_rc = 0;
+	p->compose.masked = ui_mask ? 1 : 0;
 	if (history && follow && p->follow_in_compose) {
 		rec_rc = nr_img_compose_record(&p->compose, raw_buf, head_buf,
 					       p->previous_neural_buf, p->previous_active_buf,
@@ -2795,6 +2918,7 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 					       out_buf, p->change_metric, 0ULL, 0.0f, praw,
 					       &encoded_buf, err, err_cap);
 	}
+	p->compose.masked = 0;
 	if (rec_rc != 0) { xmx_abort(); goto fail; }
 
 	if (p->raw_mode && live->temporal > 0.0f) {
@@ -2840,6 +2964,15 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 		p->history_frames = 0;
 		set_err(err, err_cap, "GPU network head contains nonfinite values; original frame retained");
 		goto fail;
+	}
+	if (ui_mask) {
+		uint32_t held = 0;
+		if (xmx_buf_download(p->mask_buf, &held, 0, sizeof(held)) != 0) {
+			set_err(err, err_cap, "the interface mask's count: %s", xmx_error());
+			goto fail;
+		}
+		p->interface_count = held;
+		p->interface_area = area;
 	}
 
 	double composed_ms = now_ms();
@@ -3025,5 +3158,37 @@ void nr_img_pipe_free(struct nr_img_pipe *p)
 {
 	if (!p) return;
 	pipe_clear(p);
+	if (p->mask_buf >= 0) xmx_buf_destroy(p->mask_buf);
+	p->mask_buf = -1;
+	free(p->mask_host);
+	p->mask_host = NULL;
+	p->mask_bytes = 0;
 	nr_img_stats_free(&p->stats);
+}
+
+/* The interface mask's buffer filled for this frame: four words of header, the count at zero, then
+ * the mask's bytes (image_mask.glsl), as `GPUImagePipeline._interface`. */
+static int pipe_interface(struct nr_img_pipe *p, const uint8_t *ui_mask, int width, int height,
+			  char *err, size_t err_cap)
+{
+	uint64_t pixels = (uint64_t)width * (uint64_t)height;
+	uint64_t nbytes = 16ull + (pixels + 3ull) / 4ull * 4ull;
+	if (p->mask_buf < 0 || p->mask_bytes != nbytes) {
+		if (p->mask_buf >= 0) xmx_buf_destroy(p->mask_buf);
+		free(p->mask_host);
+		p->mask_host = (uint8_t *)malloc((size_t)nbytes);
+		p->mask_buf = p->mask_host ? xmx_buf_create_kind(nbytes, XMX_BUF_HOST_WRITE) : -1;
+		p->mask_bytes = p->mask_buf >= 0 ? nbytes : 0;
+		if (p->mask_buf < 0) {
+			set_err(err, err_cap, "the interface mask's buffer: %s", xmx_error());
+			return -1;
+		}
+	}
+	memset(p->mask_host, 0, (size_t)nbytes);
+	memcpy(p->mask_host + 16, ui_mask, (size_t)pixels);
+	if (xmx_buf_upload(p->mask_buf, p->mask_host, 0, nbytes) != 0) {
+		set_err(err, err_cap, "the interface mask's upload: %s", xmx_error());
+		return -1;
+	}
+	return 0;
 }

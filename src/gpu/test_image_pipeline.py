@@ -338,9 +338,11 @@ class HostChecks(unittest.TestCase):
 
     def test_fallbacks_before_recording_and_nonfinite_drops_history(self):
         live=settings()
-        self.assertIn("SDR",self.pipe.supported(256,192,97,live))
+        self.assertIn("A2B10G10R10",self.pipe.supported(256,192,97,live))
         self.assertIn("diagnostics",self.pipe.supported(256,192,37,live,diagnostic=True))
-        self.assertIn("masks",self.pipe.supported(256,192,37,live,interface=True))
+        # the interface mask and ten-bit frames are the GPU path's since 2026-12-12
+        self.assertIsNone(self.pipe.supported(256,192,37,live,interface=True))
+        self.assertIsNone(self.pipe.supported(256,192,64,live,interface=True))
         self.assertIn("enlarge",self.pipe.supported(160,28,37,settings(render_scale=.4)))
         self.assertIsNone(self.pipe.supported(64,32,37,settings(render_scale=1.)))
         for width,height in ((0,8),(8.5,8),(True,8)):

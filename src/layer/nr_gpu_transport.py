@@ -137,6 +137,8 @@ def unpack_packet(raw, width, height, fmt):
     # mismatch is the only case where importing would read past it.
     if width < 1 or height < 1 or p["bytes"] != width * height * 4:
         raise ValueError("GPU control extent or byte count is invalid")
+    # The formats the layer's GPU bridge and the D3D12 proxies share (nr_gpu_bridge_configure):
+    # A2B10G10R10 and an interface mask come as host frames, whose GPU image path takes both.
     if fmt not in (37, 43, 44, 50):
         raise ValueError("GPU transport supports SDR RGBA/BGRA only")
     for key in ("input_alloc", "output_alloc"):

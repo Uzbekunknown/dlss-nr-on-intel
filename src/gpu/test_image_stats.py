@@ -440,6 +440,61 @@ class DeviceChecks(unittest.TestCase):
                 self.assertEqual(self.stats.nonfinite(sa,61,33,4),4)
             finally: sa.free();sb.free()
 
+    def test_device_ten_bit_regions_match_the_reference(self):
+        """A2B10G10R10 frames (`channels` 10): a line is a bar where its brightest channel is 8 or
+        less, as nr_daemon.active_region finds on the decoded values (8/1023 <= 2/255 < 9/1023);
+        the bounds found and the cached check the same as Letterbox's. Each bar holds a channel
+        at 8 and each edge of the picture one at 9, so a scale one step off moves the bounds."""
+        rng=np.random.default_rng(1023)
+        reference=nr_daemon.Letterbox()
+        def packed(channels,alpha):
+            return (channels[...,0]|(channels[...,1]<<10)|(channels[...,2]<<20)|(alpha<<30)).astype(np.uint32)
+        for height,width,top,bottom,left,right in (
+                (41,73,4,37,0,73),(41,73,4,37,0,73),(41,73,0,41,0,73),
+                (42,74,0,42,3,71),(42,74,2,40,5,69),(42,74,2,40,5,69),(1,1,0,1,0,1)):
+            channels=rng.integers(9,1024,(height,width,3)).astype(np.uint32)
+            bar=rng.integers(0,9,(height,width,3)).astype(np.uint32)
+            channels[:top]=bar[:top];channels[bottom:]=bar[bottom:]
+            channels[:,:left]=bar[:,:left];channels[:,right:]=bar[:,right:]
+            for line in (top-1,bottom):
+                if 0<=line<height: channels[line,(line*7)%width,line%3]=8
+            for column in (left-1,right):
+                if 0<=column<width: channels[(column*5)%height,column,column%3]=8
+            if top or bottom<height:
+                channels[top,left:right]=rng.integers(0,10,(right-left,3));channels[top,left,1]=9
+                channels[bottom-1,left:right]=rng.integers(0,10,(right-left,3));channels[bottom-1,right-1,2]=9
+            raw=packed(channels,rng.integers(0,4,(height,width)).astype(np.uint32))
+            source=self.rt.buffer(raw.size,np.uint32,kind=X.DEVICE).upload(raw)
+            try:
+                expected=reference.region(nr_daemon.decode(raw.tobytes(),width,height,64),(width,height,64))
+                self.assertEqual(expected,(top,bottom,left,right) if top or left else expected)
+                self.assertEqual(self.stats.region(source,width,height,64),expected)
+            finally: source.free()
+
+    def test_device_interface_count_matches_solid_regions(self):
+        """The interface mask's held pixels in an active region (image_stats.comp mode 6): a pixel
+        is held where three quarters of its 7x7 window are marked above 127, past the frame's
+        edge unmarked, as nr_daemon.solid_regions holds it; the count is of the held pixels inside
+        the bounds, the windows reaching outside them."""
+        rng=np.random.default_rng(147)
+        for height,width,bounds in ((41,73,(0,41,0,73)),(64,96,(4,60,3,93)),(7,5,(0,7,0,5)),
+                                    (192,320,(8,184,0,320))):
+            mask=np.where(rng.random((height,width))<.62,255,rng.integers(0,128,(height,width))).astype(np.uint8)
+            mask[height//4:height//2,width//5:width//2]=rng.choice(np.array([128,200,255],np.uint8),
+                                                                  (height//2-height//4,width//2-width//5))
+            mask[:2,:]=255;mask[:,-3:]=127
+            held=nr_daemon.solid_regions(mask>127)
+            top,bottom,left,right=bounds
+            want=int(held[top:bottom,left:right].sum())
+            words=np.zeros(16+(height*width+3)//4*4,np.uint8);words[16:16+mask.size]=mask.reshape(-1)
+            buffer=self.rt.buffer(words.size//4,np.uint32,kind=X.HOST_WRITE).upload(words.view(np.uint32))
+            try:
+                self.rt.begin();self.stats.record_interface(buffer,width,height,bounds);self.rt.submit()
+                self.assertEqual(int(buffer.download(np.uint32,1)[0]),want,(height,width,bounds))
+                # a frame narrower than the window holds nothing: at most 35 of its 49 inside
+                self.assertEqual(want>0,min(height,width)>=7,(height,width,want))
+            finally: buffer.free()
+
 
 if __name__=="__main__":
     host_only="--host-only" in sys.argv

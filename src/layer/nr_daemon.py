@@ -1203,7 +1203,15 @@ def process(connection, backend, args, width, height, vk_format, *, masked=False
                 print("GPU image path ready: transport=gpu-image-host", flush=True)
             args.image_transport = "gpu-image-host"
             started = time.perf_counter()
-            answer = engine.process_host(payload, width, height, vk_format, live)
+            answer = engine.process_host(payload, width, height, vk_format, live,
+                                         interface=interface)
+            # The interface mask, held and restored on the GPU: dropped there as below, where it
+            # holds most of the frame, and said in the same words.
+            held = engine.last.get("interface")
+            if held is not None and held[0] / held[1] > MASK_COVERAGE_LIMIT:
+                print(f"  interface mask covers {100 * (held[0] / held[1]):.0f}% of the frame; "
+                      f"that is the scene holding still, not a HUD — mask dropped",
+                      flush=True)
             # **The pixels, then the trailer**, for the reason the legacy path gives: `answer` is
             # a view over the pipeline's own buffer and `sendall` writes it where it lies, so
             # `bytes(answer) + ...` copied the frame before writing it. `backend.split[1]` is the
@@ -1758,8 +1766,12 @@ def end_with_game():
 
 def print_gpu_frame(width, height, vk_format, live, metrics, transport):
     nw, nh = metrics["network"]
+    # The interface mask, where one was used and not dropped: the CPU path's words.
+    held = metrics.get("interface")
+    interface = (f"  interface {100 * (held[0] / held[1]):.0f}% left alone"
+                 if held is not None and held[0] / held[1] <= MASK_COVERAGE_LIMIT else "")
     print(f"{width}x{height} {FORMATS[vk_format][1]} in {metrics['total_seconds']:.3f}s  "
-          f"change {change_text(metrics.get('change'))}  cut {metrics['cut']:.4f}  "
+          f"change {change_text(metrics.get('change'))}{interface}  cut {metrics['cut']:.4f}  "
           f"gpu 0+{metrics['network_ms']:.0f}+0ms  network {nw}x{nh} scale {live.render_scale:g} "
           f"transport={transport} image prep={metrics['preprocess_ms']:.3f}ms "
           f"compose={metrics['compose_ms']:.3f}ms "

@@ -18,8 +18,15 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RGBA8_FORMATS = frozenset((37, 43))
 BGRA8_FORMATS = frozenset((44, 50))
-FORMATS = RGBA8_FORMATS | BGRA8_FORMATS
-BGRA, HISTORY, SOURCE_RGB32, OUTPUT_RGB32 = 1, 2, 4, 8
+# A2B10G10R10, red in the low ten bits (image_preprocess.comp's TEN, decoded_ten)
+TEN_FORMATS = frozenset((64,))
+FORMATS = RGBA8_FORMATS | BGRA8_FORMATS | TEN_FORMATS
+BGRA, HISTORY, SOURCE_RGB32, OUTPUT_RGB32, TEN = 1, 2, 4, 8, 16
+
+
+def format_flags(vk_format):
+    """The pixels' flags for a source in `vk_format`: BGRA's order, or TEN's ten-bit channels."""
+    return (BGRA if vk_format in BGRA8_FORMATS else 0) | (TEN if vk_format in TEN_FORMATS else 0)
 UINT32_MAX = (1 << 32) - 1
 
 
@@ -53,7 +60,7 @@ class GPUImageResampler:
     """Reusable device RGB decoder/resampler, with the daemon's exact filters.
 
     A missing ``vk_format`` selects contiguous RGB32 source storage. Otherwise
-    the source is packed SDR RGBA/BGRA; destination is always RGB32. Cropping is
+    the source is packed RGBA8, BGRA8 or A2B10G10R10; destination is always RGB32. Cropping is
     explicit: automatic letterbox detection is not part of this pass.
     """
 
@@ -118,8 +125,7 @@ class GPUImageResampler:
         if source.id == target.id:
             raise ValueError("resampling source and target must not alias")
         flags = OUTPUT_RGB32 | (SOURCE_RGB32 if self.vk_format is None else 0)
-        if self.vk_format in BGRA8_FORMATS:
-            flags |= BGRA
+        flags |= format_flags(self.vk_format)
         self.pipeline.record(self._push(source, target, flags=flags),
                              *xmxres.linear_grid((self.network_w * self.network_h + 63) // 64))
         self.runtime.recorded += 1
@@ -219,7 +225,7 @@ class GPUImagePreprocessor(GPUImageResampler):
         import nr_frame      # on sys.path since __init__
         controls = nr_frame.feature_lanes(normalized_style, local_tone_strength,
                                           local_structure_strength, automatic_mask)
-        flags = (BGRA if self.vk_format in BGRA8_FORMATS else 0) | (HISTORY if history is not None else 0)
+        flags = format_flags(self.vk_format) | (HISTORY if history is not None else 0)
         self.pipeline.record(self._push(raw, target, history=history, noise=self.noise,
                                         flags=flags, controls=controls),
                              *xmxres.linear_grid((self.network_w * self.network_h + 63) // 64))

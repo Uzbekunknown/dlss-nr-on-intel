@@ -7,6 +7,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
 
 // Device pixels -> NHWC16 features, without a host image or feature tensor.
 // The operation order is nr_decode8 / nr_daemon.resample / nr_features_half.
@@ -55,10 +56,14 @@ float decoded_byte(uint value) {
     return uintBitsToFloat(((highest + 119u) << 23u) + (mantissa - 0x800000u));
 }
 
+#include "image_mask.glsl"
+
 float source_at(uint y, uint x, uint c) {
     if ((p.flags & 4u) != 0u)
         return RGB(p.raw).v[((p.top + y) * p.source_w + p.left + x) * 3u + c];
     uint word = Raw(p.raw).v[(p.top + y) * p.source_w + p.left + x];
+    /* TEN=16: A2B10G10R10, red in the low ten bits, decoded as nr_daemon.decode does. */
+    if ((p.flags & 16u) != 0u) return decoded_ten((word >> (c * 10u)) & 1023u);
     uint channel = ((p.flags & 1u) != 0u) ? 2u - c : c;
     return decoded_byte((word >> (channel * 8u)) & 255u);
 }

@@ -127,6 +127,10 @@ struct nr_frame_line {
 	const char *transport;
 	double prep_ms, compose_ms;
 	int history, motion, game_reset, cut_over, shrunk, joined, in_c;
+	/* The interface mask held `interface_share` of the active region, and was used (not dropped
+	 * as the scene standing still): "  interface N% left alone", as the CPU path's line. */
+	int has_interface;
+	double interface_share;
 };
 /* The whole line, without its newline; the length written, or -1 when `cap` is too small. */
 int nr_format_frame_line(const struct nr_frame_line *f, char *out, size_t cap);

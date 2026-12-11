@@ -395,6 +395,11 @@ static void print_frame_lines(void)
 	f.transport = "gpu-image-host";
 	nr_format_frame_line(&f, line, sizeof line);
 	printf("host\t%s\n", line);
+	/* A host frame with an interface mask that held 6.25 % of the active region: a share that
+	 * rounds half to even in both daemons' "%.0f". */
+	f.has_interface = 1; f.interface_share = 57600.0 / 921600.0;
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("masked\t%s\n", line);
 }
 
 /* `--live-defaults`: the live settings a C daemon starts from, which test_daemon_c.py holds to

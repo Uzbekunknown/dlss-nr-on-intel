@@ -15,7 +15,13 @@ class _Push(ctypes.Structure):
               ("bounds",ctypes.c_uint32*4)]
 
 assert ctypes.sizeof(_Push)==56
-SDR_FORMATS=frozenset((37,43,44,50))
+# The formats whose bars the scans find: RGBA8 and BGRA8, and A2B10G10R10, whose scans take
+# `channels` 10 (image_stats.comp) and put their words on the bytes' scale, so 2 is dark in both.
+FORMATS=frozenset((37,43,44,50,64))
+
+
+def _scan_channels(vk_format):
+    return 10 if vk_format==64 else 3
 
 
 def _bounds_hold(checks):
@@ -212,14 +218,15 @@ class GPUImageStats:
 
     def region(self,raw,width,height,vk_format):
         if self.cached_region(width,height,vk_format) is not None:
-            if _bounds_hold(self._run(raw,None,width,height,3,bounds=self.bounds)):
+            if _bounds_hold(self._run(raw,None,width,height,3,_scan_channels(vk_format),
+                                      bounds=self.bounds)):
                 return self.bounds
         return self.find_region(raw,width,height,vk_format)
 
     def cached_region(self,width,height,vk_format):
         """The bounds the last frame of this size and format was found to have, or None."""
-        if vk_format not in SDR_FORMATS:
-            raise ValueError("GPU letterbox metadata supports SDR RGBA8/BGRA8 only")
+        if vk_format not in FORMATS:
+            raise ValueError("GPU letterbox metadata supports RGBA8, BGRA8 and A2B10G10R10 only")
         return self.bounds if self.key==(width,height,vk_format) else None
 
     def record_region_check(self,raw,width,height):
@@ -227,15 +234,15 @@ class GPUImageStats:
         recording: `_process_device` puts it in its decode's submit, which spares a submit and its
         wait, 0.25 ms a frame (11-26). The call it returns says, once those commands are
         submitted, whether the bars are where they were."""
-        read=self._record(raw,None,width,height,3,bounds=self.bounds)
+        read=self._record(raw,None,width,height,3,_scan_channels(self.key[2]),bounds=self.bounds)
         return lambda: _bounds_hold(read())
 
     def find_region(self,raw,width,height,vk_format):
         """The bounds found afresh from the frame's row and column maxima, and kept."""
-        if vk_format not in SDR_FORMATS:
-            raise ValueError("GPU letterbox metadata supports SDR RGBA8/BGRA8 only")
+        if vk_format not in FORMATS:
+            raise ValueError("GPU letterbox metadata supports RGBA8, BGRA8 and A2B10G10R10 only")
         key=(width,height,vk_format)
-        maxima=self._run(raw,None,width,height,0)
+        maxima=self._run(raw,None,width,height,0,_scan_channels(vk_format))
         rows,columns=maxima[:height],maxima[height:]
         def run(values,extent):
             cap=int(extent*.45);lead=tail=0
@@ -247,6 +254,23 @@ class GPUImageStats:
             top,bottom,left,right=0,height,0,width
         self.key,self.bounds=key,(top,bottom,left,right)
         return self.bounds
+
+    def record_interface(self,mask,width,height,bounds):
+        """The interface mask's held pixels inside `bounds` (top, bottom, left, right), counted
+        into `mask`'s first word, which the host left at zero (image_stats.comp, mode 6;
+        image_mask.glsl). Recorded into the caller's commands; `GPUImageComposer` reads the count
+        behind the barrier every image pass gets."""
+        if self._closed:
+            raise RuntimeError("GPUImageStats is closed")
+        top,bottom,left,right=(int(v) for v in bounds)
+        if not (0<=top<bottom<=height and 0<=left<right<=width):
+            raise ValueError("the mask's bounds must lie inside the frame")
+        if mask is None or mask.id<0 or mask.nbytes<16+width*height:
+            raise ValueError("the mask buffer must hold its header and a byte a pixel")
+        push=_Push(mask.address,0,mask.address,width,height,6,1,
+                   (ctypes.c_uint32*4)(top,bottom,left,right))
+        self.pipeline.record(push,*X.linear_grid(-(-(bottom-top)*(right-left)//256)))
+        self.rt.recorded+=1
 
     def close(self):
         if self.output is not None: self.output.free();self.output=None

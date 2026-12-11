@@ -1,6 +1,6 @@
-"""Device head -> SDR pixels and pre-grade temporal history.
+"""Device head -> the game's pixels (RGBA8, BGRA8 or A2B10G10R10) and pre-grade temporal history.
 
-Only byte packing/alpha is format-dependent. The graph head is float32 with
+Only the pixels' packing and alpha are format-dependent. The graph head is float32 with
 four useful channels in either its compact or padded sixteen-channel layout.
 All full-resolution images remain device buffers; ``record`` does no downloads.
 The 256 KiB sigmoid table is generated/uploaded once, preserving CPU gate bits.
@@ -20,9 +20,12 @@ sys.path.insert(0, str(ROOT / "src" / "ref"))
 import nr_frame
 import xmxres
 
-SDR_FORMATS = {37: False, 43: False, 44: True, 50: True}
 BGRA, HISTORY, PREVIOUS, KEEP, GRADE, COMPOSED, MOVED = 1, 2, 4, 8, 16, 32, 64
 PREVIOUS_RAW = 512
+# A2B10G10R10's ten-bit channels, and the layer's interface mask (image_compose.comp).
+TEN, MASK = 8192, 16384
+# The formats the composition writes, and the flag each takes: what nr_daemon.decode reads.
+FORMATS = {37: 0, 43: 0, 44: BGRA, 50: BGRA, 64: TEN}
 # Detail and colour strength (image_compose.comp): the composition hands on its change, then the
 # Gaussian's rows and its columns with the strengths' sum, as `compose_detail` on the CPU.
 DETAIL_ROWS, DETAIL_COLUMNS, DETAIL_CHANGE = 1024, 2048, 4096
@@ -47,12 +50,10 @@ def fallback_reason(*, vk_format, detail_strength=1.0, colour_strength=1.0,
     were a reason, and in DirectX 12, which has no CPU path, the daemon declined every frame while
     either was moved: NR went off, and the panel's network graph emptied (the owner, Hogwarts
     Legacy, 2026-11-20)."""
-    if vk_format not in SDR_FORMATS:
-        return "GPU composition supports SDR RGBA8/BGRA8 only"
+    if vk_format not in FORMATS:
+        return "GPU composition supports RGBA8, BGRA8 and A2B10G10R10 only"
     if not (math.isfinite(float(detail_strength)) and math.isfinite(float(colour_strength))):
         return "GPU composition requires finite detail and colour strength"
-    if interface:
-        return "GPU composition does not yet support interface protection masks"
     return None
 
 
@@ -89,7 +90,8 @@ class GPUImageComposer:
         self.head_channels = int(head_channels)
         if self.head_row_width < self.head_width or self.head_channels not in (4, 16):
             raise ValueError("head must be compact four or padded sixteen channels")
-        self.bgra = SDR_FORMATS[vk_format]
+        self.format_flags = FORMATS[vk_format]
+        self.bgra = bool(self.format_flags & BGRA)
         path = (shader_path or os.environ.get("NR_IMAGE_COMPOSE_SPV")
                 or xmxres.image_shader("image_compose.spv", getattr(runtime, "lib", None)))
         self.pipeline = xmxres.ImagePipeline(str(path))
@@ -102,6 +104,10 @@ class GPUImageComposer:
         self._blend_scale = None
         self._settings = np.zeros(16, np.float32)
         self._uploaded_settings = None
+        # The interface mask's buffer address and the count above which it is dropped, words 12 to
+        # 14 of the settings (`set_mask`); zero until a masked frame comes.
+        self._mask_words = np.zeros(3, np.uint32)
+        self._masked = False
         # Detail and colour strength: the Gaussian's weights, and the rows' pass of the change,
         # made when a strength first moves away from 1.
         self.detail_strength = self.colour_strength = 1.0
@@ -152,6 +158,7 @@ class GPUImageComposer:
         self._settings[6:9] = grade if grade is not None else (1, 0, 1)
         self._settings[9:11] = [self.head_width / self.width, self.head_height / self.height]
         self._settings[11] = 6
+        self._settings.view(np.uint32)[12:15] = self._mask_words
         if self._blend_scale != float(blend_scale):
             table = np.empty(16 + 256 + 65536, np.float32)
             table[:16] = self._settings
@@ -183,6 +190,23 @@ class GPUImageComposer:
             self._radius, self._taps = float(detail_radius), int(kernel.size)
         self.detail_strength, self.colour_strength = detail_strength, colour_strength
 
+    def set_mask(self, mask, limit):
+        """The interface mask for the frames recorded with `mask=True` from now: `mask` the buffer
+        `GPUImageStats.record_interface` counts into (image_mask.glsl), `limit` the most held
+        pixels it may count before it is dropped as the scene standing still. Uploaded here, so
+        outside a recording, and only when either changed."""
+        if self._closed:
+            raise RuntimeError("GPUImageComposer is closed")
+        if mask is None or mask.id < 0 or not 0 <= int(limit) <= 0xffffffff:
+            raise ValueError("the interface mask needs a live buffer and a count")
+        words = np.array([mask.address & 0xffffffff, mask.address >> 32, int(limit)], np.uint32)
+        if np.array_equal(words, self._mask_words):
+            return
+        self._mask_words = words
+        self._settings.view(np.uint32)[12:15] = words
+        self.settings.upload(self._settings)
+        self._uploaded_settings = self._settings.copy()
+
     @property
     def detailed(self):
         """Whether `compose_detail` changes anything: a strength away from 1."""
@@ -194,7 +218,7 @@ class GPUImageComposer:
             raise ValueError(f"{name} buffer is missing, freed or too small")
 
     def record(self, raw, head, *, history=None, previous=None, target=None, composed=True,
-               moved=None, previous_raw=False):
+               moved=None, previous_raw=False, mask=False):
         """Record one dispatch; buffers/commands must outlive submit completion.
 
         `target`: where the encoded frame goes, every pixel of it, instead of this composer's
@@ -209,7 +233,9 @@ class GPUImageComposer:
         motion is two float32 a pixel at the frame's extent.
         `previous_raw`: `previous` is the game's last frame as the bytes it came in, at the
         frame's extent, as `raw` is, decoded here exactly as the decode pass would (PREVIOUS_RAW);
-        not with `moved`, whose reads of it are five-tap ones."""
+        not with `moved`, whose reads of it are five-tap ones.
+        `mask`: the interface mask `set_mask` named holds pixels as the CPU path's control mask
+        and restore do (MASK)."""
         if self._closed:
             raise RuntimeError("GPUImageComposer is closed")
         self._check_buffer(raw, self.frame_width * self.frame_height * 4, "raw")
@@ -242,7 +268,10 @@ class GPUImageComposer:
             self.composed = self.rt.buffer(self.width * self.height * 3, kind=xmxres.DEVICE)
         if detailed and self.rows is None:
             self.rows = self.rt.buffer(self.width * self.height * 3, kind=xmxres.DEVICE)
-        flags = ((BGRA if self.bgra else 0) | (HISTORY if history is not None else 0)
+        if mask and not self._mask_words[:2].any():
+            raise ValueError("a masked composition needs set_mask first")
+        self._masked = bool(mask)
+        flags = (self.format_flags | (MASK if mask else 0) | (HISTORY if history is not None else 0)
                  | (PREVIOUS if previous is not None else 0) | (KEEP if self.keep_neural else 0)
                  | (GRADE if self.has_grade else 0)
                  | (DETAIL_CHANGE if detailed else COMPOSED if composed else 0)
@@ -275,7 +304,7 @@ class GPUImageComposer:
             operands = (raw, None, self.rows, None, encoded, self.weights, self.composed, self.settings)
             push.buffers[:] = [b.address if b is not None else 0 for b in operands]
             push.params[:6] = (self.frame_width, self.frame_height, left, top, self.width, self.height)
-            push.params[10] = mode | (BGRA if self.bgra else 0)
+            push.params[10] = mode | self.format_flags | (MASK if self._masked else 0)
             push.params[11] = int(np.float32(self.colour_strength).view(np.uint32))
             push.params[12] = int(np.float32(self.detail_strength).view(np.uint32))
             push.params[13] = self._taps

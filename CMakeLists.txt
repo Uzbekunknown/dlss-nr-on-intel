@@ -218,7 +218,8 @@ endif()
 # rebuilds a few shaders too many, never too few. Nothing is defined per driver: libxmx chooses
 # half_round's spelling when it builds each pipeline (publish.glsl's constant 1).
 set(NR_SPV)
-set(NR_GLSL_INCLUDES publish specialize residual_epilogue cosine_tree qkv_epilogue history_sample)
+set(NR_GLSL_INCLUDES publish specialize residual_epilogue cosine_tree qkv_epilogue history_sample
+  image_mask)
 list(TRANSFORM NR_GLSL_INCLUDES PREPEND "${PROJECT_SOURCE_DIR}/src/gpu/")
 list(TRANSFORM NR_GLSL_INCLUDES APPEND ".glsl")
 function(nr_shader_env env output source)

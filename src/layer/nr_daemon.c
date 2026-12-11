@@ -950,6 +950,11 @@ static void print_gpu_frame_line(const struct nr_img_pipe *p, uint32_t w, uint32
 	f.shrunk = shrunk;
 	f.joined = L->joined;
 	f.in_c = L->in_c;
+	if (p->interface_area > 0) {
+		double share = (double)p->interface_count / (double)p->interface_area;
+		f.has_interface = share <= NR_MASK_COVERAGE_LIMIT;
+		f.interface_share = share;
+	}
 	char line[640];
 	if (nr_format_frame_line(&f, line, sizeof line) >= 0) {
 		printf("%s\n", line);
@@ -1765,13 +1770,6 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 			 hdr->magic, hdr->width, hdr->height);
 		return 1;
 	}
-	if (hdr->magic == NR_LEGACY_MAGIC_MASKED) {
-		/* The Python daemon takes a frame with an interface mask down its CPU image path
-		 * (`fallback_reason`: the GPU composition has no mask), which this daemon has not. */
-		snprintf(err, err_cap, "a frame with an interface mask takes the CPU image path, "
-			 "which the C daemon has not");
-		return 1;
-	}
 
 	uint64_t body_bytes = (uint64_t)hdr->width * (uint64_t)hdr->height * 4ULL;
 	if (body_bytes > (1ULL << 30)) {
@@ -1788,6 +1786,19 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 		snprintf(err, err_cap, "truncated frame payload");
 		return 1;
 	}
+	/* A byte a pixel of interface mask after the colour, which the GPU image path holds and
+	 * restores as the Python daemon's does (image_mask.glsl). */
+	uint8_t *ui_mask = NULL;
+	if (hdr->magic == NR_LEGACY_MAGIC_MASKED) {
+		size_t pixels = (size_t)hdr->width * (size_t)hdr->height;
+		ui_mask = (uint8_t *)malloc(pixels);
+		if (!ui_mask || ipc_conn_recv_exact(conn, ui_mask, pixels, NULL) != 0) {
+			snprintf(err, err_cap, ui_mask ? "truncated interface mask" : "out of memory (mask)");
+			free(ui_mask);
+			free(raw);
+			return 1;
+		}
+	}
 	if (hdr->magic == NR_LEGACY_MAGIC_MOTION) {
 		/* Two floats a pixel of motion after the colour. The Python daemon's GPU image path
 		 * answers a host frame from its colour alone (`process_host`), and only its CPU path
@@ -1798,6 +1809,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 			size_t take = left < sizeof skip ? (size_t)left : sizeof skip;
 			if (ipc_conn_recv_exact(conn, skip, take, NULL) != 0) {
 				free(raw);
+				free(ui_mask);
 				snprintf(err, err_cap, "truncated motion payload");
 				return 1;
 			}
@@ -1808,6 +1820,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 	if (!nr_format_supported((int)hdr->format)) {
 		int rc = ipc_conn_send_exact(conn, raw, (size_t)body_bytes);
 		free(raw);
+		free(ui_mask);
 		if (rc != 0) {
 			snprintf(err, err_cap, "failed sending pass-through reply");
 			return 1;
@@ -1823,6 +1836,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 		if (ds->legacy_in_buf < 0 || ds->legacy_out_buf < 0) {
 			snprintf(err, err_cap, "staging alloc failed: %s", xmx_error());
 			free(raw);
+			free(ui_mask);
 			return xmx_device_lost() ? -1 : 1;
 		}
 		ds->legacy_cap = body_bytes;
@@ -1831,20 +1845,34 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 	if (xmx_buf_upload(ds->legacy_in_buf, raw, 0, body_bytes) != 0) {
 		snprintf(err, err_cap, "xmx_buf_upload: %s", xmx_error());
 		free(raw);
+		free(ui_mask);
 		return xmx_device_lost() ? -1 : 1;
 	}
 
 	int res_buf = -1;
+	ds->img_pipe.ui_mask = ui_mask;
 	if (nr_img_pipe_process(&ds->img_pipe, ds->legacy_in_buf,
 				(int)hdr->width, (int)hdr->height, (int)hdr->format,
 				&ds->watcher.live, 0ULL, ds->legacy_out_buf,
 				-1, 0, NULL, &res_buf, err, err_cap) != 0) {
 		free(raw);
+		free(ui_mask);
 		return xmx_device_lost() ? -1 : 1;
+	}
+	/* The interface mask held and restored on the GPU, dropped there where it holds most of the
+	 * frame, and said in the Python daemon's words (`process`). */
+	if (ds->img_pipe.interface_area > 0 &&
+	    (double)ds->img_pipe.interface_count / (double)ds->img_pipe.interface_area >
+	    NR_MASK_COVERAGE_LIMIT && !ds->cfg.quiet) {
+		printf("  interface mask covers %.0f%% of the frame; that is the scene holding still, "
+		       "not a HUD \xe2\x80\x94 mask dropped\n",
+		       100.0 * ((double)ds->img_pipe.interface_count / (double)ds->img_pipe.interface_area));
+		fflush(stdout);
 	}
 	if (xmx_buf_download(res_buf, raw, 0, body_bytes) != 0) {
 		snprintf(err, err_cap, "xmx_buf_download: %s", xmx_error());
 		free(raw);
+		free(ui_mask);
 		return xmx_device_lost() ? -1 : 1;
 	}
 
@@ -1856,6 +1884,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 
 	int send_rc = ipc_conn_send_exact(conn, raw, (size_t)body_bytes);
 	free(raw);
+	free(ui_mask);
 	if (send_rc != 0) {
 		snprintf(err, err_cap, "failed writing legacy GPU reply");
 		return 1;

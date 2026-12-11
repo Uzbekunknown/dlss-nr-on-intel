@@ -46,8 +46,17 @@ static int run_host_tests(void)
 	CHECK(nr_format_supported(NR_VK_FORMAT_R8G8B8A8_SRGB) == 1);
 	CHECK(nr_format_supported(NR_VK_FORMAT_B8G8R8A8_UNORM) == 1);
 	CHECK(nr_format_supported(NR_VK_FORMAT_B8G8R8A8_SRGB) == 1);
-	CHECK(nr_format_supported(64) == 0);
+	CHECK(nr_format_supported(NR_VK_FORMAT_A2B10G10R10_UNORM_PACK32) == 1);
 	CHECK(nr_format_supported(97) == 0);
+	/* The most held pixels a mask may count and be used: nr_daemon's `held.mean() > 0.55` false,
+	 * as gpu_image_pipeline.interface_limit gives them. */
+	CHECK(nr_interface_limit(0) == 0);
+	CHECK(nr_interface_limit(1) == 0);
+	CHECK(nr_interface_limit(2) == 1);
+	CHECK(nr_interface_limit(20) == 11);
+	CHECK(nr_interface_limit(100) == 55);
+	CHECK(nr_interface_limit(921600) == 506880);
+	CHECK(nr_interface_limit(2073600) == 1140480);
 	CHECK(nr_format_is_bgra(37) == 0);
 	CHECK(nr_format_is_bgra(43) == 0);
 	CHECK(nr_format_is_bgra(44) == 1);

@@ -11,20 +11,26 @@
 extern "C" {
 #endif
 
-/* VkFormat constants accepted by the GPU SDR image path */
+/* VkFormat constants accepted by the GPU image path */
 enum {
 	NR_VK_FORMAT_R8G8B8A8_UNORM = 37,
 	NR_VK_FORMAT_R8G8B8A8_SRGB  = 43,
 	NR_VK_FORMAT_B8G8R8A8_UNORM = 44,
-	NR_VK_FORMAT_B8G8R8A8_SRGB  = 50
+	NR_VK_FORMAT_B8G8R8A8_SRGB  = 50,
+	NR_VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64
 };
+
+/* nr_daemon.MASK_COVERAGE_LIMIT: an interface mask holding more of the active region is the scene
+ * standing still, and is dropped. */
+#define NR_MASK_COVERAGE_LIMIT 0.55
 
 /* image_preprocess.comp push flags */
 enum {
 	NR_IMG_PREP_BGRA         = 1u,
 	NR_IMG_PREP_HISTORY      = 2u,
 	NR_IMG_PREP_SOURCE_RGB32 = 4u,
-	NR_IMG_PREP_OUTPUT_RGB32 = 8u
+	NR_IMG_PREP_OUTPUT_RGB32 = 8u,
+	NR_IMG_PREP_TEN          = 16u
 };
 
 /* image_compose.comp push flags */
@@ -39,7 +45,9 @@ enum {
 	NR_IMG_COMP_PREVIOUS_RAW   = 512u,
 	NR_IMG_COMP_DETAIL_ROWS    = 1024u,
 	NR_IMG_COMP_DETAIL_COLUMNS = 2048u,
-	NR_IMG_COMP_DETAIL_CHANGE  = 4096u
+	NR_IMG_COMP_DETAIL_CHANGE  = 4096u,
+	NR_IMG_COMP_TEN            = 8192u,
+	NR_IMG_COMP_MASK           = 16384u
 };
 
 /* image_history.comp modes */
@@ -88,6 +96,9 @@ struct nr_crop {
 void nr_live_settings_default(struct nr_live_settings *live);
 const struct nr_profile_desc *nr_profile_find(const char *name);
 int nr_format_supported(int vk_format);
+/* The most held pixels an interface mask may count in an active region of `area` pixels and still
+ * be used: nr_daemon's `held.mean() > MASK_COVERAGE_LIMIT`, in double, false up to it. */
+uint32_t nr_interface_limit(uint64_t area);
 int nr_format_is_bgra(int vk_format);
 
 uint16_t nr_float_to_half_bits(float f);
@@ -167,6 +178,9 @@ struct nr_img_compose {
 	int height;
 	int width;
 	int bgra;
+	int ten;             /* A2B10G10R10 (NR_IMG_COMP_TEN) */
+	int masked;          /* the next record holds the interface mask (`nr_img_compose_set_mask`) */
+	uint32_t mask_words[3];
 	int encoded_buf;
 	int neural_buf;
 	int composed_buf;
@@ -206,6 +220,11 @@ int nr_img_compose_record(struct nr_img_compose *c, int raw_buf, int head_buf,
 			  int composed, uint64_t motion_addr, float stale,
 			  int previous_raw, int *out_encoded_buf,
 			  char *err, size_t err_cap);
+/* The interface mask for records made with `masked` set: its buffer (image_mask.glsl), counted
+ * into by `nr_img_stats_record_interface`, and the count past which it is dropped. Uploads the
+ * settings' first words, so outside a recording, and only when either changed. */
+int nr_img_compose_set_mask(struct nr_img_compose *c, int mask_buf, uint32_t limit,
+			    char *err, size_t err_cap);
 void nr_img_compose_free(struct nr_img_compose *c);
 
 /* GPU Image Stats (`image_stats.spv`) */
@@ -250,6 +269,10 @@ int nr_img_stats_find_region(struct nr_img_stats *s, int raw_buf, int width, int
 int nr_img_stats_region(struct nr_img_stats *s, int raw_buf, int width, int height,
 			int vk_format, struct nr_crop *out_crop,
 			char *err, size_t err_cap);
+/* The interface mask's held pixels inside `bounds`, counted into its buffer's first word, which the
+ * host left at zero (image_stats.comp mode 6), recorded into the caller's commands. */
+int nr_img_stats_record_interface(struct nr_img_stats *s, int mask_buf, int width, int height,
+				  const struct nr_crop *bounds, char *err, size_t err_cap);
 int nr_img_stats_record_region_check(struct nr_img_stats *s, int raw_buf, int width, int height,
 				     char *err, size_t err_cap);
 int nr_img_stats_eval_region_check(const struct nr_img_stats *s, int *out_holds,
@@ -378,6 +401,18 @@ struct nr_img_pipe {
 	struct nr_img_stats stats;
 	struct nr_resident_frame frame;
 	int frame_live;
+
+	/* The layer's interface mask for the next `nr_img_pipe_process` of a host frame, a byte a
+	 * pixel at the frame's extent, or NULL; the caller sets it and the call clears it. After
+	 * the call, `interface_area` is the active region's pixels (0 without a mask) and
+	 * `interface_count` the held ones there: above `nr_interface_limit(area)` the mask was
+	 * dropped, as nr_daemon drops it. */
+	const uint8_t *ui_mask;
+	uint32_t interface_count;
+	uint64_t interface_area;
+	int mask_buf;
+	uint64_t mask_bytes;
+	uint8_t *mask_host;
 
 	/* Environment / feature toggles */
 	int history_swap;

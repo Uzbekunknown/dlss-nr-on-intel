@@ -15,6 +15,22 @@ from gpu_image_compose import GPUImageComposer, fallback_reason
 from gpu_image_history import GPUImageFollower, STALE
 from gpu_image_stats import GPUImageStats
 
+# nr_daemon's MASK_COVERAGE_LIMIT: an interface mask that holds more of the active region than this
+# is the scene standing still, not a HUD, and is dropped (notes/phase43).
+MASK_COVERAGE_LIMIT = 0.55
+
+
+def interface_limit(area):
+    """The most held pixels a mask may count in an active region of `area` pixels and still be
+    used: the largest count c for which nr_daemon's `held.mean() > MASK_COVERAGE_LIMIT`, c / area
+    in double, is false. image_compose.comp compares the count with it."""
+    count = min(int(area * MASK_COVERAGE_LIMIT), area)
+    while count < area and (count + 1) / area <= MASK_COVERAGE_LIMIT:
+        count += 1
+    while count > 0 and count / area > MASK_COVERAGE_LIMIT:
+        count -= 1
+    return count
+
 # The history's buffers trade places at the end of a frame instead of being copied (see
 # `_process_device`); NR_HISTORY_SWAP=0 is the comparison, the three copies as before.
 HISTORY_SWAP = os.environ.get("NR_HISTORY_SWAP", "1") != "0"
@@ -131,6 +147,7 @@ class GPUImagePipeline:
         self.follower = None   # made at the first frame with motion
         self.raw = None
         self.wire = None
+        self.mask = None       # the interface mask's buffer, made at the first masked frame
         self.last = {}
         self.frame = None
         self._fg = None        # the image passes captured for the C frame (_FrameGraphs)
@@ -233,7 +250,7 @@ class GPUImagePipeline:
         return ih,iw,ah,aw
 
     def process_device(self, raw, width, height, fmt, live, motion=None, output=None, game_reset=None,
-                       motion_session=False, own=None):
+                       motion_session=False, own=None, interface=None):
         """Return a device wire-image buffer. Only line maxima and scalar reductions are read.
 
         ``motion``: the device address of each pixel's offset to where its surface was on the
@@ -255,15 +272,23 @@ class GPUImagePipeline:
         recorded into the first and the release into the last, and ``own.released`` says the
         buffers went back. Where it cannot, ``own.acquire_now()`` takes them before anything, and
         the caller releases them after, as before. The transport gives one only with an output to
-        compose into, since its copy into the shared output would come after the release."""
-        reason=self.supported(width,height,fmt,live)
+        compose into, since its copy into the shared output would come after the release.
+        ``interface``: the layer's interface mask, a byte a pixel at the frame's extent: the held
+        pixels come back as the game drew them, as `nr_daemon.process`'s control mask and restore
+        do, unless they cover more than MASK_COVERAGE_LIMIT of the active region; `last`'s
+        "interface" then holds the count and the area. A host frame's alone, so never with
+        `own`."""
+        reason=self.supported(width,height,fmt,live,interface=interface is not None)
         self._c_last=None
         if reason: raise ValueError(reason)
         # Motion in a session that said none: float32 from here, the history starting over
         # (the history's key changes), rather than a follow reading a last frame never decoded.
         self._raw_mode=RAW_PREVIOUS and not motion_session and motion is None
         try:
-            return self._process_device(raw,width,height,fmt,live,motion,output,game_reset,own)
+            if interface is not None and own is not None:
+                raise ValueError("an interface mask comes with a host frame, not a shared one")
+            return self._process_device(raw,width,height,fmt,live,motion,output,game_reset,own,
+                                        interface)
         except Exception:
             self.rt.abort()
             self.reset_history()
@@ -574,8 +599,23 @@ class GPUImagePipeline:
             self.follower=GPUImageFollower(self.rt,frame_size=(height,width),crop=crop,inner_size=(ih,iw))
         return self.follower
 
+    def _interface(self, interface, width, height):
+        """The mask's buffer filled for this frame: four words of header, the count at zero, then
+        the mask's bytes (image_mask.glsl)."""
+        mask=np.frombuffer(interface,np.uint8)
+        if mask.size!=width*height:
+            raise ValueError("the interface mask has a byte for each pixel")
+        nbytes=16+(width*height+3)//4*4
+        if self.mask is None or self.mask.nbytes!=nbytes:
+            if self.mask is not None: self.mask.free()
+            self.mask=self.rt.buffer(nbytes//4,np.uint32,kind=X.HOST_WRITE)
+        words=np.zeros(nbytes,np.uint8)
+        words[16:16+mask.size]=mask
+        self.mask.upload(words.view(np.uint32))
+        return self.mask
+
     def _process_device(self, raw, width, height, fmt, live, motion=None, output=None, game_reset=None,
-                        own=None):
+                        own=None, interface=None):
         started=time.perf_counter()
         # The letterbox: the last frame's bounds are checked inside the decode's own submit, which
         # spares a submit and its wait (0.25 ms a frame, 11-26), and a frame whose bars moved is
@@ -651,6 +691,13 @@ class GPUImagePipeline:
         # Where the game's word kept a history the cut test alone would have dropped.
         cut_over=bool(history and cut>live.cut_limit)
         if not history: self.history_frames=0
+        mask=limit=None
+        if interface is not None:
+            # Set before the recording: the composer's settings take the mask's address and the
+            # count past which it is dropped, for this frame's active region.
+            mask=self._interface(interface,width,height)
+            limit=interface_limit((crop[1]-crop[0])*(crop[3]-crop[2]))
+            self.compose.set_mask(mask,limit)
         self.rt.begin()
         if graph is not None: self.rt.rec_timestamp(0)
         if history and not follow: self.history_resize.record(self.previous_neural,self.history_inner)
@@ -678,20 +725,22 @@ class GPUImagePipeline:
         # restarts, and the buffers do not trade places, so the neural it kept is never read.
         nonfinite_of=self.stats.record_nonfinite(head,self.geometry.network_width,
             self.geometry.network_height,4 if self.rt.compact_head else 16,slot="head")
+        if mask is not None: self.stats.record_interface(mask,width,height,crop)
         if history and follow and FOLLOW_IN_COMPOSE:
             # The follower's active-extent pass in the composition: the two images it read,
             # read here along the same motion (`moved`).
             result=self.compose.record(raw,head,history=self.previous_neural,previous=self.previous_active,
-                                       moved=(motion,STALE),target=output,composed=self.change_metric)
+                                       moved=(motion,STALE),target=output,composed=self.change_metric,
+                                       mask=mask is not None)
         elif history and follow:
             result=self.compose.record(raw,head,history=self.follower.full,previous=self.follower.pixels,
-                                       target=output,composed=self.change_metric)
+                                       target=output,composed=self.change_metric,mask=mask is not None)
         else:
             result=self.compose.record(raw,head,history=self.previous_neural if history else None,
                                        previous=(self.previous_raw if raw_mode else self.previous_active)
                                        if history else None,
                                        target=output,composed=self.change_metric,
-                                       previous_raw=raw_mode and history)
+                                       previous_raw=raw_mode and history,mask=mask is not None)
         # The frame's bytes, for the next frame's composition: after this one has read the last.
         if raw_mode and live.temporal>0: self.rt.copy(raw,self.previous_raw,width*height*4)
         change_of=(self.stats.record_delta(self.compose.composed,self.active,aw,ah,slot="change")
@@ -709,6 +758,7 @@ class GPUImagePipeline:
         if nonfinite_of():
             self.history_frames=0
             raise ValueError("GPU network head contains nonfinite values; original frame retained")
+        held=(int(mask.download(np.uint32,1)[0]),(crop[1]-crop[0])*(crop[3]-crop[2])) if mask is not None else None
         composed=time.perf_counter()
         change=change_of() if change_of is not None else None
         if live.temporal>0 and not HISTORY_SWAP:
@@ -738,12 +788,12 @@ class GPUImagePipeline:
         self.last={**timing,"metadata_history_ms":1000*(time.perf_counter()-composed),
                    "network":(self.geometry.network_width,self.geometry.network_height),
                    "change":change,"cut":cut,"history":history,"motion":follow,"crop":crop,
-                   "cut_over":cut_over,"joined":graph is not None}
+                   "cut_over":cut_over,"joined":graph is not None,"interface":held}
         self.backend.split=(0.0,timing["network_ms"]/1000,0.0)
         return result
 
-    def process_host(self,payload,width,height,fmt,live):
-        reason=self.supported(width,height,fmt,live)
+    def process_host(self,payload,width,height,fmt,live,interface=None):
+        reason=self.supported(width,height,fmt,live,interface=interface is not None)
         if reason: raise ValueError(reason)
         nbytes=width*height*4
         if memoryview(payload).nbytes!=nbytes: raise ValueError("raw image byte count does not match geometry")
@@ -752,12 +802,13 @@ class GPUImagePipeline:
             self.raw=self.rt.buffer(nbytes,np.uint8,kind=X.DEVICE)
             self.wire=bytearray(nbytes)
         self.raw.upload(np.frombuffer(payload,np.uint8))
-        result=self.process_device(self.raw,width,height,fmt,live)
+        result=self.process_device(self.raw,width,height,fmt,live,interface=interface)
         return result.download_into(self.wire)
 
     def close(self):
         self._clear()
         if self.raw is not None: self.raw.free();self.raw=None
+        if self.mask is not None: self.mask.free();self.mask=None
         self.stats.close()
         self.wire=None
         self._closed=True

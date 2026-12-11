@@ -45,9 +45,41 @@ layout(push_constant, scalar) uniform Push {
  *     float32 weights, p[14] either side.
  *   COLUMNS=2048: the columns' pass of c, then the sum with colour strength p[11] and detail
  *     strength p[12] (float bits), in the CPU's order; g gets the composition (the change
- *     metric's), e the bytes, the game's alpha kept. */
+ *     metric's), e the bytes, the game's alpha kept.
+ * TEN=8192: A2B10G10R10 pixels, red in the low ten bits, decoded as nr_daemon.decode and
+ *   written as nr_daemon.encode (x * 1023 + 0.5, truncated), the two alpha bits kept.
+ * MASK=16384: the layer's interface mask (image_mask.glsl), its buffer's address in words 12
+ *   and 13 of h and, in word 14, the count of held pixels above which nr_daemon drops it as
+ *   the scene standing still. A held pixel blends nothing in (the control mask's red 0) and
+ *   gets the game's own word back, as the CPU path restores the request's bytes. */
 float unit(float v) { return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v; }
 uint channel_byte(uint raw, uint c, bool bgra) { return (raw >> ((bgra ? 2u - c : c) * 8u)) & 255u; }
+#include "image_mask.glsl"
+/* A pixel's colour, exactly as the CPU path decodes it: a byte through h's table, ten bits
+ * through decoded_ten. */
+vec3 colour_of(uint word, uint flags, FloatBuf settings) {
+    if ((flags & 8192u) != 0u)
+        return vec3(decoded_ten(word & 1023u), decoded_ten((word >> 10u) & 1023u),
+                    decoded_ten((word >> 20u) & 1023u));
+    bool bgra = (flags & 1u) != 0u;
+    return vec3(settings.v[16u + ((word >> (bgra ? 16u : 0u)) & 255u)],
+                settings.v[16u + ((word >> 8u) & 255u)],
+                settings.v[16u + ((word >> (bgra ? 0u : 16u)) & 255u)]);
+}
+/* One channel of a ten-bit answer: nr_daemon.encode's (x * 1023 + 0.5).astype(uint32), at most
+ * 1023, each step rounded on its own. */
+uint ten_bits(float safe) {
+    precise float scaled = safe * 1023.0;
+    precise float rounded = scaled + 0.5;
+    return min(uint(rounded), 1023u);
+}
+/* Whether the interface mask holds this pixel of the frame (MASK): held by solid_regions, and
+ * the mask not dropped for covering too much of the active region. */
+bool mask_holds(uint frame_width, uint frame_height, uint fx, uint fy) {
+    UintBuf words = UintBuf(pc.h);
+    uint64_t mask = uint64_t(words.v[12]) | (uint64_t(words.v[13]) << 32u);
+    return MaskWords(mask).v[0] <= words.v[14] && interface_held(mask, frame_width, frame_height, fx, fy);
+}
 void detail(uint index, uint flags) {
     uint frame_width = pc.p[0];
     uint left = pc.p[2], top = pc.p[3], width = pc.p[4], height = pc.p[5];
@@ -84,9 +116,11 @@ void detail(uint index, uint flags) {
     uint here = UintBuf(pc.a).v[frame_index];
     FloatBuf settings = FloatBuf(pc.h);
     float colour_strength = uintBitsToFloat(pc.p[11]), detail_strength = uintBitsToFloat(pc.p[12]);
-    uint packed = here & 0xff000000u;
+    bool ten = (flags & 8192u) != 0u;
+    uint packed = here & (ten ? 0xc0000000u : 0xff000000u);
+    vec3 sources = colour_of(here, flags, settings);
     for (uint c = 0u; c < 3u; ++c) {
-        float source = settings.v[16u + channel_byte(here, c, bgra)];
+        float source = sources[c];
         precise float moved = change.v[3u * index + c];
         precise float coloured = colour_strength * low[c];
         precise float base = source + coloured;
@@ -95,11 +129,16 @@ void detail(uint index, uint flags) {
         precise float v = unit(base + detailed);
         change.v[3u * index + c] = v;
         float safe = isnan(v) ? 0.0 : unit(v);
+        if (ten) {
+            packed |= ten_bits(safe) << (c * 10u);
+            continue;
+        }
         precise float scaled = safe * 255.0;
         precise float rounded = scaled + 0.5;
         packed |= uint(rounded) << ((bgra ? 2u - c : c) * 8u);
     }
-    UintBuf(pc.e).v[frame_index] = packed;
+    bool held = (flags & 16384u) != 0u && mask_holds(frame_width, pc.p[1], left + x, top + y);
+    UintBuf(pc.e).v[frame_index] = held ? here : packed;
 }
 /* Intel's native FDiv is approximate. One residual correction recovers the
  * correctly-rounded scalar division used by the CPU colour grade. Explicit fma
@@ -203,9 +242,7 @@ void main() {
     bool bgra = (flags & 1u) != 0u;
     /* A hardware reciprocal of 255 differs by one ULP on Intel. Input colour
      * must use the CPU's exact float32 values, especially near FP16 ties. */
-    precise vec3 rgb = vec3(settings.v[16u + ((raw >> (bgra ? 16u : 0u)) & 255u)],
-                           settings.v[16u + ((raw >> 8u) & 255u)],
-                           settings.v[16u + ((raw >> (bgra ? 0u : 16u)) & 255u)]);
+    precise vec3 rgb = colour_of(raw, flags, settings);
     uint xlo, xhi, ylo, yhi; float wx, wy;
     axis(x, pc.p[6], width, settings.v[9], xlo, xhi, wx);
     axis(y, pc.p[7], height, settings.v[10], ylo, yhi, wy);
@@ -251,9 +288,7 @@ void main() {
             held = vec3(history.v[3u * pixel], history.v[3u * pixel + 1u], history.v[3u * pixel + 2u]);
             if ((flags & 512u) != 0u) {
                 uint before = UintBuf(pc.d).v[index];
-                earlier = vec3(settings.v[16u + ((before >> (bgra ? 16u : 0u)) & 255u)],
-                               settings.v[16u + ((before >> 8u) & 255u)],
-                               settings.v[16u + ((before >> (bgra ? 0u : 16u)) & 255u)]);
+                earlier = colour_of(before, flags, settings);
             } else if ((flags & 4u) != 0u) {
                 FloatBuf previous = FloatBuf(pc.d);
                 earlier = vec3(previous.v[3u * pixel], previous.v[3u * pixel + 1u], previous.v[3u * pixel + 2u]);
@@ -282,8 +317,13 @@ void main() {
     }
     float intensity = settings.v[0];
     float blend = temporal || intensity > 1.0 ? intensity : unit(intensity);
+    /* The interface mask: the control mask's red, 0 here, scales the blend, as nr_frame.compose
+     * and the native temporal pass do; the game's word goes back below. */
+    bool held = (flags & 16384u) != 0u && mask_holds(frame_width, frame_height, left + x, top + y);
+    if (held) blend = 0.0;
+    bool ten = (flags & 8192u) != 0u;
     FloatBuf composition = FloatBuf(pc.g);
-    uint packed = raw & 0xff000000u;
+    uint packed = raw & (ten ? 0xc0000000u : 0xff000000u);
     for (uint c = 0u; c < 3u; ++c) {
         precise float v = unit(rgb[c] + blend * (predicted[c] - rgb[c]));
         if ((flags & 4096u) != 0u) {
@@ -291,8 +331,12 @@ void main() {
             composition.v[3u * pixel + c] = moved;
         } else if ((flags & 32u) != 0u) composition.v[3u * pixel + c] = v;
         float safe = isnan(v) ? 0.0 : unit(v);
+        if (ten) {
+            packed |= ten_bits(safe) << (c * 10u);
+            continue;
+        }
         uint byte_value = uint(safe * 255.0 + 0.5);
         packed |= byte_value << ((bgra ? 2u - c : c) * 8u);
     }
-    output_pixels.v[index] = packed;
+    output_pixels.v[index] = held ? raw : packed;
 }

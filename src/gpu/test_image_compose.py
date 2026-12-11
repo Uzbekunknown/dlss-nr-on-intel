@@ -159,12 +159,14 @@ class HostChecks(unittest.TestCase):
 
     def test_fallback_and_geometry(self):
         self.assertIsNone(G.fallback_reason(vk_format=37))
-        self.assertIn("SDR", G.fallback_reason(vk_format=64))
+        self.assertIsNone(G.fallback_reason(vk_format=64))      # A2B10G10R10 since 2026-12-12
+        self.assertIn("A2B10G10R10", G.fallback_reason(vk_format=97))
         # Detail and colour strength are composed here since 2026-11-21; only a strength that is
         # not a number is still a reason.
         self.assertIsNone(G.fallback_reason(vk_format=44, detail_strength=.7, colour_strength=1.3))
         self.assertIn("finite", G.fallback_reason(vk_format=44, detail_strength=float("nan")))
-        self.assertIn("masks", G.fallback_reason(vk_format=44, interface=True))
+        # and the interface mask, held and restored here (MASK)
+        self.assertIsNone(G.fallback_reason(vk_format=44, interface=True))
         with mock.patch.object(xmxres, "ImagePipeline"):
             with self.assertRaises(ValueError):
                 G.GPUImageComposer(FakeRuntime(), frame_size=(12, 17), head_size=(13, 17), vk_format=37)

@@ -159,13 +159,16 @@ def check_frame_lines(texe: pathlib.Path) -> None:
         "vulkan": python_line(1280, 720, 64, 1.0, "gpu-shared", **vulkan),
         "fenced": python_line(1280, 720, 64, 1.0, "gpu-shared-fence", **vulkan),
         "host": python_line(1280, 720, 64, 1.0, "gpu-image-host", **vulkan),
+        # A host frame's interface mask, held count and active area as the GPU path gives them.
+        "masked": python_line(1280, 720, 64, 1.0, "gpu-image-host", interface=(57600, 921600), **vulkan),
     }
     for name, line in want.items():
         assert got.get(name) == line, f"{name}:\n  C:      {got.get(name)!r}\n  Python: {line!r}"
     head, middle = nr_daemon.gpu_line(1920, 1080, 37, Live(0.4), d3d12, "gpu-shared-d3d12")
     assert (got["head"], got["middle"]) == (head, middle), (got["head"], got["middle"], head, middle)
 
-    order = ["d3d12", "steady", "shrunk", "vulkan", "fenced", "host"]
+    assert "  interface 6% left alone  cut " in got["masked"], got["masked"]
+    order = ["d3d12", "steady", "shrunk", "vulkan", "fenced", "host", "masked"]
     state = windows_wizard_core._new_log_state()
     for name in order:
         windows_wizard_core._parse_log_line(state, got[name])
@@ -573,6 +576,163 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
           f"motion, with the same bytes (network {preset}, 1280x720 at render scale 0.4)")
 
 
+def _ten_bit_frame(width: int, height: int, index: int) -> bytes:
+    """An A2B10G10R10 frame, red in the low ten bits: gradients that drift with `index`, the two
+    alpha bits at random, and 40 rows of letterbox above (red up to 8, dark: 8/1023 <= 2/255) and
+    below (3, 5 and 8)."""
+    import numpy as np
+    rng = np.random.default_rng(100 + index)
+    yy, xx = np.mgrid[:height, :width]
+    red = (xx * 1.5 + index * 7) % 1024
+    green = (yy * 2.5 + xx) % 1024
+    blue = (xx + yy * 3 + index * 11) % 1024
+    pixels = (red.astype(np.uint32) | (green.astype(np.uint32) << 10) | (blue.astype(np.uint32) << 20)
+              | (rng.integers(0, 4, (height, width)).astype(np.uint32) << 30))
+    pixels[:40] = rng.integers(0, 9, (40, width)).astype(np.uint32)
+    pixels[-40:] = 3 | (5 << 10) | (8 << 20)
+    return pixels.astype(np.uint32).tobytes()
+
+
+def _interface_mask(width: int, height: int, index: int, cover: bool = False) -> bytes:
+    """The layer's interface mask, a byte a pixel: two bars that hold (one marked 200), with a
+    hole, over a speckle of 30 % that a 7x7 majority does not hold; `cover`, nearly the whole
+    frame, which the daemons drop as the scene standing still."""
+    import numpy as np
+    rng = np.random.default_rng(7 + index)
+    mask = np.zeros((height, width), np.uint8)
+    mask[300:350, 20:260] = 255
+    mask[10:40, 500:620] = 200
+    mask[rng.random((height, width)) < 0.3] = 255
+    mask[302:304, 40:60] = 0
+    if cover:
+        mask[:, :] = 255
+        mask[::5, ::7] = 0
+    return mask.tobytes()
+
+
+def check_masks_and_ten_bits(dexe: pathlib.Path) -> None:
+    """A frame with the layer's interface mask and an A2B10G10R10 frame on the GPU image path,
+    byte for byte the Python daemon's CPU image path: the Python daemon's GPU path and the C
+    daemon, which turned masked frames down and passed ten-bit ones through until 2026-12-12.
+    Ten-bit frames with a letterbox, masked BGRA frames, a mask that covers the frame (dropped),
+    masked ten-bit frames; three settings, the strengths moved in one. The CPU path runs without
+    OpenCV, as a release's Python has it: its blur is NumPy's, which the GPU path's is."""
+    import re
+    import numpy as np
+    probe = subprocess.run([str(dexe), "--device-probe", "--root", str(ROOT)],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:
+        print("test_daemon_c.py: skipped masks and ten-bit frames (no device for the C daemon)")
+        return
+    # The CPU path is the reference where the GPU image path is held to its bytes (Mesa with its
+    # division through double, Intel's Windows driver); elsewhere the GPU path and the C daemon
+    # are held to each other alone. Asked in a process of its own, which opens the device.
+    query = ("import sys; sys.path[:0] = sys.argv[1:]; import xmxres; "
+             "print('exact', int(xmxres.image_path_exact()))")
+    asked = subprocess.run([sys.executable, "-c", query, str(ROOT / "src" / "gpu"), str(ROOT / "src" / "ref")],
+                           capture_output=True, text=True)
+    exact = asked.returncode == 0 and "exact 1" in asked.stdout
+    preset = "B" if (ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors").is_file() else "A"
+    width, height = 640, 360
+    sequence = [(nr_daemon.MAGIC, 64, _ten_bit_frame(width, height, i), b"") for i in range(4)]
+    sequence += [(nr_daemon.MAGIC_MASKED, 44, _frame_bytes(width, height, i),
+                  _interface_mask(width, height, i)) for i in range(3)]
+    sequence += [(nr_daemon.MAGIC_MASKED, 44, _frame_bytes(width, height, 3),
+                  _interface_mask(width, height, 3, cover=True))]
+    sequence += [(nr_daemon.MAGIC_MASKED, 64, _ten_bit_frame(width, height, 10 + i),
+                  _interface_mask(width, height, 10 + i)) for i in range(2)]
+    without_opencv = ("import runpy, sys; sys.modules['cv2'] = None; sys.argv = sys.argv[1:]; "
+                      "runpy.run_path(sys.argv[0], run_name='__main__')")
+    daemons = (
+        ("CPU", [sys.executable, "-c", without_opencv, str(ROOT / "src" / "layer" / "nr_daemon.py")],
+         {"NR_GPU_IMAGE": "0"}),
+        ("GPU", [sys.executable, str(ROOT / "src" / "layer" / "nr_daemon.py")], {"NR_GPU_IMAGE": "1"}),
+        ("C", [str(dexe)], {}),
+    )
+    if not exact:
+        daemons = daemons[1:]
+    reference_name = daemons[0][0]
+    left_alone = re.compile(r"  interface (\d+)% left alone")
+    for settings_text in ('{"profile": "natural", "render_scale": 0.5}',
+                          '{"profile": "natural", "render_scale": 0.5, "detail_strength": 0.6, '
+                          '"colour_strength": 1.4, "intensity": 1.3}',
+                          '{"profile": "cinematic", "render_scale": 1.0, "temporal": 0.0, "intensity": 0.7}'):
+        answers, logs = {}, {}
+        with tempfile.TemporaryDirectory(prefix="nr_daemon_masks_") as tmp_s:
+            tmp = pathlib.Path(tmp_s)
+            settings = tmp / "nr_settings.json"
+            settings.write_text(settings_text, encoding="utf-8")
+            for name, command, extra in daemons:
+                env = dict(os.environ, **extra)
+                for drop in ("NR_GPU_ONLY", "NR_LAYER_SPAWNED", "NR_PRESET"):
+                    env.pop(drop, None)
+                endpoint = make_endpoint(tmp, f"masks-{name.lower()}")
+                proc = subprocess.Popen(
+                    command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
+                               "--preset", preset],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                got = []
+                try:
+                    # and the first frame again, not compared: each daemon prints a frame's line
+                    # after its answer, so by this one's answer every line before it is out
+                    for magic, vk_format, payload, extra_bytes in sequence + sequence[:1]:
+                        conn = connect_endpoint(endpoint, timeout=120.0, proc=proc)
+                        try:
+                            send_all(conn, struct.pack("<4I", magic, width, height, vk_format)
+                                     + payload + extra_bytes)
+                            got.append(recv_exact(conn, len(payload)))
+                            assert len(recv_exact(conn, 8)) == 8, f"{name}: missing trailer"
+                        finally:
+                            conn.close()
+                finally:
+                    logs[name] = stop_proc(proc)
+                answers[name] = got[:len(sequence)]
+                log = logs[name]
+                assert "rejected" not in log and "failed" not in log, f"{name} daemon:\n{log}"
+                frame_lines = [line for line in log.splitlines()
+                               if re.match(r"\d+x\d+ \S+ in [0-9.]+s", line)]
+                assert len(frame_lines) >= len(sequence), f"{name} daemon:\n{log}"
+                frame_lines = frame_lines[:len(sequence)]
+                on_gpu = sum("transport=gpu-image-host" in line for line in frame_lines)
+                assert on_gpu == (0 if name == "CPU" else len(sequence)), f"{name} daemon:\n{log}"
+                assert "GPU image fallback" not in log, f"{name} daemon:\n{log}"
+                assert log.count("mask dropped") == 1, f"{name} daemon:\n{log}"
+                logs[name] = [left_alone.findall(line) for line in frame_lines]
+        assert all(logs[name] == logs[reference_name] for name in logs), logs
+        assert [bool(m) for m in logs[reference_name]] == [False] * 4 + [True] * 3 + [False] + [True] * 2, logs
+        for index, (magic, vk_format, payload, _) in enumerate(sequence):
+            reference = answers[reference_name][index]
+            assert reference != payload, f"frame {index} came back unchanged"
+            for name in answers:
+                if name == reference_name:
+                    continue
+                if answers[name][index] != reference:
+                    a = np.frombuffer(answers[name][index], np.uint8).astype(np.int16)
+                    b = np.frombuffer(reference, np.uint8).astype(np.int16)
+                    raise AssertionError(
+                        f"{settings_text}: frame {index} (format {vk_format}, "
+                        f"{'masked' if magic == nr_daemon.MAGIC_MASKED else 'unmasked'}): the "
+                        f"{name} answer is not the {reference_name} path's: {int((a != b).sum())} bytes differ, "
+                        f"{int(np.abs(a - b).max())} at most")
+            words = np.frombuffer(reference, np.uint32).reshape(height, width)
+            given = np.frombuffer(payload, np.uint32).reshape(height, width)
+            if vk_format == 64:
+                # the letterbox comes back as it went
+                assert (words[:40] == given[:40]).all() and (words[-40:] == given[-40:]).all()
+            if magic == nr_daemon.MAGIC_MASKED and index != 7:
+                # the bars the mask holds, where each pixel's whole window is marked, come back as
+                # the game drew them (the one marked 200 lies in a ten-bit frame's letterbox), the
+                # scene under the speckle does not
+                assert (words[303:347, 100:250] == given[303:347, 100:250]).all(), f"frame {index}"
+                assert (words[13:37, 503:617] == given[13:37, 503:617]).all(), f"frame {index}"
+                assert (words[100:200, 100:300] != given[100:200, 100:300]).any(), f"frame {index}"
+    held_to = ("the Python daemon's and the C daemon's the CPU path's bytes" if exact else
+               "the C daemon's the Python daemon's bytes (this device's GPU image path is not held "
+               "to the CPU path's: xmxres.image_path_exact)")
+    print(f"test_daemon_c.py: OK masked and ten-bit frames on the GPU image path: {held_to} "
+          f"({len(sequence)} frames, three settings, network {preset})")
+
+
 def main() -> int:
     texe = test_exe()
     dexe = daemon_exe()
@@ -589,6 +749,7 @@ def main() -> int:
             if probe.returncode == 0:
                 check_device_probe_lines(dexe)
             check_same_bytes(dexe)
+            check_masks_and_ten_bits(dexe)
     return 0
 
 
