@@ -164,21 +164,24 @@ under that date. A closed item is deleted; its entry keeps the story.
   Left: a pipe connection kept across frames (0.15 ms a frame), which needs a daemon serving
   several connections at once (archive, 11-26); the daemon's start-up and capture in C, so that a
   release needs no Python.
-- The C daemon (`daemon-c2`, below, 12-11): its answers are not the Python daemon's bytes (its noise,
-  gate table and gaussian from the C library; 0.33 levels on average). One deterministic implementation
-  for both would make them so and move the reference heads: not decided. Why `xmx_serve` driven
-  from it costs Mortal Kombat 11 about 5 frames a second is not found; it is off there by default.
+- The C daemon (`daemon-c2`, below, 12-11): its answers are the Python daemon's bytes since 12-11,
+  the noise, the gate table and the Gaussian from one header in both (below, 12-11, later). Left:
+  why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a second (off there by
+  default; what to look at, below, 12-11, later); a frame with an interface mask and a 10-bit
+  host frame, which Python takes down its CPU image path and the C daemon has not; a release that
+  ships it. After it, NR as an OptiScaler plugin, the owner's direction (12-11).
 - Judgements in a game, pending since September: whether render scale 0.9 still looks better than
   1.0 for screenshots (archive, 09-27), and whether Mortal Kombat 1 fits at render scale 1.0 now
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
 
 **Linux**
-- The Linux release, out since 0.0.8.1 (below, 12-11): not yet run on another distribution, on a
-  B580 or A-series card under Mesa, or with a DirectX 12 game through VKD3D-Proton (Cyberpunk 2077
-  waits on a Steam Cloud save from another device, below, 12-11).
-- `nr-run` starts the daemon with Steam's environment, `LD_PRELOAD` included: Steam's 64-bit
-  overlay loads into the daemon, and the 32-bit one writes two `ld.so` errors at the top of each
-  session's log. Frames are not affected (below, 12-11).
+- The Linux release, out since 0.0.8.1 (below, 12-11): not yet run on another distribution, or on
+  a B580 or A-series card under Mesa.
+- Cyberpunk 2077 (DirectX 12 through VKD3D-Proton) hangs the GPU here 7-12 s after its first
+  frame, with NR, with NR off and without NR's layer at all: the kernel resets the game's own
+  render context. NR answered its 1920x1080 frames until then (below, 12-11, later). An hour of
+  play without NR ended the same way that afternoon. Not NR's; a Mesa or Proton update may change
+  it, and another DirectX 12 game through VKD3D-Proton is the open test.
 - Dead or Alive 5 hangs before its first frame with NR's layer while Proton's esync and fsync are
   on, NR on or off; it starts with them off, and without the layer with them on. DOOM and NEEDY
   GIRL OVERDOSE, 64-bit, run with them on. Cause not found (below, 12-07).
@@ -263,6 +266,8 @@ under that date. A closed item is deleted; its entry keeps the story.
   `compare.py`) go into the repository: later.
 
 **Planned, not started** (do not start unasked)
+- NR as an OptiScaler plugin, once the daemon is C: the owner's direction (12-11). NR's DLL already
+  sits in OptiScaler v10's custom-upscaler folder (#53); a C daemon needs no Python beside it.
 - A FAQ in the README.
 - INT8 on the bottleneck: the exact kernel (`gemm_staged_int8.comp`) is on `improve-int8`, out of
   the main line since 12-01 (archive, 09-26, 11-11 and 12-01, `one-build`). #54 measured an int8 kernel at
@@ -292,6 +297,82 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The two daemons the same bytes; the C daemon in games from Steam on Linux; its trailer, its start-up check, its motion frames; nr-run's LD_PRELOAD (2026-12-11, later, Linux, branch `newnr`)
+
+At the owner's word: the same bytes for both daemons, the C daemon in games here (Cyberpunk 2077
+among them), and its problems. Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1; power-saver.
+
+- **The same bytes** (`1dc6231`). The C daemon's answers differed from the Python daemon's by
+  0.33 levels on average: its noise channels, gate table and detail Gaussian took `logf`, `expf`,
+  `cosf` and `sinf` from the C library, Python's from NumPy's float32 loops, each rounding some
+  results the other way. `src/ref/nr_detmath.h` evaluates the four in double from +, -, * and /
+  alone, in one order, fdlibm's constants by their bits, and rounds to float once; the C daemon
+  (`nr_image_c.c`) and libnr_image (`nr_image.c`, the Python daemon) compile it, and
+  `nr_detmath.py` does the same operations in NumPy where the library is not built.
+  - Held: the library against `nr_detmath.py` (`test_native_image.py`); `test_image_c.py`'s
+    tables, prep, composition and pipeline exact with nothing standing in; `test_daemon_c.py`'s
+    new check, both daemons answering eight 1280x720 frames (B at 0.4, two with motion) with the
+    same bytes. With the old noise in the Python daemon it finds 0.48 levels on average; with the
+    Python daemon on NumPy alone it passes.
+  - The float results are glibc's doubles rounded to float on every input: all 2^24 uniforms
+    (log), all 2^24 angles (sin, cos), every finite half logit (exp). The noise at 1152x1920
+    takes 27 ms in the library, 0.5 s in NumPy.
+  - What moved: 0.003 % of the noise's halves by one unit, 5966 of 63488 gate entries and the
+    Gaussian's 25 taps by up to 3 float ulps. **New heads** (`frame_replay.py`, each run's three
+    modes the same): B 576x1024 `d630e554`/`0dbef89c`, 320x512 `40ae4565`/`33f4c115`, 1152x1920
+    `31f53c6a`/`a4f6cca9`; A 320x512 `aa70d00a`/`8616b418`, 576x1024 `502d6fa8`/`559ee722`.
+- **The C daemon in games, from Steam**: the checkout's `dist-tools/nr-run`, which starts it on
+  `NR_DAEMON_NATIVE=1` (`63f7586`), as each game's launch option; network B at render scale 0.4.
+  - Dead or Alive 5 LR (DirectX 9, 32-bit): 3664 frames, none turned down (after the trailer fix,
+    below); 448x320 15 ms a frame (GPU 12), 512x320 16 (13), where the Python daemon's 0.0.8.1
+    run that morning had 16 (12) and 18 (14): the GPU's time the same, the round trip 1-2 ms
+    shorter (not the same scenes). `nr-toggle` off, 0 frames; on, 213 in 4 s; `nr-ctl set scale`
+    taken at once.
+  - DOOM (Vulkan): 2402 frames, none turned down, 384x320 14 ms (GPU 11) against 15 (12).
+  - Cyberpunk 2077 (DirectX 12 through VKD3D-Proton, 1920x1080, a 768x448 field): 99 to 144
+    frames a run through NR, 33-38 ms (GPU 27-30), then the kernel reset the game's own render
+    context ("Engine reset ... rcs", "Timedout job ... in GameThread") and the game reported its
+    device removed (0x887a0005). The same with NR's work on Intel's compute engine
+    (`XMX_QUEUE_FAMILY=compute`), with NR off (no frame to the daemon) and without the layer (nr-run
+    starting the game as it is); the afternoon's session without NR ended so after an hour. At the
+    hang the game held 3.2 GiB of GPU memory, the daemon 0.7 (fdinfo; TTM's limit 7.6 GiB). Cloud
+    sync passed with no dialog: the save from the other device had been settled.
+- **Fixed in the C daemon** (`f43e244`):
+  - Linux's layer reads a host frame's pixels and closes without the trailer. The C daemon wrote
+    both together and took the closed pipe for a failed frame: 71 of about 2800 Dead or Alive 5
+    frames read "frame rejected/failed ... failed writing legacy GPU reply", the game having them.
+    The trailer goes on its own and a decline is said once, in Python's words (`send_trailer`).
+  - Its start-up check printed nothing on a pass and checked other things than Python's: the
+    bit-twiddled half rounding and never packHalf2x16, which Mesa's `half_round` uses; the matrix
+    shape within 1e-2; and a device without the shape refused, where Python tries it (Arc A-series
+    on Windows). Now Python's checks and lines (`test_daemon_c.py` compares them); on Windows the
+    probe writes into the daemon's own output (`STARTF_USESTDHANDLES`), not run there.
+  - A host frame with motion was turned down; Python's GPU image path answers from the colour, and
+    the C daemon now reads past the motion the same way. A frame with an interface mask is still
+    turned down (Python's CPU path), and a 10-bit host frame passed through unchanged: `docs/DEVS.md`.
+- **nr-run** leaves Steam's `LD_PRELOAD` to the game: `env -u` in `63f7586` kept it out of the daemon,
+  but setsid and env, started with it, still wrote the two `ld.so` lines; the shell unsets it
+  before setsid now (`c14bfa1`), and Cyberpunk's sessions had none. `test_release` fails on an
+  `ld.so` line in the log. The open item is closed.
+- **`xmx_serve` from the C daemon**, read against Python's: no thread polls beside it (the game's
+  watcher waits on its handle), neither daemon sets a priority or a timer, and
+  `nr_img_pipe_serve_table` builds what `serve_table` does. Not found. To look at on Windows:
+  `NR_SERVE_C_TRACE=1` in Mortal Kombat 11 for both daemons, how often each leaves `xmx_serve`
+  and comes back, since each return re-arms the table (`fg_get_or_capture`).
+- **Checked:** `make` with no warning; `make test` 80 of 80; `XMX_STAGING=1 make test-gpu` 46 of
+  46, seven suites saying `staging=True`; CTest 79 of 79; GitHub's run of `1dc6231` (gcc 13.3,
+  MSVC) green. Steam's three launch options back as the backup has them, line for line: a first
+  restore that parsed the value wrote two of them wrong, and they were put back verbatim before
+  any game started.
+- **Not run:** Windows: the new heads on Intel's driver, the C daemon's probe there, `xmx_serve`.
+
+**Next on Linux:** whether the C daemon gets a CPU image path (masks, 10-bit host frames), at the
+owner's word; another DirectX 12 game through VKD3D-Proton. **Next on Windows:** `build_win.bat`
+and `build_xess.bat`; `frame_replay.py` at the five fields, expecting the heads above;
+`test_image_c.py`, `test_daemon_c.py` (the two daemons' bytes and the probe's lines over named
+pipes, the probe's output in the log); then Mortal Kombat 11's `xmx_serve` with
+`NR_SERVE_C_TRACE=1`, both daemons.
 
 ## 0.0.8.1 published, for Windows and, for the first time, Linux (2026-12-11, Linux, branch `newnr`)
 
