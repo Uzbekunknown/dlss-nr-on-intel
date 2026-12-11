@@ -165,11 +165,11 @@ under that date. A closed item is deleted; its entry keeps the story.
   several connections at once (archive, 11-26); the daemon's start-up and capture in C, so that a
   release needs no Python.
 - The C daemon (`daemon-c2`, below, 12-11): its answers are the Python daemon's bytes since 12-11,
-  the noise, the gate table and the Gaussian from one header in both (below, 12-11, later). Left:
-  why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a second (off there by
-  default; what to look at, below, 12-11, later); a frame with an interface mask and a 10-bit
-  host frame, which Python takes down its CPU image path and the C daemon has not; a release that
-  ships it. After it, NR as an OptiScaler plugin, the owner's direction (12-11).
+  the noise, the gate table and the Gaussian from one header in both (below, 12-11, later), and
+  since 12-12 for masked and 10-bit host frames, which both daemons run on the GPU image path
+  (below, 12-12). Left: why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a
+  second (off there by default; what to look at, below, 12-11, later); a release that ships it.
+  After it, NR as an OptiScaler plugin, the owner's direction (12-11).
 - Judgements in a game, pending since September: whether render scale 0.9 still looks better than
   1.0 for screenshots (archive, 09-27), and whether Mortal Kombat 1 fits at render scale 1.0 now
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
@@ -297,6 +297,83 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Masked and ten-bit host frames on the GPU image path, in both daemons; the C daemon without a CPU path (2026-12-12, Linux, branch `newnr`)
+
+At the owner's word (12-11): no CPU image path in C; a frame with the layer's interface mask and a
+10-bit frame computed on the GPU. Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1.
+
+- **Before:** a masked host frame (`NR_LAYER_UI_MASK=1`) and an A2B10G10R10 one went down the
+  Python daemon's CPU image path (`fallback_reason`); the C daemon turned the first down and passed
+  the second through unchanged.
+- **Now on the GPU image path, the same shaders in both daemons** (`fed6868`):
+  - `image_mask.glsl`: a pixel is held as `solid_regions` holds it, three quarters of its 7x7
+    window marked above 127 and the frame's edge unmarked (`4 * marked >= 147`).
+    `image_stats.comp`'s mode 6 counts the held pixels inside the active region, and
+    `image_compose.comp` (MASK) compares the count with the most a mask may hold
+    (`interface_limit`: the CPU's `held.mean() > MASK_COVERAGE_LIMIT`, in double), so the drop is
+    decided on the device, with no readback between the passes. A held pixel blends nothing in
+    (the control mask's red 0) and gets the game's word back, in the composition and in the
+    detail pass after it, as the CPU path restores the request's bytes after `compose_detail`.
+    The count is read after the frame: "interface N% left alone" in the frame line, "mask
+    dropped" in Python's words, in both daemons.
+  - A2B10G10R10 (TEN): decoded as `nr_daemon.decode` without a division (`decoded_ten`: the ten
+    bits repeated are the significand; all 1024 values NumPy's float32 division), written as
+    `encode` (x * 1023 + 0.5, truncated, at most 1023), the two alpha bits kept. The bar scans
+    take a ten-bit line for dark at 8 or less (8/1023 <= 2/255 < 9/1023) and put it on the bytes'
+    scale, so the letterbox's readers stay as they were.
+  - The C daemon reads the mask after the colour and hands it to its pipeline (`ui_mask`:
+    `interface` is a macro in Windows' COM headers).
+- **The shared GPU transport keeps to 8-bit RGBA and BGRA** in both daemons: the layer's bridge
+  refuses A2B10G10R10 (`nr_gpu_bridge_configure`), and a mask sends every frame the host way
+  (`process_frame_gpu`), so a ten-bit swapchain and a masked frame come as host frames. A bridge
+  for ten bits would be a change to the layer; not made.
+- **The same bytes:** ten 640x360 frames (four ten-bit with a letterbox, three masked BGRA, a
+  mask over 98 % that is dropped, two masked ten-bit), network B, three settings (natural at 0.5;
+  detail 0.6, colour 1.4 and intensity 1.3; cinematic at 1.0 with no history and intensity 0.7):
+  the Python daemon's CPU path, its GPU path and the C daemon give the same bytes, the same
+  "interface N% left alone" and one "mask dropped" each.
+  - The CPU path ran without OpenCV, as a release's Python has it. With OpenCV installed (Arch's,
+    here) its blur is `cv2.sepFilter2D`, a level off NumPy's at a few pixels where a strength is
+    moved: 2-8 bytes a frame, as for 8-bit frames before. The GPU path holds NumPy's.
+- **Tests:**
+  - `test_daemon_c.py`'s `check_masks_and_ten_bits`: the three daemons at the three settings, the
+    held bars back as drawn and the letterbox as it went; where a device's image path is not held
+    to the CPU's (`xmxres.image_path_exact`), the GPU path and the C daemon to each other. Each
+    fails it: a held pixel's blend kept, the detail pass without the restore, a mask never
+    dropped, the C daemon not handing the mask on. Its frame lines: a masked host frame's against
+    `print_gpu_frame` and through setup's and Save report's parsers.
+  - `test_image_stats.py`: ten-bit bars against `Letterbox` (a channel at 8 in each bar, at 9 at
+    each edge of the picture) and the mask's count against `solid_regions` (41x73 to 192x320; a
+    7x5 frame holds nothing). Each fails with its threshold one step off.
+  - `test_image_c` (`nr_interface_limit` at its edges), `test_image_compose.py` and
+    `test_image_pipeline.py`: masks and A2B10G10R10 no longer a fallback.
+- **Cost**, from the daemons' frame lines (B at render scale 0.4, 1280x720, 24 frames after six,
+  one run each, performance profile; not a timing as section 4 asks), the median in ms:
+
+  | | Python, CPU path | Python, GPU path | C daemon |
+  | --- | --- | --- | --- |
+  | BGRA8 | 20 | 18 (16-19) | 16 (16-17) |
+  | BGRA8 with a mask | 50 | 20 (19-21) | 19 (17-21) |
+  | A2B10G10R10 | 40 | 19 (17-19) | 17 (16-19) |
+  | A2B10G10R10 with a mask | 60 (60-70) | 20 (19-22) | 19.5 (18-21) |
+
+  The CPU path's lines give hundredths of a second. On the GPU path a mask costs about 2 ms of a
+  frame, ten bits about 1, where the CPU path took 30 and 20 more.
+
+- **Checked:** `make` with no warning; `make test` 80 of 80; `XMX_STAGING=1 make test-gpu` 46 of
+  46, seven suites saying `staging=True`; CTest 79 of 79; publish_check, claims_check,
+  build_check, knob_doc, `git diff --check`; GitHub's run 48863263665 of `fed6868` on `ci`: Linux
+  (gcc 13.3) and Windows (MSVC) built with no warning and passed their CPU checks.
+- **Not run:** Windows, where Intel's driver holds the image path exact too, so the new check
+  should pass there as here; a game with `NR_LAYER_UI_MASK=1` or a ten-bit swapchain on either
+  daemon.
+
+**Next on Linux:** a game with `NR_LAYER_UI_MASK=1` on the C daemon (`notes/phase42` and
+`phase43` measured the mask on a live HUD); the layer's GPU bridge for A2B10G10R10, at the owner's
+word. **Next on Windows:** `build_win.bat` and `build_xess.bat` with no warning; `test_daemon_c.py`,
+`test_image_stats.py`, `test_image_compose.py`, `test_image_c.py` and `test_image_pipeline.py
+--full-model` on Intel's driver.
 
 ## The two daemons the same bytes; the C daemon in games from Steam on Linux; its trailer, its start-up check, its motion frames; nr-run's LD_PRELOAD (2026-12-11, later, Linux, branch `newnr`)
 
