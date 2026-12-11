@@ -387,6 +387,16 @@ three commits rebased onto `xess-exposure` without a conflict; the fixes on top.
   the copy to the answer without `xmx_serve`, against Python's 27 with 189 of them through it;
   with `xmx_serve` (before it went off here) 196 of them through it, 26 ms against 28, and 29
   against 31 without `shrink`.
+- **GitHub's first run of the branch** (48709339078) failed on both systems; both are fixed:
+  - gcc 13.3 warned where `snprintf` copied a path from a larger buffer (`-Wformat-truncation`:
+    the daemon's work folder, the settings' profile, the layer's path to `nr_daemon`, the default
+    socket and settings paths, a missing weights file's message), and of `run_serve_c_loop`
+    declared on Linux, where only Windows defines it;
+  - `test_weights_c`, `test_net_c` and `test_image_c` did not start on its Windows machine
+    (0xC0000135): they link libxmx, which imports `vulkan-1.dll`, and that machine has no Vulkan
+    loader. MSVC delay-loads libxmx for the three, and their host checks call nothing in it
+    (`nr_rt_graph_key_with` gives the graph's key with the device's part given): they pass with
+    `libxmx.dll` taken away. A fixture that links libxmx and runs as a cpu check needs the same.
 - **Not the same bytes.** Every answer differs from Python's: 0.33 levels on average, 11 at most, 31 %
   of the values. The network is the same bits (`test_net_c`); the C pipeline makes its noise
   channels (Box-Muller with `logf`, `sqrtf`, `cosf`, `sinf`), its gate table (`expf`) and its gaussian
@@ -395,7 +405,7 @@ three commits rebased onto `xess-exposure` without a conflict; the fixes on top.
   tolerances), which the network carries to a level or more. The same bytes would need one
   implementation for both, for instance those three in plain C arithmetic in `libnr_image`, which
   Python would call too; that moves the reference heads, so it is the maintainers' call.
-- **Not run:** Linux (gcc `-Wall -Wextra`, `make test`); CPU frames with a UI mask or motion, which the
+- **Not run:** Linux itself (`make` with its gcc 16, `make test`); CPU frames with a UI mask or motion, which the
   C daemon still turns down; a desktop card; the cause of `xmx_serve`'s cost from this daemon.
 
 **Next on Linux:** `make` with no warning, `make test` (`test_daemon_c.py`'s host checks). **Next on

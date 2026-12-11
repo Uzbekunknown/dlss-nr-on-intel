@@ -484,6 +484,13 @@ target_link_libraries(test_image_c PRIVATE nr_runtime_c xmx)
 add_dependencies(test_image_c xmx shaders)
 if(MSVC)
   set_target_properties(test_image_c PROPERTIES C_STANDARD 11)
+  # These three run their host checks with no arguments (run_tests.py's cpu kind), and those call
+  # nothing in libxmx: loaded at its first call, it is not needed there, so a machine with no
+  # Vulkan loader (GitHub's) runs them too.
+  foreach(t test_weights_c test_net_c test_image_c)
+    target_link_options(${t} PRIVATE "/DELAYLOAD:$<TARGET_FILE_NAME:xmx>")
+    target_link_libraries(${t} PRIVATE delayimp)
+  endforeach()
 endif()
 nr_fixture(test_daemon_c src/layer/test_daemon_c.c)
 target_include_directories(test_daemon_c PRIVATE "${PROJECT_SOURCE_DIR}/src/layer" "${PROJECT_SOURCE_DIR}/src/gpu")

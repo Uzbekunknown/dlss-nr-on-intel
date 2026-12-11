@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+/* src into dst[cap], cut short where it does not fit, as snprintf's "%s" cuts it: for copies
+ * between buffers whose sizes gcc sees, where snprintf would warn of the cut. */
+void nr_copy_cut(char *dst, size_t cap, const char *src);
+
 /* Pure crypto / endpoint key helpers matching src/layer/nr_daemon_owner.py */
 void nr_sha256_hex(const uint8_t *data, size_t len, char out_hex[65]);
 int nr_endpoint_normalize(const char *endpoint, char *out, size_t cap);

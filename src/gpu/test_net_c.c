@@ -51,17 +51,19 @@ static int run_host_tests(void)
 
 	struct nr_rt rt;
 	memset(&rt, 0, sizeof rt);
-	snprintf(rt.work_dir, sizeof rt.work_dir, "D:/NRonWindows/dlss-nr/work");
+	snprintf(rt.work_dir, sizeof rt.work_dir, "C:/dlss-nr/work");
 	char path[512];
 	assert(nr_rt_spv_path(&rt, NULL, "resident.spv", path, sizeof path) == 0);
-	assert(strcmp(path, "D:/NRonWindows/dlss-nr/work/resident.spv") == 0);
+	assert(strcmp(path, "C:/dlss-nr/work/resident.spv") == 0);
 
+	/* The device's part given: these checks call nothing in libxmx (CMakeLists.txt delay-loads it
+	 * on Windows, for a machine with no Vulkan loader). */
 	rt.compact_head = 1;
-	uint64_t k1 = nr_rt_graph_key(&rt);
-	uint64_t s1 = nr_rt_scratch_key(&rt);
+	uint64_t k1 = nr_rt_graph_key_with(&rt, 0);
+	uint64_t s1 = nr_rt_scratch_key_with(&rt, 0);
 	rt.batch_ffn = 1;
-	uint64_t k2 = nr_rt_graph_key(&rt);
-	uint64_t s2 = nr_rt_scratch_key(&rt);
+	uint64_t k2 = nr_rt_graph_key_with(&rt, 0);
+	uint64_t s2 = nr_rt_scratch_key_with(&rt, 0);
 	assert(k1 != k2);
 	assert(s1 == s2);
 

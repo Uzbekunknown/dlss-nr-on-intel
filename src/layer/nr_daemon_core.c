@@ -33,6 +33,15 @@ static void set_err(char *err, size_t cap, const char *fmt, ...)
 	va_end(ap);
 }
 
+void nr_copy_cut(char *dst, size_t cap, const char *src)
+{
+	if (!dst || cap == 0) return;
+	size_t n = src ? strlen(src) : 0;
+	if (n >= cap) n = cap - 1;
+	if (n) memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
 /* ============================================================================
  * SHA-256 (FIPS 180-4)
  * ========================================================================== */
@@ -494,7 +503,7 @@ int nr_parse_settings_json(const char *raw, size_t len,
 				if (parse_json_string(&p, end, val, sizeof(val)) != 0) goto bad_json;
 				if (nr_profile_find(val)) {
 					out->has_profile = 1;
-					snprintf(out->profile, sizeof(out->profile), "%s", val);
+					nr_copy_cut(out->profile, sizeof(out->profile), val);
 				} else if (!quiet) {
 					printf("settings: no profile '%s'\n", val);
 					fflush(stdout);

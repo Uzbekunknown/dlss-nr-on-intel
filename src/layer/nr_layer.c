@@ -654,10 +654,11 @@ static void ensure_daemon(void)
 		}
 		for (int i = 0; i < 2 && !is_native; i++) {
 			if (!dirs[i]) continue;
-			char cand[1100];
-			snprintf(cand, sizeof cand, "%s/%s", dirs[i], native_name);
+			char cand[sizeof daemon_buf];
+			int n = snprintf(cand, sizeof cand, "%s/%s", dirs[i], native_name);
+			if (n < 0 || (size_t)n >= sizeof cand) continue;   /* cut short, it names another file */
 			if (access(cand, F_OK) == 0) {
-				snprintf(daemon_buf, sizeof daemon_buf, "%s", cand);
+				memcpy(daemon_buf, cand, (size_t)n + 1);
 				daemon = daemon_buf;
 				is_native = 1;
 			}

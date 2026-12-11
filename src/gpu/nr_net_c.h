@@ -124,6 +124,10 @@ int nr_rt_spv_path(const struct nr_rt *rt, const char *env_name, const char *fil
 int nr_rt_init(struct nr_rt *rt, const char *work_dir, char *err, size_t err_cap);
 uint64_t nr_rt_graph_key(const struct nr_rt *rt);
 uint64_t nr_rt_scratch_key(const struct nr_rt *rt);
+/* The same keys with the device's part (`xmx_specialization`) given, so that a check of the host's
+ * part needs no libxmx, and so no Vulkan loader. */
+uint64_t nr_rt_graph_key_with(const struct nr_rt *rt, uint64_t specialization);
+uint64_t nr_rt_scratch_key_with(const struct nr_rt *rt, uint64_t specialization);
 int nr_rt_ensure_ffn(struct nr_rt *rt, char *err, size_t err_cap);
 int nr_rt_ensure_window(struct nr_rt *rt, char *err, size_t err_cap);
 int nr_rt_ensure_window_block(struct nr_rt *rt, char *err, size_t err_cap);

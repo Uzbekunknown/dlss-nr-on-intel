@@ -169,33 +169,33 @@ static void resolve_work_dir(const char *root_arg, const char *self_exe, char *o
 	const char *root = (root_arg && *root_arg) ? root_arg : getenv("NR_ROOT");
 	if (root && *root) {
 		if (dir_has_weights(root)) {
-			snprintf(out_work, cap, "%s", root);
+			nr_copy_cut(out_work, cap, root);
 			return;
 		}
 		snprintf(cand, sizeof(cand), "%s/work", root);
 		if (dir_has_weights(cand)) {
-			snprintf(out_work, cap, "%s", cand);
+			nr_copy_cut(out_work, cap, cand);
 			return;
 		}
-		snprintf(out_work, cap, "%s", cand);
+		nr_copy_cut(out_work, cap, cand);
 		return;
 	}
 
 	if (self_exe && *self_exe) {
 		char dir1[1024], dir2[1024], dir3[1024];
 		parent_dir_copy(self_exe, dir1, sizeof(dir1));
-		if (dir_has_weights(dir1)) { snprintf(out_work, cap, "%s", dir1); return; }
+		if (dir_has_weights(dir1)) { nr_copy_cut(out_work, cap, dir1); return; }
 		snprintf(cand, sizeof(cand), "%s/work", dir1);
-		if (dir_has_weights(cand)) { snprintf(out_work, cap, "%s", cand); return; }
+		if (dir_has_weights(cand)) { nr_copy_cut(out_work, cap, cand); return; }
 
 		parent_dir_copy(dir1, dir2, sizeof(dir2));
-		if (dir_has_weights(dir2)) { snprintf(out_work, cap, "%s", dir2); return; }
+		if (dir_has_weights(dir2)) { nr_copy_cut(out_work, cap, dir2); return; }
 		snprintf(cand, sizeof(cand), "%s/work", dir2);
-		if (dir_has_weights(cand)) { snprintf(out_work, cap, "%s", cand); return; }
+		if (dir_has_weights(cand)) { nr_copy_cut(out_work, cap, cand); return; }
 
 		parent_dir_copy(dir2, dir3, sizeof(dir3));
 		snprintf(cand, sizeof(cand), "%s/work", dir3);
-		if (dir_has_weights(cand)) { snprintf(out_work, cap, "%s", cand); return; }
+		if (dir_has_weights(cand)) { nr_copy_cut(out_work, cap, cand); return; }
 	}
 	snprintf(out_work, cap, "work");
 }
@@ -874,7 +874,7 @@ static int load_model_for_preset(struct daemon_state *ds, char preset, char *err
 		return -1;
 	}
 	if (!file_exists_utf8(path)) {
-		snprintf(err, err_cap, "weights file not found: %s", path);
+		snprintf(err, err_cap, "weights file not found: %.400s", path);
 		return -1;
 	}
 	if (ds->model_loaded) {
@@ -1208,10 +1208,12 @@ static int handle_gpu_release(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	return xmx_device_lost() ? -1 : 0;
 }
 
+#ifdef _WIN32
 static int run_serve_c_loop(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
 			    const uint8_t req_bytes[144], const struct nr_live_settings *frame_live,
 			    int shrunk, struct nr_ipc_server *srv, struct nr_ipc_conn *out_handed,
 			    char *err, size_t err_cap);
+#endif
 
 /* The history goes with the session that held it (the transport's `reset_history`). */
 static void drop_history(struct daemon_state *ds)
@@ -1938,7 +1940,7 @@ static int parse_cli(int argc, char **argv, struct daemon_cfg *cfg)
 #ifdef _WIN32
 		snprintf(cfg->socket_path, sizeof(cfg->socket_path), "\\\\.\\pipe\\dlss-nr");
 #else
-		char def_dir[1024];
+		char def_dir[sizeof cfg->socket_path - sizeof "/dlss-nr.sock" + 1];
 		nr_default_dir_utf8(def_dir, sizeof(def_dir));
 		snprintf(cfg->socket_path, sizeof(cfg->socket_path), "%s/dlss-nr.sock", def_dir);
 #endif
@@ -1948,7 +1950,7 @@ static int parse_cli(int argc, char **argv, struct daemon_cfg *cfg)
 	if (env_settings && *env_settings) {
 		snprintf(cfg->settings_path, sizeof(cfg->settings_path), "%s", env_settings);
 	} else {
-		char def_dir[1024];
+		char def_dir[sizeof cfg->settings_path - sizeof "/nr_settings.json" + 1];
 		nr_default_dir_utf8(def_dir, sizeof(def_dir));
 		snprintf(cfg->settings_path, sizeof(cfg->settings_path), "%s/nr_settings.json", def_dir);
 	}

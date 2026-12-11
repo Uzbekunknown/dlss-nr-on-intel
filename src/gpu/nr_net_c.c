@@ -431,7 +431,7 @@ int nr_rt_ensure_global_attention(struct nr_rt *rt, char *err, size_t err_cap)
 	return 0;
 }
 
-uint64_t nr_rt_graph_key(const struct nr_rt *rt)
+uint64_t nr_rt_graph_key_with(const struct nr_rt *rt, uint64_t specialization)
 {
 	uint64_t k = 0;
 	k |= (uint64_t)(rt->batch_ffn ? 1 : 0) << 0;
@@ -456,13 +456,23 @@ uint64_t nr_rt_graph_key(const struct nr_rt *rt)
 	k |= (uint64_t)(rt->input_fp16 ? 1 : 0) << 19;
 	k |= (uint64_t)(rt->compact_head ? 1 : 0) << 20;
 	k |= (uint64_t)(rt->wide_window_mask & 3) << 21;
-	k |= (uint64_t)xmx_specialization() << 24;
+	k |= specialization << 24;
 	return k;
+}
+
+uint64_t nr_rt_graph_key(const struct nr_rt *rt)
+{
+	return nr_rt_graph_key_with(rt, (uint64_t)xmx_specialization());
+}
+
+uint64_t nr_rt_scratch_key_with(const struct nr_rt *rt, uint64_t specialization)
+{
+	return nr_rt_graph_key_with(rt, specialization) & ~0x7ull;
 }
 
 uint64_t nr_rt_scratch_key(const struct nr_rt *rt)
 {
-	return nr_rt_graph_key(rt) & ~0x7ull;
+	return nr_rt_scratch_key_with(rt, (uint64_t)xmx_specialization());
 }
 
 /* ---- Child-process device probe (half_probe + matrix shape probe) ---- */
