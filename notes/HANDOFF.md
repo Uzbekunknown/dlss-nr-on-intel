@@ -286,6 +286,45 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## Release 0.0.8.1 checked on Windows at `a01389d` (2026-12-11, Windows, branch `newnr`)
+
+At the maintainers' word: 0.0.8.1 is `newnr` with #59's exposure texture (below, 12-08), the C
+daemon (below, opt-in and not among a release's files), setup's output in UTF-8 (#55),
+`nr-xess.log` in Save report (#58) and the Linux release (below, 12-07). Arc 140V, Intel
+101.9150, Windows 11, on AC.
+
+- **The release commit** `a01389d`: `VERSION` 0.0.8.1; the README's tested games gain A.I.L.A, a
+  player's B580 through OptiScaler's XeSS with XeFG (#60), as the reply there promised. Farming
+  Simulator 25 (#61) waits for its player's figures at render scale 0.4. `docs/LINUX-QUICKSTART.md`
+  already names 0.0.8.1.
+- **Checks at `a01389d`**, from empty CMake folders: `build_win.bat` and `build_xess.bat` with no
+  warning; `test_nr_xess` all passed, `test_xess_panel` no failure; the replays' heads 0.0.8's,
+  each run's three modes bit-identical (B 576x1024 `edcbf478`/`acbd05d9`, 320x512
+  `df409ac4`/`b6d9870b`, A 320x512 `3e37b87c`/`29d613d2`); CTest 77 of 78 and `run_tests.py
+  --only cpu,gpu --here` 71 of 75. `test_release` fails here where it assembles a Linux payload,
+  whose `nr-toggle`, `nr-panel` and `nr-ctl` are links that Windows makes only with a privilege
+  (WinError 1314; GitHub's Windows machine has it, and passes the test); the other three are the
+  Unix-only checks. publish_check, claims_check, build_check, knob_doc, `git diff --check`.
+- **The ZIP**, `dlss-nr-windows-0.0.8.1-x64.zip` in the Windows side's release folder
+  `final-0.0.8.1`: 47 903 014 B, SHA-256
+  `281350c107ba5f8eb47216a81c911df6d1c6e109195568640c17acdc18e45844`, 1395 files, metadata 0.0.8.1
+  / `a01389d`, no weights and no NVIDIA file. Against 0.0.8's 1375 files: the twenty sources and
+  tests of the C daemon and its runtime added, nothing removed, so the Windows payload is
+  otherwise 0.0.8's, `setup.sh` and `setup.bat` in it (12-07's Next on Windows). Checked as a
+  player gets it (`rel007-zipcheck.ps1`): both networks out of the 310.9.16 DLL, 627 frames on
+  the stand-in with none refused, the speed test, Save report (21 checks, none failing), Remove NR
+  leaving the stand-in's folder as before, and the window's self-test (117 controls, 266 keys).
+- **Not run:** a game with this ZIP; a game whose XeSS hands its exposure in a texture (#59's
+  player has one).
+
+**Next on Linux:** at `a01389d`, `make` with no warning, `make test`, `XMX_STAGING=1 make test-gpu`
+and CTest (`CMakeLists.txt` changed with the C daemon); the archive from `a01389d` (`tools/deploy.sh
+--release` and `tar`); then 0.0.8.1 published at the owner's word: the lightweight tag at
+`a01389d`, the Windows ZIP above and the Linux archive, the notes from the Windows side's
+`work\pr-replies\release-notes-0.0.8.1.md` with the archive's SHA-256 beside the ZIP's, and
+`master` and `alchemist` fast-forwarded to `newnr`. **Next on Windows:** once it is published, the
+owner's checkout to `newnr`.
+
 ## The daemon in C through a game's frames: Python's frame lines, shrunk frames at scale 1, a D3D12 client's fence always moved on, the knobs' own defaults, the steady frames its own; started only when asked (2026-12-11, Windows, branch `daemon-c2`)
 
 At the maintainers' word, the C daemon (`daemon-c`, three commits of 12-04 and 12-05) taken to where
