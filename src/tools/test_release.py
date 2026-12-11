@@ -590,9 +590,11 @@ class ReleaseTests(unittest.TestCase):
         # The env file's network; its NR_PYTHON lost to the one the game was started with.
         self.assertEqual(argv[argv.index("--preset") + 1], "B")
         self.assertEqual(daemon["NR_LAYER_LOG"], str(target / "work/nr_daemon.log"))
-        # Steam's overlay is the game's, not the daemon's.
+        # Steam's overlay is the game's, not the daemon's, and no program on the way to the
+        # daemon loads it either: each would write an ld.so error into the daemon's log.
         self.assertIsNone(daemon["LD_PRELOAD"])
         self.assertEqual(game["LD_PRELOAD"], "/steam/overlay.so")
+        self.assertNotIn("ld.so", (target / "work/nr_daemon.log").read_text())
         # The daemon this started ended with the game.
         deadline = time.monotonic() + 5
         while Path(f"/proc/{daemon['pid']}").exists() and time.monotonic() < deadline:
