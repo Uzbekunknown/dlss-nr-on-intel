@@ -476,7 +476,7 @@ class ReleaseTests(unittest.TestCase):
             "    Path(os.environ['NR_TEST_REPORT'] + '.weights').write_text(json.dumps(args))\n"
             "    sys.exit(0)\n"
             "if args and args[0].endswith('nr_daemon.py'):\n"
-            "    keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG')\n"
+            "    keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD')\n"
             "    Path(os.environ['NR_TEST_REPORT'] + '.daemon').write_text(json.dumps(\n"
             "        {'argv': args, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
             "    time.sleep(60); sys.exit(0)\n"
@@ -545,7 +545,7 @@ class ReleaseTests(unittest.TestCase):
             "        and not os.path.exists(os.environ['NR_TEST_REPORT'] + '.daemon'):\n"
             "    time.sleep(0.05)\n"
             "keys = ('VK_LAYER_PATH', 'VK_INSTANCE_LAYERS', 'ENABLE_NR_LAYER', 'NR_LAYER_LIVE',\n"
-            "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT')\n"
+            "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT', 'LD_PRELOAD')\n"
             "open(os.environ['NR_TEST_REPORT'] + '.game', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv[1:], **{k: os.environ.get(k) for k in keys}}))\n"
             "sys.exit(7)\n")
@@ -566,7 +566,8 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
     def test_nr_run_gives_the_game_the_layer_and_starts_and_ends_the_daemon(self):
         target = self.set_up_release_for_nr_run()
-        got = self.run_nr_run("--fullscreen", "two words", extra={"NR_TEST_EXPECT_DAEMON": "1"})
+        got = self.run_nr_run("--fullscreen", "two words",
+                              extra={"NR_TEST_EXPECT_DAEMON": "1", "LD_PRELOAD": "/steam/overlay.so"})
         # The game's own exit status comes back to Steam.
         self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
         game = json.loads((self.base / "report.game").read_text())
@@ -589,11 +590,46 @@ class ReleaseTests(unittest.TestCase):
         # The env file's network; its NR_PYTHON lost to the one the game was started with.
         self.assertEqual(argv[argv.index("--preset") + 1], "B")
         self.assertEqual(daemon["NR_LAYER_LOG"], str(target / "work/nr_daemon.log"))
+        # Steam's overlay is the game's, not the daemon's.
+        self.assertIsNone(daemon["LD_PRELOAD"])
+        self.assertEqual(game["LD_PRELOAD"], "/steam/overlay.so")
         # The daemon this started ended with the game.
         deadline = time.monotonic() + 5
         while Path(f"/proc/{daemon['pid']}").exists() and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertFalse(Path(f"/proc/{daemon['pid']}").exists(), "the daemon outlived the game")
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_starts_the_daemon_in_c_when_asked_and_built(self):
+        target = self.set_up_release_for_nr_run()
+        native = target / "work/nr_daemon"
+        native.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys, time\n"
+            "open(os.environ['NR_TEST_REPORT'] + '.daemon', 'w').write(json.dumps(\n"
+            "    {'argv': sys.argv, 'pid': os.getpid(), 'LD_PRELOAD': os.environ.get('LD_PRELOAD')}))\n"
+            "time.sleep(60)\n")
+        native.chmod(0o755)
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_DAEMON_NATIVE": "1",
+                                     "LD_PRELOAD": "/steam/overlay.so"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        argv = daemon["argv"]
+        self.assertEqual(argv[0], str(native))
+        self.assertEqual(argv[argv.index("--root") + 1], str(target))
+        self.assertEqual(argv[argv.index("--settings") + 1], str(target / "work/nr_settings.json"))
+        self.assertEqual(argv[argv.index("--socket") + 1], str(self.base / "nr.sock"))
+        self.assertEqual(argv[argv.index("--preset") + 1], "B")
+        self.assertIsNone(daemon["LD_PRELOAD"])
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_takes_the_python_daemon_where_the_c_one_is_not_built(self):
+        target = self.set_up_release_for_nr_run()
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_DAEMON_NATIVE": "1"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        self.assertIn("not built", got.stderr)
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual(daemon["argv"][0], str(target / "src/layer/nr_daemon.py"))
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
     def test_nr_run_leaves_a_running_daemon_alone_and_can_start_with_nr_off(self):

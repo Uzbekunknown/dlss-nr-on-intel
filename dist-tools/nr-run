@@ -12,7 +12,8 @@
 #
 # NR is on from the first frame unless NR_START=off. nr-toggle turns it on and off (bind it to a
 # key in the desktop's settings), and nr-panel sets render scale, intensity and the rest while the
-# game runs.
+# game runs. NR_DAEMON_NATIVE=1 starts the daemon in C (work/nr_daemon, where it is built) in place
+# of the Python one; the two answer with the same bytes.
 set -u
 
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -34,7 +35,7 @@ fi
 if [ -f "$config" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
-      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE)
+      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE)
         if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$config")
@@ -82,7 +83,17 @@ stop_daemon() {
 if ! listening; then
   preset=()
   if [ -n "${NR_PRESET:-}" ]; then preset=(--preset "$NR_PRESET"); fi
-  setsid "$python" "$root/src/layer/nr_daemon.py" --root "$root" --socket "$NR_LAYER_SOCKET" \
+  daemon=("$python" "$root/src/layer/nr_daemon.py")
+  if [ "${NR_DAEMON_NATIVE:-0}" = 1 ]; then
+    if [ -x "$root/work/nr_daemon" ]; then
+      daemon=("$root/work/nr_daemon")
+    else
+      echo "nr-run: NR_DAEMON_NATIVE=1, but $root/work/nr_daemon is not built; the Python daemon" >&2
+    fi
+  fi
+  # Steam's LD_PRELOAD, its overlay in 32 and 64 bits, is the game's: in the daemon the 64-bit
+  # one would load and the 32-bit one would write two ld.so errors at the top of every log.
+  setsid env -u LD_PRELOAD "${daemon[@]}" --root "$root" --socket "$NR_LAYER_SOCKET" \
       --settings "$NR_SETTINGS" "${preset[@]}" >> "$NR_LAYER_LOG" 2>&1 < /dev/null &
   started=$!
   echo "nr-run: started NR's daemon (process $started); its log is $NR_LAYER_LOG" >&2
