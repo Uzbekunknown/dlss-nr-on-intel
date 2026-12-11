@@ -168,10 +168,14 @@ under that date. A closed item is deleted; its entry keeps the story.
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
 
 **Linux**
-- The Linux release (below, 12-07): `linux-release` holds it, on `ci` and checked by GitHub;
-  0.0.8.1 is to carry it beside the Windows ZIP, at the owner's word. Not run: a launch from Steam
-  itself (the game disk has room again, below, 12-08), another distribution, a B580 or A-series
-  card under Mesa, a DirectX 12 game through VKD3D-Proton.
+- The Linux release (below, 12-07): 0.0.8.1's archive is built from `a01389d` and checked, and
+  games ran from Steam itself with its `nr-run` (below, 12-11); it goes out beside the Windows ZIP
+  at the owner's word. Not run: another distribution, a B580 or A-series card under Mesa, a
+  DirectX 12 game through VKD3D-Proton (Cyberpunk 2077 waits on a Steam Cloud save from another
+  device, below, 12-11).
+- `nr-run` starts the daemon with Steam's environment, `LD_PRELOAD` included: Steam's 64-bit
+  overlay loads into the daemon, and the 32-bit one writes two `ld.so` errors at the top of each
+  session's log. Frames are not affected (below, 12-11).
 - Dead or Alive 5 hangs before its first frame with NR's layer while Proton's esync and fsync are
   on, NR on or off; it starts with them off, and without the layer with them on. DOOM and NEEDY
   GIRL OVERDOSE, 64-bit, run with them on. Cause not found (below, 12-07).
@@ -285,6 +289,93 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## Release 0.0.8.1 checked on Linux at `a01389d`: two fixes to the C daemon, the archive, games launched from Steam with `nr-run` (2026-12-11, Linux, branch `newnr`)
+
+At the owner's word: the 0.0.8.1 checks on Linux, the fixes committed, the archive built from
+`a01389d`, then games. Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1, glibc 2.44, CMake 4.5.0;
+on battery, power profile power-saver (nothing here is a timing but the round trips, which are as
+on 12-07).
+
+- **`a01389d` does not build here:** `make` stops at `nr_daemon_core.c`, `realpath` undeclared.
+  glibc 2.44 declares it only for XSI or `_DEFAULT_SOURCE`, the file asked for
+  `_POSIX_C_SOURCE 200809L` alone, and gcc 14 and later make an implicit declaration an error.
+  GitHub's Ubuntu 24.04 (gcc 13.3) built the same file with no warning, so its check cannot see
+  this. Everything a release carries builds: only `nr_daemon` and `test_daemon_c` fail.
+- **`test_daemon_c.py` failed on Linux**, its first run here (a GPU check, which GitHub does not
+  run): the C daemon's endpoint key differed from `nr_daemon_owner`'s where the path has a
+  trailing slash, a `..`, or a link above a part that does not exist yet, so a C and a Python
+  daemon on one socket would each take a lock of their own. Its frame lines, defaults and live
+  checks (started by the layer, ending with its game, a GPU frame) passed.
+- **Both fixed in `1cd8e38`:** `_XOPEN_SOURCE 700`; `nr_endpoint_normalize` does what
+  `os.path.realpath(os.path.abspath())` does. On 21 paths (links, `..`, a link to a parent,
+  Cyrillic, spaces), 20 keys are Python's where the code before had 12; a dangling link at the
+  end, which Python follows, is kept as written. The test gains two POSIX cases, each failing on
+  the code before.
+
+  | | `a01389d` with the build fix | with both fixes |
+  | --- | --- | --- |
+  | `make`, from an empty `work/cmake` | no warning | no warning |
+  | `make test` (`--here`) | 79 of 80 | 80 of 80 |
+  | `XMX_STAGING=1 make test-gpu` | 45 of 46 | 46 of 46, seven suites saying `staging=True` |
+  | CTest | 78 of 79 | `layer_daemon_c_host` and `layer_daemon_c` |
+
+  Each failure was that parity check. `frame_replay.py`'s heads as recorded, each run's three
+  modes bit-identical: B 576x1024 `edcbf478`/`acbd05d9`, 320x512 `df409ac4`/`b6d9870b`, 1152x1920
+  `404b5161`/`4dbc98ad`; A 320x512 `3e37b87c`/`29d613d2`, 576x1024 `46f995cc`/`1d2f6e14`.
+  `knob_doc --check` and `git diff --check`.
+- **The archive**, `work/release-linux/dlss-nr-linux-0.0.8.1.tar.gz` beside 12-07's candidate:
+  `a01389d` in a worktree, `cmake --build work/cmake -- -k` (its `make` stops as above, at the C
+  daemon no release carries), `tools/deploy.sh --release --skip-weights --skip-build`, packed as
+  the candidate was (owners 0/0). 2 018 295 B, SHA-256
+  `ff97f699702f111eec39b9cb466d4954295b61e69c21ecabf055e02e7924ca0a`, 386 entries (367 files, 3
+  links), metadata 0.0.8.1 / `a01389d` / linux.
+  - Against the candidate: the twenty sources and tests of the C daemon added, as in the ZIP,
+    nothing removed. Its 290 tracked files are `a01389d`'s bytes, its MLX-DLSS files `06a3e11`'s;
+    no weights, DLL or venv; glibc as on 12-07 (the layers 2.38, libxmx 2.17, libnr_image 2.14).
+  - Its four libraries and 32 shaders are byte for byte those `newnr` builds with `1cd8e38`: the
+    fixes change no binary of either release.
+  - Unpacked in the home folder as the quick start says, `nr-setup --dll` (310.9.16): the venv
+    (NumPy 2.5.4, safetensors 0.8.0), the GPU check, A and B, the manifests, in 4.8 s.
+- **Games launched from Steam itself, with the archive's `nr-run` as the launch option.** Steam
+  shut down, two games' launch options changed in `localconfig.vdf` (backed up), Steam started
+  and the games launched by `steam://rungameid`; after them the options were put back, line for
+  line as the backup has them.
+  - **Dead or Alive 5 LR** (DirectX 9, 32-bit, Proton Experimental 11.0-20261203b in Steam Linux
+    Runtime 4), `PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 <release>/nr-run %command%`: Steam's
+    launch-choice dialog takes a click; `nr-run` started the daemon on the host (B, the model
+    ready in 3.1 s), the 32-bit layer active. 14 650 frames, none turned down. Medians: render
+    scale 0.4 at 448x320 16 ms (GPU 12), the menus' 512x320 18 (14), 0.5 at 640x384 24 (20), as
+    on 12-07. `nr-toggle off`: 2 frames, then 0 in 4 s; `on`: 30 in the first second, 121 in the
+    next four. `nr-ctl set scale 0.5` taken at once. At the character select (phase34's), NR on
+    against off moved Kasumi's face 13.1 levels on average where two NR-on captures differ by 6.3
+    (her idle), and the still portraits 6.0 against 1.9; the face's level 92.2 off, 90.6 on.
+    Closing the window ended the game and the daemon.
+  - **DOOM (2016)** (Vulkan, 64-bit, a 960x540 window), `WINEDLLOVERRIDES=vulkan-1=b
+    <release>/nr-run %command%` (0.0.1's proxy is still in its folder): no dialog; 5 867 frames,
+    none turned down, render scale 0.4 at 384x320 15 ms (GPU 12); the campaign loaded and played.
+    Its scene sways too much for an on and off measure; the captures show NR's warmer light.
+    Closing the window ended the game and the daemon.
+  - **Cyberpunk 2077** (DirectX 12 through VKD3D-Proton), `nr-run %command% --launcher-skip`:
+    not run. Steam Cloud said a save made on another device was not yet uploaded and offered
+    "Play anyway", which could conflict with it; cancelled, and its launch option taken away.
+- **Found, not changed (the release goes as built):**
+  - `nr-run` starts the daemon with Steam's environment: `LD_PRELOAD` loads Steam's 64-bit
+    overlay into it, and the 32-bit one writes `ERROR: ld.so: ... wrong ELF class` twice at the
+    top of each session's log (Open items).
+  - "this client reads its pixels and closes ..." once a session: the daemon's network-time
+    trailer, which the layer on Linux, without a panel, does not read. Cosmetic.
+  - `nr-ctl --help` answers "? --help (try `help`)". Cosmetic.
+- **Not run:** a DirectX 12 game (above); Windows with `1cd8e38`, whose `_WIN32` paths it does not
+  touch; another distribution; a desktop card under Mesa.
+
+**Next on Linux:** 0.0.8.1 published at the owner's word: the lightweight tag `v0.0.8.1` at
+`a01389d`, the Windows ZIP checked on 12-11 and this archive, the notes from the Windows side's
+`work\pr-replies\release-notes-0.0.8.1.md` with both SHA-256s, `master` and `alchemist`
+fast-forwarded to `newnr`; `1cd8e38` and this entry pushed, to `ci` first. "Where things stand"
+then says 0.0.8.1's code is green on Linux with `1cd8e38`. After it, `nr-run`'s daemon without
+Steam's `LD_PRELOAD`. **Next on Windows:** `build_win.bat` with `1cd8e38`, no warning expected;
+nothing for the release.
 
 ## Release 0.0.8.1 checked on Windows at `a01389d` (2026-12-11, Windows, branch `newnr`)
 
