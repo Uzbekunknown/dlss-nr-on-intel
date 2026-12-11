@@ -123,7 +123,7 @@ def install_gpu_history(runtime):
 def blend_alpha(head, blend_scale=BLEND_SCALE):
     """The history weight the model asked for, per pixel."""
     logit = features_mod.half(np.asarray(head, dtype=np.float32)[..., 3:4])
-    return np.clip(1.0 / (1.0 + np.exp(-logit)) * features_mod.half(blend_scale), 0, 1)
+    return nr_frame.gate_formula(logit, blend_scale)
 
 
 class VendorSession(temporal_mod.TemporalSession):

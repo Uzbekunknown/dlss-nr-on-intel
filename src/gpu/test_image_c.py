@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 
@@ -33,24 +32,34 @@ def check_host_tables(exe: pathlib.Path) -> None:
     subprocess.run([str(exe)], check=True)
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([str(exe), "--dump-host-tables", tmp], check=True)
+        # The three tables both daemons make come from nr_detmath.h, so they are the same
+        # bits as the Python daemon's, NaN entries included, not within a tolerance.
         gt_got = np.fromfile(pathlib.Path(tmp) / "gate_table.bin", dtype=np.float32)
         gt_exp = nr_frame.gate_table(nr_frame.BLEND_SCALE)
-        nan_mask = np.isnan(gt_exp)
-        assert np.all(np.isnan(gt_got) == nan_mask)
-        fin = ~nan_mask
-        ulps = np.abs(gt_got[fin].view(np.int32) - gt_exp[fin].view(np.int32))
-        assert int(ulps.max()) <= 4, f"gate_table ULP diff too large: {ulps.max()}"
+        np.testing.assert_array_equal(gt_got.view(np.uint32), gt_exp.view(np.uint32))
 
         k_got = np.fromfile(pathlib.Path(tmp) / "kernel4.bin", dtype=np.float32)
         k_exp = np.asarray(nr_frame.composition_mod.gaussian_kernel(4.0), dtype=np.float32)
-        assert k_got.shape == k_exp.shape
-        assert float(np.max(np.abs(k_got - k_exp))) <= 2e-7
+        np.testing.assert_array_equal(k_got.view(np.uint32), k_exp.view(np.uint32))
 
         n_got = np.fromfile(pathlib.Path(tmp) / "noise_128_128_19.bin", dtype=np.uint16).reshape(128, 128, 3)
         n_exp = nr_frame.deterministic_noise(128, 128, 19).astype(np.float16).view(np.uint16)
-        n_ulps = np.abs(n_got.astype(np.int32) - n_exp.astype(np.int32))
-        assert int(n_ulps.max()) <= 1, f"noise max FP16 ULP diff: {n_ulps.max()}"
-    print("test_image_c.py: OK host unit tests & table parity")
+        np.testing.assert_array_equal(n_got, n_exp)
+    for blend_scale in (0.5, 0.85, 1.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "gate.bin"
+            subprocess.run([str(exe), "--dump-gate", repr(blend_scale), str(path)], check=True)
+            np.testing.assert_array_equal(np.fromfile(path, dtype=np.uint32),
+                                          nr_frame.gate_table(blend_scale).view(np.uint32))
+    for h, w, frame_index in ((7, 9, 0), (65, 97, 3), (320, 448, 0)):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "noise.bin"
+            subprocess.run([str(exe), "--dump-noise", str(h), str(w), str(frame_index), str(path)],
+                           check=True)
+            np.testing.assert_array_equal(
+                np.fromfile(path, dtype=np.uint16).reshape(h, w, 3),
+                nr_frame.deterministic_noise(h, w, frame_index).astype(np.float16).view(np.uint16))
+    print("test_image_c.py: OK host unit tests & tables the same bits as Python's")
 
 
 def check_prep_gpu(exe: pathlib.Path) -> None:
@@ -84,11 +93,8 @@ def check_prep_gpu(exe: pathlib.Path) -> None:
                 str(raw_p), hist_p, str(out_p),
             ], check=True)
             got = np.fromfile(out_p, dtype=np.uint16).reshape(want.shape)
-        # Channels 3..15 (1.0, scaled colour, history, controls, pad) are bit-exact;
-        # channels 0..2 are Box-Muller noise (<= 1 FP16 ULP across C/NumPy libm ties).
-        np.testing.assert_array_equal(got[..., 3:], want.view(np.uint16)[..., 3:])
-        n_ulps = np.abs(got[..., :3].astype(np.int32) - want.view(np.uint16)[..., :3].astype(np.int32))
-        assert int(n_ulps.max()) <= 1
+        # Every channel, the three of noise too: nr_detmath.h in both.
+        np.testing.assert_array_equal(got, want.view(np.uint16))
     print("test_image_c.py: OK prep GPU parity")
 
 
@@ -162,11 +168,10 @@ def check_compose_gpu(exe: pathlib.Path, rt: xmxres.Runtime) -> None:
             ], check=True)
             got_enc = np.fromfile(out_e, dtype=np.uint8)
             got_neur = np.fromfile(out_n, dtype=np.float32)
-        # Allow <= 1 byte/1e-6 tolerance only for tiny gate_table/gaussian libm ULP differences
-        max_bdiff = int(np.max(np.abs(got_enc.astype(np.int32) - exp_enc.astype(np.int32))))
-        max_fdiff = float(np.max(np.abs(got_neur - exp_neur)))
-        assert max_bdiff <= 1, f"{case_name}: enc diff {max_bdiff}"
-        assert max_fdiff <= 1e-6, f"{case_name}: neural diff {max_fdiff}"
+        # The gate table and the Gaussian are nr_detmath.h's in both: the same bytes.
+        np.testing.assert_array_equal(got_enc, exp_enc, err_msg=f"{case_name}: encoded")
+        np.testing.assert_array_equal(got_neur.view(np.uint32), exp_neur.view(np.uint32),
+                                      err_msg=f"{case_name}: neural")
     print("test_image_c.py: OK compose GPU parity")
 
 
@@ -184,34 +189,8 @@ def check_pipeline_gpu(exe: pathlib.Path) -> None:
     import gpu_image_pipeline as G
     from test_image_pipeline import cpu_image_step, settings
 
-    noise_cache = {}
-    gate_cache = {}
-    with tempfile.TemporaryDirectory() as cache_dir:
-        cdir = pathlib.Path(cache_dir)
-
-        def c_noise(h, w, frame_index=0):
-            key = (int(h), int(w), int(frame_index))
-            val = noise_cache.get(key)
-            if val is None:
-                p = cdir / f"noise_{h}_{w}_{frame_index}.bin"
-                subprocess.run([str(exe), "--dump-noise", str(h), str(w), str(frame_index), str(p)], check=True)
-                val = np.fromfile(p, dtype=np.uint16).reshape(h, w, 3).view(np.float16).astype(np.float32)
-                noise_cache[key] = val
-            return val
-
-        def c_gate(blend_scale):
-            key = float(blend_scale)
-            val = gate_cache.get(key)
-            if val is None:
-                p = cdir / f"gate_{len(gate_cache)}.bin"
-                subprocess.run([str(exe), "--dump-gate", repr(key), str(p)], check=True)
-                val = np.fromfile(p, dtype=np.float32)
-                gate_cache[key] = val
-            return val
-
-        with patch.object(nr_frame, "deterministic_noise", c_noise), \
-             patch.object(nr_frame, "gate_table", c_gate):
-            _run_pipeline_parity(exe, st_path, G, cpu_image_step, settings)
+    # No table of the C daemon's stands in for Python's any more: both are nr_detmath.h's.
+    _run_pipeline_parity(exe, st_path, G, cpu_image_step, settings)
 
 
 def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unused, settings) -> None:

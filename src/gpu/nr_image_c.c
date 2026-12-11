@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "nr_image_c.h"
+#include "../ref/nr_detmath.h"
 
 #include <float.h>
 #include <math.h>
@@ -200,78 +201,31 @@ float nr_release_slope(float levels)
 	return levels > 0.0f ? (-255.0f / levels) : 0.0f;
 }
 
+/* The three tables made beside the network - the history gate's table, the detail's Gaussian
+ * and the noise channels - come from nr_detmath.h, which libnr_image compiles for the Python
+ * daemon too: the same bits in both daemons, on any compiler. */
 void nr_gate_table(float blend_scale, float out_table[65536])
 {
-	float bs = nr_half_quantize_f32(blend_scale);
-	for (uint32_t i = 0; i < 65536u; ++i) {
-		float x = nr_half_to_float((uint16_t)i);
-		if (isnan(x)) {
-			out_table[i] = NAN;
-			continue;
-		}
-		float e = expf(-x);
-		float g = (1.0f / (1.0f + e)) * bs;
-		out_table[i] = clamp01f(g);
-	}
+	nr_dm k;
+	nr_dm_init(&k);
+	nr_dm_gate_table(&k, blend_scale, out_table);
 }
 
 int nr_gaussian_kernel(float sigma, float *out_weights, int max_taps)
 {
-	if (!out_weights || !(sigma > 0.0f)) return -1;
-	int extent = (int)ceilf(3.0f * sigma);
-	int taps = 2 * extent + 1;
-	if (taps > max_taps) return -1;
-	float denom = (float)(2.0 * (double)sigma * (double)sigma);
-	float sum = 0.0f;
-	for (int i = -extent; i <= extent; ++i) {
-		float f = (float)i;
-		float w = expf(-(f * f) / denom);
-		out_weights[i + extent] = w;
-		sum += w;
-	}
-	for (int i = 0; i < taps; ++i) out_weights[i] /= sum;
-	return taps;
-}
-
-static uint32_t dynamic_shift_mix(uint32_t value)
-{
-	uint32_t shift = (value >> 28) + 4u;
-	uint32_t mixed = value ^ (value >> shift);
-	return mixed * 0x108EF2D9u;
-}
-
-static float uniform24(uint32_t value)
-{
-	uint32_t mixed = dynamic_shift_mix(value);
-	uint32_t bits = (mixed >> 30) ^ (mixed >> 8);
-	return (float)(bits + 1u) * 5.960464477539063e-8f;
+	if (!out_weights) return -1;
+	nr_dm k;
+	nr_dm_init(&k);
+	return nr_dm_gaussian_kernel(&k, (double)sigma, out_weights, max_taps);
 }
 
 int nr_deterministic_noise_f16(int height, int width, int frame_index, uint16_t *out_f16)
 {
 	if (height <= 0 || width <= 0 || !out_f16) return -1;
-	uint32_t fmix = (uint32_t)((uint64_t)(int64_t)frame_index * 0x9E3779B9ull);
-	const float tau = 6.2831854820251465f;
-	for (int y = 0; y < height; ++y) {
-		uint32_t row_seed = ((uint32_t)y * 0xD8163841u) ^ fmix ^ 0x243F6A88u;
-		for (int x = 0; x < width; ++x) {
-			uint32_t seed = row_seed ^ ((uint32_t)x * 0x8DA6B343u);
-			uint32_t m = dynamic_shift_mix(seed);
-			uint32_t mixed = m ^ (m >> 22);
-			float ra_u = uniform24(mixed * 0xCAA5B80Du + 0x21DD796Bu);
-			float ab_u = uniform24(mixed * 0x83232C31u + 0x3463E0ACu);
-			float rb_u = uniform24(mixed * 0x2C9277B5u + 0xAC564B05u);
-			float aa_u = uniform24(mixed * 0xFA6DC5F9u + 0x4712A88Eu);
-			float ra = sqrtf(-2.0f * logf(ra_u));
-			float rb = sqrtf(-2.0f * logf(rb_u));
-			float aa = tau * aa_u;
-			float ab = tau * ab_u;
-			size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 3u;
-			out_f16[idx + 0] = nr_float_to_half_bits(rb * cosf(aa));
-			out_f16[idx + 1] = nr_float_to_half_bits(rb * sinf(aa));
-			out_f16[idx + 2] = nr_float_to_half_bits(ra * cosf(ab));
-		}
-	}
+	nr_dm k;
+	nr_dm_init(&k);
+	for (int y = 0; y < height; ++y)
+		nr_dm_noise_row(&k, y, width, frame_index, out_f16 + (size_t)y * (size_t)width * 3u);
 	return 0;
 }
 

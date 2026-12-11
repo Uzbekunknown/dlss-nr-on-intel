@@ -455,6 +455,47 @@ def history_checks(rng):
          temporal.sample_history(np.ascontiguousarray(reversed_view), u, v))
 
 
+def table_checks():
+    """The three tables made beside the network (`nr_detmath.h`), which both daemons take from
+    there: the library's against `nr_detmath.py`'s, to the bit, NaN entries included. Then the
+    functions under them against the C library's doubles rounded to float, on every uniform the
+    noise draws, every angle it turns and every half logit the gate takes."""
+    import nr_detmath
+    for scale in (nr_frame.BLEND_SCALE, 0.5, 0.85, 1.0, 1.7):
+        same(f"gate table at blend scale {scale}", nr_image.gate_table(scale).view(np.uint32),
+             nr_detmath.gate_table(scale).view(np.uint32))
+    for sigma in (4.0, 0.5, 1.0, 2.5, 3.3333, 7.0):
+        same(f"Gaussian of sigma {sigma}", nr_image.gaussian_kernel(sigma).view(np.uint32),
+             nr_detmath.gaussian_kernel(sigma).view(np.uint32))
+    for height, width, index in ((1, 1, 0), (7, 9, 0), (65, 97, -3), (128, 128, 19),
+                                 (320, 448, 0), (3, 5, 2 ** 33 + 7)):
+        same(f"noise {height}x{width}, frame {index}",
+             nr_image.deterministic_noise(height, width, index).view(np.uint32),
+             nr_detmath.noise(height, width, index).view(np.uint32))
+
+    def ulps(ours, reference):
+        a = ours.astype(np.float32).view(np.int32).astype(np.int64)
+        b = reference.astype(np.float32).view(np.int32).astype(np.int64)
+        return np.abs(a - b)
+
+    uniforms = np.arange(1, (1 << 24) + 1, dtype=np.uint32).astype(np.float32) * nr_detmath.TWO_POW_M24
+    gaps = ulps(nr_detmath.log(uniforms), np.log(uniforms.astype(np.float64)))
+    check("log on all 2^24 uniforms: the C library's double rounded to float, or one float away",
+          gaps.max() <= 1, f"{int((gaps > 0).sum())} not the rounded double")
+    angles = nr_detmath.TAU * uniforms
+    sine, cosine = nr_detmath.sincos(angles)
+    wide = angles.astype(np.float64)
+    gaps = np.maximum(ulps(sine, np.sin(wide)), ulps(cosine, np.cos(wide)))
+    check("sin and cos on all 2^24 angles: likewise", gaps.max() <= 1,
+          f"{int((gaps > 0).sum())} not the rounded double")
+    every = np.arange(1 << 16, dtype=np.uint32).astype(np.uint16).view(np.float16).astype(np.float32)
+    every = every[np.isfinite(every)]
+    with np.errstate(over="ignore"):
+        gaps = ulps(nr_detmath.expf(-every), np.exp(-every.astype(np.float64)))
+    check("exp on every finite half logit: likewise", gaps.max() <= 1,
+          f"{int((gaps > 0).sum())} not the rounded double")
+
+
 def main():
     if nr_image.library() is None:
         print("  no work/libnr_image.so — `make` builds it; the NumPy path still runs")
@@ -469,6 +510,7 @@ def main():
     grade_checks(rng)
     fused_grade_checks(rng)
     history_checks(rng)
+    table_checks()
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILED: " + ", ".join(FAILURES), flush=True)
         return 1

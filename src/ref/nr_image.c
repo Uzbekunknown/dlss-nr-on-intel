@@ -24,6 +24,8 @@
 #include <math.h>
 #include <string.h>
 
+#include "nr_detmath.h"
+
 /* Three spellings MSVC does not take. None of them changes a value: `restrict` and
  * `always_inline` are hints, and the OpenMP loop is the same loop. */
 #if defined(_MSC_VER)
@@ -1001,4 +1003,30 @@ void nr_history_sample(const float *history, ptrdiff_t sy, ptrdiff_t sx, ptrdiff
             }
         }
     }
+}
+
+/* The three tables the host makes beside the network - the noise channels, the history gate's
+ * table and the detail's Gaussian - from nr_detmath.h: the same bits as the C daemon's
+ * (`nr_image_c.c`) and as `nr_detmath.py`, on any compiler. */
+void nr_det_noise(int height, int width, int frame_index, uint16_t *out)
+{
+    nr_dm k;
+    nr_dm_init(&k);
+    NR_PARALLEL_FOR("omp parallel for schedule(static)")
+    for (ptrdiff_t y = 0; y < (ptrdiff_t)height; y++)
+        nr_dm_noise_row(&k, (int)y, width, frame_index, out + y * (ptrdiff_t)width * 3);
+}
+
+void nr_det_gate_table(float blend_scale, float *table)
+{
+    nr_dm k;
+    nr_dm_init(&k);
+    nr_dm_gate_table(&k, blend_scale, table);
+}
+
+int nr_det_gaussian_kernel(double sigma, float *weights, int max_taps)
+{
+    nr_dm k;
+    nr_dm_init(&k);
+    return nr_dm_gaussian_kernel(&k, sigma, weights, max_taps);
 }

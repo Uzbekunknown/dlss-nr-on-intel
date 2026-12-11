@@ -453,6 +453,84 @@ def check_live_daemon(dexe: pathlib.Path) -> None:
     print("test_daemon_c.py: OK live daemon checks (owner, NR_GPU_ONLY, spawn-exit, GPU frame)")
 
 
+def _frame_bytes(width: int, height: int, index: int) -> bytes:
+    """A BGRA frame whose gradient drifts and whose bright square moves with `index`, so the
+    history, its hold and its release all have something to do from frame to frame."""
+    import numpy as np
+    yy, xx = np.mgrid[:height, :width]
+    frame = np.empty((height, width, 4), np.uint8)
+    frame[..., 0] = (xx * 3 + index * 5) & 0xFF
+    frame[..., 1] = (xx * 5 + yy + 40) & 0xFF
+    frame[..., 2] = (yy * 2 + xx + 90 + index * 3) & 0xFF
+    frame[..., 3] = 255
+    top, left = 200 + 6 * index, 300 + 9 * index
+    frame[top:top + 120, left:left + 160, :3] = (230, 210, 190)
+    return frame.tobytes()
+
+
+def _answers(endpoint: str, proc: subprocess.Popen, frames: list[bytes], width: int,
+             height: int, vk_format: int) -> list[bytes]:
+    answers = []
+    for payload in frames:
+        conn = connect_endpoint(endpoint, timeout=120.0, proc=proc)
+        try:
+            send_all(conn, struct.pack("<4I", nr_daemon.MAGIC, width, height, vk_format) + payload)
+            answers.append(recv_exact(conn, len(payload)))
+            trailer = recv_exact(conn, 8)
+            assert len(trailer) == 8, f"missing trailer ({len(trailer)} bytes)"
+        finally:
+            conn.close()
+    return answers
+
+
+def check_same_bytes(dexe: pathlib.Path) -> None:
+    """The C daemon's answers are the Python daemon's, byte for byte: the same frames, the same
+    settings and preset, one session each. Since the noise, the gate table and the Gaussian come
+    from nr_detmath.h in both, nothing in either is its own arithmetic."""
+    probe = subprocess.run([str(dexe), "--device-probe", "--root", str(ROOT)],
+                           capture_output=True, text=True)
+    if probe.returncode != 0:
+        print("test_daemon_c.py: skipped the two daemons' bytes (no device for the C daemon)")
+        return
+    preset = "B" if (ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors").is_file() else "A"
+    width, height, vk_format = 1280, 720, 44
+    frames = [_frame_bytes(width, height, index) for index in range(8)]
+    with tempfile.TemporaryDirectory(prefix="nr_daemon_same_") as tmp_s:
+        tmp = pathlib.Path(tmp_s)
+        settings = tmp / "nr_settings.json"
+        settings.write_text('{"profile": "natural", "render_scale": 0.4}', encoding="utf-8")
+        env = dict(os.environ)
+        for name in ("NR_GPU_ONLY", "NR_LAYER_SPAWNED", "NR_PRESET"):
+            env.pop(name, None)
+        answers = {}
+        for name, command in (
+            ("C", [str(dexe)]),
+            ("Python", [sys.executable, str(ROOT / "src" / "layer" / "nr_daemon.py")]),
+        ):
+            endpoint = make_endpoint(tmp, f"same-{name.lower()}")
+            proc = subprocess.Popen(
+                command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
+                           "--preset", preset],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+            try:
+                answers[name] = _answers(endpoint, proc, frames, width, height, vk_format)
+            finally:
+                log = stop_proc(proc)
+            assert "rejected" not in log and "failed" not in log, f"{name} daemon:\n{log}"
+        for index, (c_answer, py_answer) in enumerate(zip(answers["C"], answers["Python"])):
+            assert c_answer != frames[index], f"frame {index} came back unchanged"
+            if c_answer != py_answer:
+                import numpy as np
+                a = np.frombuffer(c_answer, np.uint8).astype(np.int16)
+                b = np.frombuffer(py_answer, np.uint8).astype(np.int16)
+                raise AssertionError(
+                    f"frame {index}: the C daemon's answer is not the Python daemon's: "
+                    f"{int((a != b).sum())} bytes differ, {float(np.abs(a - b).mean()):.4f} levels "
+                    f"on average, {int(np.abs(a - b).max())} at most")
+    print(f"test_daemon_c.py: OK the C and Python daemons answer {len(frames)} frames with the "
+          f"same bytes (network {preset}, 1280x720 at render scale 0.4)")
+
+
 def main() -> int:
     texe = test_exe()
     dexe = daemon_exe()
@@ -463,6 +541,8 @@ def main() -> int:
     check_live_defaults(texe)
     if "--host-only" not in sys.argv:
         check_live_daemon(dexe)
+        if (ROOT / "work" / "mlxw" / "dlssnr-logical.safetensors").is_file():
+            check_same_bytes(dexe)
     return 0
 
 

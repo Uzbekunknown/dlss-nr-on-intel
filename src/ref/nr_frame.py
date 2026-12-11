@@ -28,6 +28,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("NR_ROOT") or HERE.parent.parent)
 sys.path.insert(0, str(HERE))
 
+import nr_detmath  # noqa: E402
 import nr_model  # noqa: E402
 import nr_topology  # noqa: E402
 import image_io  # noqa: E402
@@ -210,7 +211,16 @@ def lowest_effective_scale(width, height, minimum=VENDOR_MINIMUM_EXTENT, step=0.
 # whole feature assembly (notes/phase48). Memoised here rather than in `work/mlx-dlss`,
 # which is a vendored dependency; the result is marked read-only so a future in-place
 # user fails loudly instead of corrupting every later frame.
-_raw_noise = features_mod.deterministic_noise
+def _raw_noise(height, width, frame_index=0):
+    """MLX-DLSS's noise channels, its hash and its Box-Muller, with the logarithm, the sine and
+    the cosine of `nr_detmath.h`, which round the same in libnr_image, in `nr_detmath.py` and in
+    the C daemon: NumPy's own float functions did not, and the network carried the difference
+    to a third of a level on average of every answer (`notes/HANDOFF.md`, 2026-12-11)."""
+    if nr_image is not None:
+        return nr_image.deterministic_noise(height, width, frame_index)
+    return nr_detmath.noise(height, width, frame_index)
+
+
 _noise_cache: dict = {}
 
 
@@ -228,6 +238,17 @@ def _cached_noise(height, width, frame_index=0):
 
 features_mod.deterministic_noise = _cached_noise
 deterministic_noise = _cached_noise
+
+
+def gaussian_kernel(sigma):
+    """MLX-DLSS's Gaussian for the detail, with the exponential of `nr_detmath.h` and its sum
+    taken in order: the C daemon's, to the bit."""
+    if nr_image is not None:
+        return nr_image.gaussian_kernel(sigma)
+    return nr_detmath.gaussian_kernel(sigma)
+
+
+composition_mod.gaussian_kernel = gaussian_kernel
 compose_head = composition_mod.compose_head
 compose_detail = composition_mod.compose_detail
 AutomaticMask = features_mod.AutomaticMask
@@ -412,8 +433,9 @@ def history_weight(head, *, blend_scale=BLEND_SCALE):
 
 
 def gate_formula(logit, blend_scale=BLEND_SCALE):
-    """The gate as the model defines it, on a logit already rounded to half."""
-    return np.clip(1.0 / (1.0 + np.exp(-logit)) * half(blend_scale), 0, 1)
+    """The gate as the model defines it, on a logit already rounded to half, with the
+    exponential of `nr_detmath.h`."""
+    return nr_detmath.gate_formula(logit, blend_scale)
 
 
 HOLD_RAMP = np.float32(4.0)
@@ -462,12 +484,13 @@ _GATE_TABLES = {}
 
 
 def gate_table(blend_scale):
-    """`gate_formula` on every half value, indexed by the value's sixteen bits."""
+    """`gate_formula` on every half value, indexed by the value's sixteen bits: libnr_image's or
+    `nr_detmath.py`'s, the same bits, and the C daemon's (`nr_detmath.h`)."""
     table = _GATE_TABLES.get(blend_scale)
     if table is None:
-        every = np.arange(1 << 16, dtype=np.uint32).astype(np.uint16).view(np.float16)
-        with np.errstate(over="ignore", invalid="ignore"):
-            table = gate_formula(every.astype(np.float32), blend_scale).astype(np.float32)
+        table = (nr_image.gate_table(blend_scale) if nr_image is not None
+                 else nr_detmath.gate_table(blend_scale))
+        table.flags.writeable = False
         _GATE_TABLES[blend_scale] = table
     return table
 

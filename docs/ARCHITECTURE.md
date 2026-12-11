@@ -85,7 +85,12 @@ scaled(x) = half(half(half(x) - 0.5) * 0.125)
 On a first frame, channels 7–9 repeat channels 4–6 — the model is told the history is the
 current frame. The noise is a function of the extent and the frame index and nothing else,
 so it is worth memoising; it is a Gaussian pair built from a hash of the pixel coordinates
-and the frame index, rounded to FP16.
+and the frame index, rounded to FP16. Its logarithm, sine and cosine, like the exponential of
+the history gate and of the detail's Gaussian, are evaluated in double from additions,
+multiplications and divisions alone and rounded to float once (`src/ref/nr_detmath.h`): the
+C library's and NumPy's float functions round some results the other way, which the network
+carries to a third to a half of a level of its answer on average, and these give the same bits
+on every compiler.
 
 With a per-pixel **control mask**, channels 11 and 12 become that mask's green and blue
 times the corresponding strength, and 13/14 are −1: a control mask switches the automatic

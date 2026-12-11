@@ -312,7 +312,10 @@ target_link_libraries(nr_runtime_c PUBLIC xmx)
 if(MSVC)
   set_target_properties(nr_runtime_c PROPERTIES C_STANDARD 11)
 else()
-  target_compile_options(nr_runtime_c PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+  # The tables from src/ref/nr_detmath.h are the same bits as libnr_image's only without a fused
+  # multiply-add or fast maths, the contract nr_image keeps below.
+  target_compile_options(nr_runtime_c PRIVATE -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra
+    -Wno-unused-parameter)
   target_link_libraries(nr_runtime_c PUBLIC m)
 endif()
 

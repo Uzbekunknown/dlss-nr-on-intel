@@ -24,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 
+import nr_detmath
+
 
 _DLL_DIRECTORIES = []         # the handles keep the directories on Windows' search path
 
@@ -85,11 +87,53 @@ def _library():
     lib.nr_history_sample.argtypes = [ptr, stride, stride, stride, stride, stride, stride,
                                       ptr, ptr, stride, stride, ptr]
     lib.nr_history_sample.restype = None
+    lib.nr_det_noise.argtypes = [C.c_int, C.c_int, C.c_int, ptr]
+    lib.nr_det_noise.restype = None
+    lib.nr_det_gate_table.argtypes = [C.c_float, ptr]
+    lib.nr_det_gate_table.restype = None
+    lib.nr_det_gaussian_kernel.argtypes = [C.c_double, ptr, C.c_int]
+    lib.nr_det_gaussian_kernel.restype = C.c_int
     return lib
 
 
 def library():
     return None if os.environ.get('NR_HOST_NATIVE') == '0' else _library()
+
+
+# The three tables made beside the network, from `nr_detmath.h`: the library's, or without it
+# `nr_detmath.py`'s, which are the same bits (`test_native_image.py`), and the C daemon's too.
+def deterministic_noise(height, width, frame_index=0):
+    """The three noise channels, (height, width, 3) float32 holding halves."""
+    lib = library()
+    if lib is None:
+        return nr_detmath.noise(height, width, frame_index)
+    bits = np.empty((int(height), int(width), 3), np.uint16)
+    # The frame index matters only modulo 2^32: hand C the int32 with the same low bits.
+    index = (int(frame_index) + (1 << 31)) % (1 << 32) - (1 << 31)
+    lib.nr_det_noise(int(height), int(width), index, bits.ctypes.data)
+    return bits.view(np.float16).astype(np.float32)
+
+
+def gate_table(blend_scale):
+    """The history gate on every half logit, indexed by its sixteen bits."""
+    lib = library()
+    if lib is None:
+        return nr_detmath.gate_table(blend_scale)
+    table = np.empty(1 << 16, np.float32)
+    lib.nr_det_gate_table(float(blend_scale), table.ctypes.data)
+    return table
+
+
+def gaussian_kernel(sigma):
+    """The detail's Gaussian, float32 taps from -ceil(3 sigma) to +ceil(3 sigma)."""
+    lib = library()
+    if lib is None:
+        return nr_detmath.gaussian_kernel(sigma)
+    weights = np.empty(1024, np.float32)
+    taps = lib.nr_det_gaussian_kernel(float(sigma), weights.ctypes.data, weights.size)
+    if taps < 0:
+        raise ValueError(f"sigma {sigma} is not a Gaussian's")
+    return weights[:taps].copy()
 
 
 def _strides(array):
