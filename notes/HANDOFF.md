@@ -176,9 +176,6 @@ under that date. A closed item is deleted; its entry keeps the story.
 - The Linux release, out since 0.0.8.1 (below, 12-11): not yet run on another distribution, on a
   B580 or A-series card under Mesa, or with a DirectX 12 game through VKD3D-Proton (Cyberpunk 2077
   waits on a Steam Cloud save from another device, below, 12-11).
-- `docs/DEVS.md`'s table of the two systems still says Linux installs from source and starts a
-  game with the launch option `nr-photo --steam` prints; the release's `nr-setup` and `nr-run` are
-  not in it (below, 12-11).
 - `nr-run` starts the daemon with Steam's environment, `LD_PRELOAD` included: Steam's 64-bit
   overlay loads into the daemon, and the 32-bit one writes two `ld.so` errors at the top of each
   session's log. Frames are not affected (below, 12-11).
@@ -318,12 +315,18 @@ At the owner's word, with Windows' C: unlocked here as for 0.0.8.
 - `newnr`, `master` and `alchemist` fast-forwarded to `8b07682`, where `ci` was; then this entry,
   through `ci`. The brief's "Releases are for Windows ...; on Linux it is built from source" says
   the Linux release now.
-- **Found, not changed:** `docs/DEVS.md`'s table of the two systems still has Linux installed from
-  source and a game started with `nr-photo --steam`'s launch option (Open items).
-- **Not done:** the issues 0.0.8.1 answers (#55, #58, #59, #60) are not told it is out.
+- **`docs/DEVS.md`**, at the owner's word: its table of the two systems had Linux installed from
+  source and a game started with `nr-photo --steam`'s launch option. It has the release's
+  `nr-setup` and `nr-run` now, a clone's ways beside them, and so do its opening, "Run it in a
+  game" and the troubleshooting. Its counts of checks said 71 and 72; `make test` has 80.
+- **The issues told**, at the owner's word, none closed: #55, that setup's search should get past
+  names with ® without `PYTHONUTF8=1` now (issuecomment-7614451365); #58, that Save report carries
+  `nr-xess.log` for the player's next test (issuecomment-7614451828); #59, the build that reads
+  the exposure, the `white=` line to delete first and the log line to look for
+  (issuecomment-7614452325); #60, A.I.L.A in the README (issuecomment-7614452919).
 
-**Next on Linux:** `nr-run`'s daemon without Steam's `LD_PRELOAD`; `docs/DEVS.md`'s table; a
-DirectX 12 game through VKD3D-Proton once the Steam Cloud save is settled. **Next on Windows:**
+**Next on Linux:** `nr-run`'s daemon without Steam's `LD_PRELOAD`; a DirectX 12 game through
+VKD3D-Proton once the Steam Cloud save is settled. **Next on Windows:**
 `git fetch`, and `master`, `newnr` and `alchemist` fast-forwarded to GitHub's; `build_win.bat` with
 `1cd8e38` (GitHub's MSVC build of it printed no warning).
 

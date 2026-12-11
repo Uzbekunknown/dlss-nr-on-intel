@@ -1,8 +1,8 @@
 # For developers
 
-The [README](../README.md) is for players, and the Windows release needs nothing on this page.
-This is for building and running NR from source, which is how it runs on Linux: what you need,
-the build, the layer and the daemon, the control tools, the tests and the repository's layout.
+The [README](../README.md) is for players, and neither release, Windows' ZIP or Linux's archive,
+needs anything on this page. This is for building and running NR from source: what you need, the
+build, the layer and the daemon, the control tools, the tests and the repository's layout.
 Every setting, with its measured cost, is in [SETTINGS.md](SETTINGS.md), and the recovered network
 itself in [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -18,7 +18,7 @@ That is stated here rather than left to be noticed, because it changes how you s
 everything else. What it means in practice:
 
 - **Nothing is asserted that was not measured.** Every number in the notes has a program
-  behind it in `src/bench/`, and `make test` runs 71 checks, including the
+  behind it in `src/bench/`, and `make test` runs 80 checks, including the
   native passes against the NumPy they replace byte for byte.
 - **The wrong turns are in the notes too**, deliberately. A hypothesis about shared-memory
   bank conflicts that measured 1.11x instead of the textbook 32x. A "driver bug" that
@@ -39,10 +39,10 @@ and since 2026-10-01 Intel's Windows driver and Mesa compute the graph bit for b
 
 | | Windows | Linux |
 | --- | --- | --- |
-| Install | the release ZIP and its setup window, in English, Chinese, Russian or Spanish | built from source with `make` (CMake underneath) |
+| Install | the release ZIP and its setup window, in English, Chinese, Russian or Spanish | the release archive and its `nr-setup`, run once ([Linux guide](LINUX-QUICKSTART.md)); or built from source with `make` (CMake underneath) |
 | GPU driver | Intel's own | Mesa ANV |
 | Games | native Vulkan, and DirectX 8–11 through the DXVK 3.1.1 that setup puts beside the game, 64- and 32-bit; **DirectX 12 through the game's own XeSS, or its FSR 3.1 where it has no XeSS**, NR on the upscaler's output (Hogwarts Legacy so far, both ways) | whatever Proton runs, since DXVK and VKD3D-Proton come with it: DirectX 12 too (Mortal Kombat 1) |
-| Starting the game | any way at all — Steam, a shortcut, another launcher: setup puts a `vulkan-1.dll` beside the game that gives it NR | with NR's environment: the Steam launch option `nr-photo --steam` prints, or `nr-photo` itself |
+| Starting the game | any way at all — Steam, a shortcut, another launcher: setup puts a `vulkan-1.dll` beside the game that gives it NR | with `nr-run` in front of the game's command: the launch option `nr-setup` prints, `"<folder>/nr-run" %command%`, which starts the daemon with the game. From a clone, `dist-tools/nr-run` the same way, or the launch option `nr-photo --steam` prints |
 | Controls | the panel in the game (Insert opens it, Home turns NR on and off), and the setup window's NR controls | `nr-panel`, `nr-ctl`, and `nr-toggle` on a key |
 | Modes | live | live, and the photo mode |
 | Taking it out | **Remove NR** puts the game's folder back as it was | remove the launch option |
@@ -96,7 +96,8 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
 
 ## Build
 
-**Windows users** need no build: the release carries everything ([README](../README.md)).
+**Players** need no build, on Windows or on Linux: the releases carry what NR runs
+([README](../README.md)).
 To build it yourself, the [Windows quick start](WINDOWS-QUICKSTART.md) covers the MSVC
 build, the first Vulkan launch, the effect toggle and a diagnostic report. The commands below
 are the Linux setup.
@@ -181,8 +182,9 @@ still needed. For exact checks and paired benchmarks, see
 
 Two processes: a **daemon** that holds the model, and a **Vulkan layer** inside the game
 that hands it each frame. They meet over a Unix socket on Linux and a named pipe
-on Windows, where the setup window does all of what follows
-([release quick start](RELEASE-QUICKSTART.md)).
+on Windows. A release does all of what follows: on Windows the setup window
+([release quick start](RELEASE-QUICKSTART.md)), on Linux `nr-setup` and `nr-run`
+([Linux guide](LINUX-QUICKSTART.md)).
 
 ```sh
 python3 src/layer/nr_daemon.py --settings /tmp/nr_settings.json
@@ -439,8 +441,9 @@ no daemon, and a daemon can be idle with the trigger down.
 
 **The game runs but the picture never changes.** The layer only attaches with
 `ENABLE_NR_LAYER=1` in the *game's* environment. Steam launches the game as a child of
-the client, so exporting it in your shell does not reach it — use the launch option
-`src/layer/nr-photo --steam <appid>` prints, or launch Proton directly with `--proton`.
+the client, so exporting it in your shell does not reach it — put `nr-run` in front of
+`%command%` in the launch option (the release's, or `dist-tools/nr-run` in a clone), or use the
+one `src/layer/nr-photo --steam <appid>` prints.
 
 **A 32-bit game (D3D9 through DXVK) does not load the layer.** It needs the 32-bit
 library, which `make` builds only where a 32-bit compiler and a 32-bit Vulkan loader are
@@ -553,7 +556,7 @@ make test                      # every check, once
 XMX_STAGING=1 make test-gpu    # the ones that open the device, with its buffers unmapped
 ```
 
-72 checks on Linux, including the layer's wire protocol, the native host passes
+80 checks on Linux, including the layer's wire protocol, the native host passes
 against the NumPy they replace byte for byte, the interface mask down to the
 byte, the temporal path against MLX-DLSS's own composition, and the panel driven through
 a pseudo-terminal. The pages are checked too: the knob and frame-time tables in
