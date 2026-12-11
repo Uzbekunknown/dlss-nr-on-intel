@@ -161,14 +161,24 @@ def check_frame_lines(texe: pathlib.Path) -> None:
         "host": python_line(1280, 720, 64, 1.0, "gpu-image-host", **vulkan),
         # A host frame's interface mask, held count and active area as the GPU path gives them.
         "masked": python_line(1280, 720, 64, 1.0, "gpu-image-host", interface=(57600, 921600), **vulkan),
+        # A letterboxed host frame: the crop, 80 rows of bars, after the network's time.
+        "boxed": python_line(1280, 720, 64, 1.0, "gpu-image-host", crop=(40, 680, 0, 1280), **vulkan),
+        "boxed_d3d12": python_line(1920, 1080, 37, 0.4, "gpu-shared-d3d12", crop=(0, 1080, 120, 1800), **d3d12),
     }
     for name, line in want.items():
         assert got.get(name) == line, f"{name}:\n  C:      {got.get(name)!r}\n  Python: {line!r}"
     head, middle = nr_daemon.gpu_line(1920, 1080, 37, Live(0.4), d3d12, "gpu-shared-d3d12")
     assert (got["head"], got["middle"]) == (head, middle), (got["head"], got["middle"], head, middle)
+    # and pillarboxed: the steady frames' line says the letterbox where the whole line does
+    _, boxed = nr_daemon.gpu_line(1920, 1080, 37, Live(0.4), dict(d3d12, crop=(0, 1080, 120, 1800)),
+                                  "gpu-shared-d3d12")
+    assert got["boxed_middle"] == boxed, (got["boxed_middle"], boxed)
+    assert got["boxed_middle"].startswith("letterbox 0px of rows and 240px of columns skipped  network ")
+    assert "+0ms  letterbox 80px of rows and 0px of columns skipped  network " in got["boxed"], got["boxed"]
 
     assert "  interface 6% left alone  cut " in got["masked"], got["masked"]
-    order = ["d3d12", "steady", "shrunk", "vulkan", "fenced", "host", "masked"]
+    order = ["d3d12", "steady", "boxed_d3d12", "boxed_steady", "shrunk", "vulkan", "fenced", "host",
+             "masked", "boxed"]
     state = windows_wizard_core._new_log_state()
     for name in order:
         windows_wizard_core._parse_log_line(state, got[name])
@@ -178,7 +188,7 @@ def check_frame_lines(texe: pathlib.Path) -> None:
     groups = player_reports.frames("\n".join(got[name] for name in order))
     assert sum(g["frames"] for g in groups) == len(order), groups
     steady = [g for g in groups if g["output"] == [1920, 1080]]
-    assert len(steady) == 1 and steady[0]["frames"] == 2 and steady[0]["transport"] == "gpu-shared-d3d12", groups
+    assert len(steady) == 1 and steady[0]["frames"] == 4 and steady[0]["transport"] == "gpu-shared-d3d12", groups
     print("test_daemon_c.py: OK frame lines (Python's word for word; setup and Save report read them)")
 
 
@@ -652,7 +662,8 @@ def check_masks_and_ten_bits(dexe: pathlib.Path) -> None:
     if not exact:
         daemons = daemons[1:]
     reference_name = daemons[0][0]
-    left_alone = re.compile(r"  interface (\d+)% left alone")
+    left_alone = re.compile(r"  interface (\d+)% left alone|  letterbox (\d+)px of rows and (\d+)px of "
+                            r"columns skipped")
     for settings_text in ('{"profile": "natural", "render_scale": 0.5}',
                           '{"profile": "natural", "render_scale": 0.5, "detail_strength": 0.6, '
                           '"colour_strength": 1.4, "intensity": 1.3}',
@@ -699,7 +710,10 @@ def check_masks_and_ten_bits(dexe: pathlib.Path) -> None:
                 assert log.count("mask dropped") == 1, f"{name} daemon:\n{log}"
                 logs[name] = [left_alone.findall(line) for line in frame_lines]
         assert all(logs[name] == logs[reference_name] for name in logs), logs
-        assert [bool(m) for m in logs[reference_name]] == [False] * 4 + [True] * 3 + [False] + [True] * 2, logs
+        # each frame's interface share and letterbox, as (share, "", "") and ("", rows, columns)
+        said = [[(bool(share), bool(rows)) for share, rows, _ in notes] for notes in logs[reference_name]]
+        assert said == [[(False, True)]] * 4 + [[(True, False)]] * 3 + [[]] \
+            + [[(True, False), (False, True)]] * 2, logs
         for index, (magic, vk_format, payload, _) in enumerate(sequence):
             reference = answers[reference_name][index]
             assert reference != payload, f"frame {index} came back unchanged"

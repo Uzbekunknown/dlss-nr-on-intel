@@ -131,6 +131,10 @@ struct nr_frame_line {
 	 * as the scene standing still): "  interface N% left alone", as the CPU path's line. */
 	int has_interface;
 	double interface_share;
+	/* The rows and columns the letterbox left out of the frame's passes: "  letterbox Npx of rows
+	 * and Mpx of columns skipped" after the network's time where either is not 0, as every frame
+	 * line has it (`letterbox_note`), and first in `middle` for the steady frames' lines. */
+	int rows_skipped, columns_skipped;
 };
 /* The whole line, without its newline; the length written, or -1 when `cap` is too small. */
 int nr_format_frame_line(const struct nr_frame_line *f, char *out, size_t cap);

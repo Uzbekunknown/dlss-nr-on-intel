@@ -368,6 +368,15 @@ static void print_frame_lines(void)
 	/* The same frame as libxmx's `xmx_serve` writes a steady one, its numbers between the parts. */
 	printf("steady\t%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c\n",
 	       head, 0.0551, 0.00112, 43.0, middle, 4.391, 0.069, "moved", "", "", "");
+	/* The same frame pillarboxed, 120 columns either side: the letterbox's words first in the
+	 * second part, so that the steady frames say them where the line does. */
+	f.columns_skipped = 240;
+	nr_format_line_parts(&f, head, sizeof head, middle, sizeof middle);
+	printf("boxed_middle\t%s\n", middle);
+	printf("boxed_steady\t%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c\n",
+	       head, 0.0551, 0.00112, 43.0, middle, 4.391, 0.069, "moved", "", "", "");
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("boxed_d3d12\t%s\n", line);
 
 	/* A shrunk frame at the game's reset, its cut past the limit, at a scale float rounds. */
 	memset(&f, 0, sizeof f);
@@ -400,6 +409,11 @@ static void print_frame_lines(void)
 	f.has_interface = 1; f.interface_share = 57600.0 / 921600.0;
 	nr_format_frame_line(&f, line, sizeof line);
 	printf("masked\t%s\n", line);
+	/* A letterboxed host frame, 80 rows of bars, as Dead or Alive 5 draws in a 4:3 window. */
+	f.has_interface = 0;
+	f.rows_skipped = 80;
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("boxed\t%s\n", line);
 }
 
 /* `--live-defaults`: the live settings a C daemon starts from, which test_daemon_c.py holds to

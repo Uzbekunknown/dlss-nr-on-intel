@@ -1529,8 +1529,7 @@ def process(connection, backend, args, width, height, vk_format, *, masked=False
                                                nr_frame.release_slope(live.release))
                 hold += f", released {100 * float((kept == 0).mean()):.0f}%"
             note += f"  gate {gate:.3f}{hold}, cut {args.history.cut:.4f}"
-    box = "" if not boxed else (f"  letterbox {height - (bottom - top)}px of rows and "
-                               f"{width - (right - left)}px of columns skipped")
+    box = letterbox_note(width, height, (top, bottom, left, right))
     # in+run+out: the two host transfers around the graph. They are a memcpy where the GPU
     # shares this memory and a trip across PCIe where it does not, and a single frame time
     # cannot tell those apart — which is exactly the question on a discrete card.
@@ -1764,6 +1763,18 @@ def end_with_game():
     return thread
 
 
+def letterbox_note(width, height, crop):
+    """The rows and columns a letterbox left out of the frame's passes, as every frame line says
+    them after the network's time; "" where the crop is the whole frame or none is known."""
+    if crop is None:
+        return ""
+    top, bottom, left, right = crop
+    rows, columns = height - (bottom - top), width - (right - left)
+    if not rows and not columns:
+        return ""
+    return f"  letterbox {rows}px of rows and {columns}px of columns skipped"
+
+
 def print_gpu_frame(width, height, vk_format, live, metrics, transport):
     nw, nh = metrics["network"]
     # The interface mask, where one was used and not dropped: the CPU path's words.
@@ -1772,7 +1783,8 @@ def print_gpu_frame(width, height, vk_format, live, metrics, transport):
                  if held is not None and held[0] / held[1] <= MASK_COVERAGE_LIMIT else "")
     print(f"{width}x{height} {FORMATS[vk_format][1]} in {metrics['total_seconds']:.3f}s  "
           f"change {change_text(metrics.get('change'))}{interface}  cut {metrics['cut']:.4f}  "
-          f"gpu 0+{metrics['network_ms']:.0f}+0ms  network {nw}x{nh} scale {live.render_scale:g} "
+          f"gpu 0+{metrics['network_ms']:.0f}+0ms{letterbox_note(width, height, metrics.get('crop'))}  "
+          f"network {nw}x{nh} scale {live.render_scale:g} "
           f"transport={transport} image prep={metrics['preprocess_ms']:.3f}ms "
           f"compose={metrics['compose_ms']:.3f}ms "
           f"history={('moved' if metrics.get('motion') else 'still') if metrics.get('history') else 'none'}"
@@ -1800,8 +1812,11 @@ def gpu_line(width, height, vk_format, live, metrics, transport):
     if not metrics.get("in_c") or metrics.get("change") is not None:
         return None
     nw, nh = metrics["network"]
+    # C writes "gpu 0+N+0ms  " before the second part: the letterbox's words go first in it.
+    box = letterbox_note(width, height, metrics.get("crop"))
     return (f"{width}x{height} {FORMATS[vk_format][1]} in ",
-            f"network {nw}x{nh} scale {live.render_scale:g} transport={transport} image prep=")
+            (f"{box[2:]}  " if box else "")
+            + f"network {nw}x{nh} scale {live.render_scale:g} transport={transport} image prep=")
 
 
 def _end_with_game_posix(pid):

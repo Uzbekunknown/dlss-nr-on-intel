@@ -81,6 +81,22 @@ class Digest(unittest.TestCase):
         self.assertIsNone(cpu["prep_ms"])
         self.assertEqual(cpu["field"], [960, 576])
 
+    def test_frames_of_a_letterboxed_game(self):
+        """A letterboxed frame names the rows and columns its passes left out between the network's
+        time and its field, on the CPU path and, since 2026-12-12, on the GPU path; until then the
+        CPU path's lines of a letterboxed game were counted as no frame."""
+        log = "\n".join([
+            "640x360 A2B10G10R10_UNORM_PACK32 in 0.04s  change off  no history, cut 0.0000  gpu 0+11+0ms"
+            "  letterbox 80px of rows and 0px of columns skipped  network 320x320 scale 0.5",
+            "640x360 A2B10G10R10_UNORM_PACK32 in 0.012s  change off  cut 0.0122  gpu 0+10+0ms  letterbox 80px"
+            " of rows and 0px of columns skipped  network 320x320 scale 0.5 transport=gpu-image-host image"
+            " prep=1.093ms compose=0.802ms history=still"])
+        frames = {f["transport"]: f for f in P.frames(log)}
+        self.assertEqual((frames["cpu"]["frames"], frames["cpu"]["network_ms"]), (1, 11))
+        gpu = frames["gpu-image-host"]
+        self.assertEqual((gpu["frames"], gpu["field"], gpu["prep_ms"], gpu["compose_ms"]),
+                         (1, [320, 320], 1.09, 0.8))
+
 
 class Probe(unittest.TestCase):
     TEXT = """physical devices: 2

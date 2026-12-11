@@ -1064,9 +1064,13 @@ int nr_format_line_parts(const struct nr_frame_line *f, char *head, size_t head_
 {
 	int a = snprintf(head, head_cap, "%ux%u %s in ", f->width, f->height,
 			 nr_format_name(f->vk_format));
-	/* Python's `{:g}`: six significant digits, as C's %g. */
-	int b = snprintf(middle, middle_cap, "network %dx%d scale %g transport=%s image prep=",
-			 f->network_w, f->network_h, f->render_scale, f->transport);
+	/* The letterbox's words, then the network; Python's `{:g}`: six significant digits, as C's %g. */
+	char box[96] = "";
+	if (f->rows_skipped || f->columns_skipped)
+		snprintf(box, sizeof box, "letterbox %dpx of rows and %dpx of columns skipped  ",
+			 f->rows_skipped, f->columns_skipped);
+	int b = snprintf(middle, middle_cap, "%snetwork %dx%d scale %g transport=%s image prep=",
+			 box, f->network_w, f->network_h, f->render_scale, f->transport);
 	return (a < 0 || (size_t)a >= head_cap || b < 0 || (size_t)b >= middle_cap) ? -1 : 0;
 }
 

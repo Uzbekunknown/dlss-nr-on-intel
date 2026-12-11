@@ -950,6 +950,8 @@ static void print_gpu_frame_line(const struct nr_img_pipe *p, uint32_t w, uint32
 	f.shrunk = shrunk;
 	f.joined = L->joined;
 	f.in_c = L->in_c;
+	f.rows_skipped = (int)h - (L->crop.bottom - L->crop.top);
+	f.columns_skipped = (int)w - (L->crop.right - L->crop.left);
 	if (p->interface_area > 0) {
 		double share = (double)p->interface_count / (double)p->interface_area;
 		f.has_interface = share <= NR_MASK_COVERAGE_LIMIT;
@@ -1506,6 +1508,9 @@ static void serve_line_parts(const struct daemon_state *ds, const struct nr_gpu_
 	f.network_h = ds->img_pipe.last.network_h;
 	f.render_scale = (double)ds->watcher.live.render_scale;
 	f.transport = nr_transport_name(ctx->version);
+	const struct nr_crop *crop = &ds->img_pipe.last.crop;
+	f.rows_skipped = (int)ctx->height - (crop->bottom - crop->top);
+	f.columns_skipped = (int)ctx->width - (crop->right - crop->left);
 	(void)nr_format_line_parts(&f, s->head, sizeof s->head, s->middle, sizeof s->middle);
 	snprintf(s->newline, sizeof s->newline, "\n");
 }

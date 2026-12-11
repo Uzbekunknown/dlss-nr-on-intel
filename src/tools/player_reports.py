@@ -39,7 +39,9 @@ GAME_FIELDS_MP = 0.45
 
 # The daemon's line for each frame (nr_daemon.process_connection, and print_gpu_frame on the
 # GPU path, which also gives the passes around the network).
+# A letterboxed frame says which rows and columns its passes left out between the two.
 FRAME = re.compile(r"(\d+)x(\d+) \S+ in ([0-9.]+)s\b.*?gpu (\d+)\+(\d+)\+(\d+)ms\s+"
+                   r"(?:letterbox \d+px of rows and \d+px of columns skipped\s+)?"
                    r"network (\d+)x(\d+) scale ([0-9.]+)(.*)$")
 GPU_PASSES = re.compile(r"transport=(\S+) image prep=([0-9.]+)ms compose=([0-9.]+)ms")
 
