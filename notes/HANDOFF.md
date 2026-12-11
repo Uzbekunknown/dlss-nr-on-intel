@@ -298,6 +298,59 @@ under that date. A closed item is deleted; its entry keeps the story.
 
 ---
 
+## The letterbox in the GPU path's frame lines, both daemons; Save report counts letterboxed frames; Dead or Alive 5 letterboxed on both daemons (2026-12-12, later, Linux, branch `newnr`)
+
+At the owner's word. Arc 140V, Mesa 26.2.7, Linux 7.2.15.
+
+- **The frame line** (`5a3d300`): the CPU path's says `letterbox Npx of rows and Mpx of columns
+  skipped` after the network's time; the GPU path's said nothing in either daemon, though both
+  crop the bars the same way (`image_stats.comp`'s scans; `nr_stats_scan_letterbox` in C). Both
+  say it now, in the same words and place (`letterbox_note`; `nr_frame_line`'s `rows_skipped` and
+  `columns_skipped`), and so do the steady frames `xmx_serve` answers: first in `gpu_line`'s
+  second part and in `serve_line_parts`'.
+- **Save report counted no letterboxed frame**, on the CPU path either: `player_reports.FRAME`
+  wanted `network` right after the network's time. It takes the letterbox now. Setup's status
+  (`windows_wizard_core`) read those lines already, and `speed_test.py`'s pattern lets anything
+  stand there.
+- **Tests:** `test_daemon_c.py`'s frame lines: a letterboxed host frame, and a pillarboxed D3D12
+  frame's line and its steady parts, C's against Python's and through both parsers;
+  `check_masks_and_ten_bits` compares the letterbox's words in the three daemons' lines, and fails
+  with the C daemon's left out; `test_player_reports.py`: a letterboxed CPU and GPU line counted.
+- **Dead or Alive 5 LR letterboxed** (DirectX 9, 32-bit, Proton Experimental): `DOA5LR.ini`'s
+  `RESOLUTION` set to 1024x768 for the run and put back after, the file's SHA-256 as before.
+  Launched from Steam with the owner's launch option as it is (the checkout's layer and a daemon
+  on `/tmp/nr_layer.sock`), the daemon started by hand, network B at render scale 0.4.
+  - The C daemon: 3678 frames, none turned down, 15 ms a frame (the median; the network 12).
+    2913 said `letterbox 192px of rows and 0px of columns skipped`, the 1024x576 picture inside
+    the window; 26 a pillarbox of 154 or 169 columns; the other 739, before and between, the
+    game's screens that fill the window or fade (a dark frame is not a letterbox: `active_region`'s
+    half).
+  - Then the Python daemon on the same socket, the game running on: 1764 frames, every one on the
+    GPU image path with `letterbox 192px ...`, none turned down, 16 ms.
+  - Captures of the window with NR on and off: the 96 rows above and below 0 in every channel in
+    all four. The game was playing a fight by itself, so on against off says nothing of NR's
+    change.
+  - Closed by its window's X; no daemon, trigger or screen inhibitor left running.
+- **What the letterbox costs** (one process a measure, the order alternated in the second,
+  performance profile; not a timing as section 4 asks):
+  - Its check, every frame, recorded in the decode's submit: 0.014-0.033 ms of the GPU's time at
+    1024x768 to 2560x1440. The full scan, at a size's first frame or when the bars move: 0.16-0.39
+    ms of the GPU's, 0.25-0.56 ms with its own submit and wait.
+  - What its crop saves: the same 1024x768 frame with black bars (1024x576 inside) and with them
+    lifted to level 3 (the whole frame processed), B, `process_host`'s median. At render scale
+    0.4, 15.0 ms either way: the field is 448x320 both times (`min_extent`'s 320), and the
+    full-size passes give back 0.1 ms. At 0.5, 16.1 against 17.8 (512x320 against 512x384); at
+    1.0, 45.2 against 60.8 (1024x576 against 1088x768).
+- **Checked:** `make` with no warning; `make test` 80 of 80; `XMX_STAGING=1 make test-gpu` 46 of
+  46; publish_check, claims_check, build_check, knob_doc, `git diff --check`; GitHub's run
+  48868201546 of `5a3d300` on `ci`: Linux (gcc 13.3) and Windows (MSVC) built with no warning and
+  passed their CPU checks.
+- **Not run:** Windows; Dead or Alive 5 with `NR_LAYER_UI_MASK=1`, which its launch option, the
+  owner's, does not set (Steam shut down to write it, or a run by hand).
+
+**Next on Linux:** a game with `NR_LAYER_UI_MASK=1` on the C daemon. **Next on Windows:** as the
+entry below says, and `src/tools/test_player_reports.py`.
+
 ## Masked and ten-bit host frames on the GPU image path, in both daemons; the C daemon without a CPU path (2026-12-12, Linux, branch `newnr`)
 
 At the owner's word (12-11): no CPU image path in C; a frame with the layer's interface mask and a
