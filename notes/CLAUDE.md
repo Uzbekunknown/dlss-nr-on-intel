@@ -16,8 +16,9 @@ swapchain, correlating 0.981311 with the CPU reference (`notes/phase34-doa5.md`)
 not through NGX, which needs an NVIDIA GPU, but through a Vulkan layer at `vkQueuePresentKHR`
 that hands each presented frame to a daemon holding the model and writes the answer back into
 the swapchain: DirectX 8-11 through DXVK, DirectX 12 through VKD3D-Proton on Linux and through
-the game's own XeSS on Windows (`src/xess`). Releases are for Windows since 2026-10-09; on Linux
-it is built from source (`docs/DEVS.md`).
+the game's own XeSS on Windows (`src/xess`). Releases are for Windows since 2026-10-09, and for
+Linux too since 0.0.8.1 (2026-12-11): an archive with `nr-setup` and `nr-run`
+(`docs/LINUX-QUICKSTART.md`); `docs/DEVS.md` is the build from source.
 
 ## Hardware (probed — trust these values)
 

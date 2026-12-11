@@ -69,7 +69,7 @@ is deleted here, and its entry keeps the story.
 
 ---
 
-## Where things stand (2026-12-04)
+## Where things stand (2026-12-11)
 
 - **It runs on Linux with Mesa and on Windows with Intel's driver**: here on an Arc 140V (Lunar
   Lake), and on players' Arc B- and A-series cards. A Vulkan layer hands each presented frame to a
@@ -78,18 +78,23 @@ is deleted here, and its entry keeps the story.
   through a proxy in front of the game's own upscaler, XeSS (`src/xess`, since 0.0.2) or FSR 3.1
   (since 0.0.6), which composes NR's change on the upscaler's output before the interface
   (`mode=after`).
-- **Releases are for Windows**: v0.0.1 (`7f9c364`), v0.0.1.1 (`f9ec5f1`), v0.0.1.2 (`2f90064`),
+- **Releases**: for Windows, v0.0.1 (`7f9c364`), v0.0.1.1 (`f9ec5f1`), v0.0.1.2 (`2f90064`),
   v0.0.1.3 (`d89563f`), v0.0.2 (`81b0a59`), v0.0.3 (`86a5799`), v0.0.3.1 (`c0b7f9d`), v0.0.4
-  (`8232603`), v0.0.5 (`bb9317b`), v0.0.6 (`c473048`), v0.0.7 (`921d975`) and **v0.0.8**
-  (`192fdfa`, 12-04, the latest): a ZIP with the setup window, DXVK 3.1.1, both layers, a
-  `vulkan-1.dll` proxy, NR's `libxess.dll` as `nr_xess.dll`, NR's `amd_fidelityfx_dx12.dll` as
-  `nr_ffx.dll`, and its own Python. What each brought is on its release page. Linux has run
-  `make test` green at the code of every release but 0.0.8's, which is green there with
-  `6268bf3`, a change only Linux's suite sees (below, 12-04); it builds from source there
-  (`docs/DEVS.md`). **0.0.7.5** (`70adb11`, 12-01) was a pre-release: a test build of `newnr` for
-  #53's OptiScaler custom upscalers (XMX-SR), its ZIP checked on the stand-in as a release's is.
-- **Branches.** `master` (the default), `alchemist` and `newnr` hold 0.0.8 and the notes to 12-04;
-  work lands on `newnr` first. 0.0.8 brought, over 0.0.7:
+  (`8232603`), v0.0.5 (`bb9317b`), v0.0.6 (`c473048`), v0.0.7 (`921d975`), v0.0.8 (`192fdfa`) and
+  **v0.0.8.1** (`a01389d`, 12-11, the latest), which is also the first for Linux. Windows' ZIP
+  holds the setup window, DXVK 3.1.1, both layers, a `vulkan-1.dll` proxy, NR's `libxess.dll` as
+  `nr_xess.dll`, NR's `amd_fidelityfx_dx12.dll` as `nr_ffx.dll`, and its own Python; Linux's
+  archive the layers, the libraries and the daemon, with `nr-setup` and `nr-run` (below, 12-07).
+  What each brought is on its release page. Linux has run `make test` green at the code of every
+  release but 0.0.8's, which is green there with `6268bf3` (below, 12-04), and 0.0.8.1's, green
+  with `1cd8e38` (below, 12-11): each a change only Linux's build or suite sees. **0.0.7.5**
+  (`70adb11`, 12-01) was a pre-release: a test build of `newnr` for #53's OptiScaler custom
+  upscalers (XMX-SR), its ZIP checked on the stand-in as a release's is.
+- **Branches.** `master` (the default), `alchemist` and `newnr` hold 0.0.8.1 and the notes to
+  12-11; work goes to `ci` first and lands on `newnr`. 0.0.8.1 brought, over 0.0.8: #59's exposure
+  texture (below, 12-08), setup's output in UTF-8 (#55) and `nr-xess.log` in Save report (#58)
+  (below, 12-05), the Linux release (below, 12-07), and the C daemon's sources, opt-in, its binary
+  in no release (below, 12-11). 0.0.8 brought, over 0.0.7:
   - NVIDIA's own DLL as a reference: parity, the activations between its passes, its knobs and
     history, render scale against its full picture (`phase74`, `phase75`, `phase76`);
   - the intensity's texts (NVIDIA stops at 1), and E4M3 rounding by a magic constant on both
@@ -168,11 +173,12 @@ under that date. A closed item is deleted; its entry keeps the story.
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
 
 **Linux**
-- The Linux release (below, 12-07): 0.0.8.1's archive is built from `a01389d` and checked, and
-  games ran from Steam itself with its `nr-run` (below, 12-11); it goes out beside the Windows ZIP
-  at the owner's word. Not run: another distribution, a B580 or A-series card under Mesa, a
-  DirectX 12 game through VKD3D-Proton (Cyberpunk 2077 waits on a Steam Cloud save from another
-  device, below, 12-11).
+- The Linux release, out since 0.0.8.1 (below, 12-11): not yet run on another distribution, on a
+  B580 or A-series card under Mesa, or with a DirectX 12 game through VKD3D-Proton (Cyberpunk 2077
+  waits on a Steam Cloud save from another device, below, 12-11).
+- `docs/DEVS.md`'s table of the two systems still says Linux installs from source and starts a
+  game with the launch option `nr-photo --steam` prints; the release's `nr-setup` and `nr-run` are
+  not in it (below, 12-11).
 - `nr-run` starts the daemon with Steam's environment, `LD_PRELOAD` included: Steam's 64-bit
   overlay loads into the daemon, and the 32-bit one writes two `ld.so` errors at the top of each
   session's log. Frames are not affected (below, 12-11).
@@ -289,6 +295,37 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## 0.0.8.1 published, for Windows and, for the first time, Linux (2026-12-11, Linux, branch `newnr`)
+
+At the owner's word, with Windows' C: unlocked here as for 0.0.8.
+
+- **The ZIP, read from Linux** (`nr-rel\final-0.0.8.1` on the Windows side's C:, nothing written
+  there): 47 903 014 B, SHA-256 `281350c1...8e45844`, the one checked on Windows (below, 12-11);
+  1395 files under one folder; `release-metadata.json` 0.0.8.1 / `a01389d` / windows. No weights
+  and no NVIDIA file: the names that look like one are NumPy's own test data (two `.npz`),
+  MLX-DLSS's unpacker scripts and a licence. Its 287 files that git tracks are `a01389d`'s bytes,
+  CRLF aside, `README.md` being `docs/RELEASE-QUICKSTART.md` as `build_release.py` copies it.
+- **GitHub's run 48740597290 of `8b07682`** (on `ci`): Linux (gcc 13.3) and Windows (MSVC) built
+  with no warning and passed their CPU checks, so `1cd8e38` builds on both.
+- **Published:** the lightweight tag `v0.0.8.1` at `a01389d`; the release "DLSS-NR 0.0.8.1 for
+  Windows and Linux", Latest, with the ZIP and the Linux archive of the entry below, GitHub's
+  digests the files' own (`sha256:281350c1...8e45844`, `sha256:ff97f699...924ca0a`). The notes are
+  the Windows side's `work\pr-replies\release-notes-0.0.8.1.md` without its draft comment, the
+  archive's SHA-256 beside the ZIP's. Their Linux part (Python 3.10, the launch option `nr-setup`
+  prints, `nr-toggle` and `nr-panel`, Dead or Alive 5's esync and fsync) is what the README and
+  `nr-setup` say at `a01389d` and what ran here (below), so it stands as written.
+- `newnr`, `master` and `alchemist` fast-forwarded to `8b07682`, where `ci` was; then this entry,
+  through `ci`. The brief's "Releases are for Windows ...; on Linux it is built from source" says
+  the Linux release now.
+- **Found, not changed:** `docs/DEVS.md`'s table of the two systems still has Linux installed from
+  source and a game started with `nr-photo --steam`'s launch option (Open items).
+- **Not done:** the issues 0.0.8.1 answers (#55, #58, #59, #60) are not told it is out.
+
+**Next on Linux:** `nr-run`'s daemon without Steam's `LD_PRELOAD`; `docs/DEVS.md`'s table; a
+DirectX 12 game through VKD3D-Proton once the Steam Cloud save is settled. **Next on Windows:**
+`git fetch`, and `master`, `newnr` and `alchemist` fast-forwarded to GitHub's; `build_win.bat` with
+`1cd8e38` (GitHub's MSVC build of it printed no warning).
 
 ## Release 0.0.8.1 checked on Linux at `a01389d`: two fixes to the C daemon, the archive, games launched from Steam with `nr-run` (2026-12-11, Linux, branch `newnr`)
 
