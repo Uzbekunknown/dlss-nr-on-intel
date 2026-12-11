@@ -1016,3 +1016,41 @@ const char *nr_format_name(int vk_format)
 	default:                          return "UNKNOWN";
 	}
 }
+
+const char *nr_transport_name(uint32_t version)
+{
+	if (version == NR_GPU_D3D12_VERSION) return "gpu-shared-d3d12";
+	if (version == NR_GPU_FENCED_VERSION) return "gpu-shared-fence";
+	return "gpu-shared";
+}
+
+int nr_format_line_parts(const struct nr_frame_line *f, char *head, size_t head_cap,
+			 char *middle, size_t middle_cap)
+{
+	int a = snprintf(head, head_cap, "%ux%u %s in ", f->width, f->height,
+			 nr_format_name(f->vk_format));
+	/* Python's `{:g}`: six significant digits, as C's %g. */
+	int b = snprintf(middle, middle_cap, "network %dx%d scale %g transport=%s image prep=",
+			 f->network_w, f->network_h, f->render_scale, f->transport);
+	return (a < 0 || (size_t)a >= head_cap || b < 0 || (size_t)b >= middle_cap) ? -1 : 0;
+}
+
+int nr_format_frame_line(const struct nr_frame_line *f, char *out, size_t cap)
+{
+	char head[160], middle[224], change[32];
+	if (nr_format_line_parts(f, head, sizeof head, middle, sizeof middle) != 0) return -1;
+	if (f->has_change) snprintf(change, sizeof change, "%.5f", f->change);
+	else snprintf(change, sizeof change, "off");
+	int n = snprintf(out, cap,
+			 "%s%.3fs  change %s  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms "
+			 "history=%s%s%s%s%s%s",
+			 head, f->total_s, change, f->cut, f->network_ms, middle, f->prep_ms,
+			 f->compose_ms,
+			 f->history ? (f->motion ? "moved" : "still") : "none",
+			 f->game_reset ? " game-reset" : "",
+			 f->cut_over ? " cut-over" : "",
+			 f->shrunk ? " shrunk" : "",
+			 f->joined ? " joined" : "",
+			 f->in_c ? " c" : "");
+	return (n < 0 || (size_t)n >= cap) ? -1 : n;
+}

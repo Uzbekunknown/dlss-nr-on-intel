@@ -96,16 +96,18 @@ void nr_live_settings_default(struct nr_live_settings *live)
 {
 	if (!live) return;
 	memset(live, 0, sizeof(*live));
+	/* The Python daemon's own, `nr_knobs.KNOBS` and nr_daemon.py's arguments: a knob the settings
+	 * file leaves out must run as there (test_daemon_c.py holds them to nr_knobs). */
 	snprintf(live->profile, sizeof(live->profile), "standard");
 	live->intensity = 1.0f;
 	live->detail_strength = 1.0f;
 	live->colour_strength = 1.0f;
 	live->render_scale = 1.0f;
-	live->temporal = 0.8f;
-	live->cut_limit = 0.18f;
-	live->hold = 0.4f;
-	live->release = 8.0f;
-	live->min_extent = 128;
+	live->temporal = 1.0f;
+	live->cut_limit = 0.15f;
+	live->hold = 1.0f;
+	live->release = 24.0f;
+	live->min_extent = 320;
 }
 
 const struct nr_profile_desc *nr_profile_find(const char *name)

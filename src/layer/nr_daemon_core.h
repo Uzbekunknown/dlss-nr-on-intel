@@ -104,6 +104,33 @@ int nr_gpu_carries_motion(const struct nr_gpu_packet *pkt);
 
 const char *nr_format_name(int vk_format);
 
+/* `transport=` as the Python daemon's `gpu_frame_done` names it, by the client's protocol. */
+const char *nr_transport_name(uint32_t version);
+
+/* A frame's line as the Python daemon's `print_gpu_frame` writes it, word for word: setup's
+ * status (`windows_wizard_core._parse_log_line`) and Save report's digest
+ * (`player_reports.FRAME`) read it. */
+struct nr_frame_line {
+	unsigned width, height;
+	int vk_format;
+	double total_s;
+	int has_change;
+	double change;
+	double cut;
+	double network_ms;
+	int network_w, network_h;
+	double render_scale;      /* the settings' own, also for a frame run at scale 1 (SHRUNK) */
+	const char *transport;
+	double prep_ms, compose_ms;
+	int history, motion, game_reset, cut_over, shrunk, joined, in_c;
+};
+/* The whole line, without its newline; the length written, or -1 when `cap` is too small. */
+int nr_format_frame_line(const struct nr_frame_line *f, char *out, size_t cap);
+/* `gpu_line`: the line's two parts around its numbers, which the steady frames answered in C
+ * (`xmx_serve`) write with their own; 0, or -1 when a part does not fit. */
+int nr_format_line_parts(const struct nr_frame_line *f, char *head, size_t head_cap,
+			 char *middle, size_t middle_cap);
+
 #ifdef __cplusplus
 }
 #endif

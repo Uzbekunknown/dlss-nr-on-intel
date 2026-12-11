@@ -121,6 +121,79 @@ def check_host_parity(texe: pathlib.Path, dexe: pathlib.Path) -> None:
     print("test_daemon_c.py: OK host parity (--endpoint-key & --help)")
 
 
+def check_frame_lines(texe: pathlib.Path) -> None:
+    """The C daemon's frame lines are the Python daemon's word for word (`print_gpu_frame`, and the
+    two parts `gpu_line` gives the steady frames C answers), and setup's status and Save report's
+    digest read them: with the lines the C daemon printed before, both counted no frame."""
+    import contextlib
+    import io
+    sys.path.insert(0, str(ROOT / "src" / "tools"))
+    import player_reports
+    import windows_wizard_core
+
+    out = subprocess.check_output([str(texe), "--frame-lines"], text=True)
+    got = dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+
+    class Live:
+        def __init__(self, scale):
+            self.render_scale = scale
+
+    def python_line(width, height, fmt, scale, transport, **metrics):
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            nr_daemon.print_gpu_frame(width, height, fmt, Live(scale), metrics, transport)
+        return text.getvalue().rstrip("\n")
+
+    d3d12 = dict(network=(768, 448), total_seconds=0.0544, change=None, cut=0.00108, network_ms=42.4,
+                 preprocess_ms=4.3734, compose_ms=0.0702, history=True, motion=True, joined=True, in_c=True)
+    vulkan = dict(network=(512, 320), total_seconds=0.0171, change=0.0123456, cut=0.0, network_ms=12.0,
+                  preprocess_ms=1.2125, compose_ms=1.5)
+    want = {
+        "d3d12": python_line(1920, 1080, 37, 0.4, "gpu-shared-d3d12", **d3d12),
+        "shrunk": python_line(768, 432, 44, 0.45, "gpu-shared-d3d12", network=(768, 448), total_seconds=0.0249,
+                              change=None, cut=0.21875, network_ms=9.5, preprocess_ms=0.606, compose_ms=0.185,
+                              history=True, game_reset=True, cut_over=True, shrunk=True, joined=True, in_c=True),
+        "vulkan": python_line(1280, 720, 64, 1.0, "gpu-shared", **vulkan),
+        "fenced": python_line(1280, 720, 64, 1.0, "gpu-shared-fence", **vulkan),
+        "host": python_line(1280, 720, 64, 1.0, "gpu-image-host", **vulkan),
+    }
+    for name, line in want.items():
+        assert got.get(name) == line, f"{name}:\n  C:      {got.get(name)!r}\n  Python: {line!r}"
+    head, middle = nr_daemon.gpu_line(1920, 1080, 37, Live(0.4), d3d12, "gpu-shared-d3d12")
+    assert (got["head"], got["middle"]) == (head, middle), (got["head"], got["middle"], head, middle)
+
+    order = ["d3d12", "steady", "shrunk", "vulkan", "fenced", "host"]
+    state = windows_wizard_core._new_log_state()
+    for name in order:
+        windows_wizard_core._parse_log_line(state, got[name])
+    assert state["processed"] == len(order), state
+    assert state["network_shape"] == [512, 320], state["network_shape"]
+    assert state["last_frame"]["transport"] == "gpu-image-host", state["last_frame"]
+    groups = player_reports.frames("\n".join(got[name] for name in order))
+    assert sum(g["frames"] for g in groups) == len(order), groups
+    steady = [g for g in groups if g["output"] == [1920, 1080]]
+    assert len(steady) == 1 and steady[0]["frames"] == 2 and steady[0]["transport"] == "gpu-shared-d3d12", groups
+    print("test_daemon_c.py: OK frame lines (Python's word for word; setup and Save report read them)")
+
+
+def check_live_defaults(texe: pathlib.Path) -> None:
+    """The live settings a C daemon starts from are the knobs' own defaults: a knob the settings
+    file leaves out runs as in the Python daemon (they differed until 12-11, temporal 0.8 against
+    1.0 among them, and every frame with a history came out other than Python's)."""
+    import nr_knobs
+    out = subprocess.check_output([str(texe), "--live-defaults"], text=True)
+    got = dict(line.split(" ", 1) for line in out.splitlines() if line.strip())
+    assert set(got) == {k.name for k in nr_knobs.KNOBS}, (sorted(got), [k.name for k in nr_knobs.KNOBS])
+    for knob in nr_knobs.KNOBS:
+        value = got[knob.name]
+        if knob.kind == "number":
+            assert abs(float(value) - float(knob.default)) <= 1e-6 * max(1.0, abs(knob.default)), \
+                f"{knob.name}: C {value}, nr_knobs {knob.default}"
+        else:
+            assert value == knob.default, f"{knob.name}: C {value!r}, nr_knobs {knob.default!r}"
+    print("test_daemon_c.py: OK live defaults (nr_knobs' own)")
+
+
 def check_live_daemon(dexe: pathlib.Path) -> None:
     weights_a = ROOT / "work" / "mlxw" / "dlssnr-logical.safetensors"
     if not weights_a.is_file():
@@ -298,7 +371,8 @@ def check_live_daemon(dexe: pathlib.Path) -> None:
                 stop_proc(proc3)
                 drainer.join(timeout=2.0)
 
-        # 5. Vulkan layer auto-spawns native nr_daemon without NR_PYTHON / NR_DAEMON
+        # 5. Vulkan layer spawns the native nr_daemon when asked (NR_DAEMON_NATIVE=1), without
+        #    NR_PYTHON / NR_DAEMON
         layer_lib = ROOT / "work" / ("nr_layer.dll" if os.name == "nt" else "libnr_layer.so")
         if os.name == "nt" and layer_lib.is_file():
             import json
@@ -329,6 +403,7 @@ def check_live_daemon(dexe: pathlib.Path) -> None:
                 "VK_LAYER_PATH": str(tmp),
                 "VK_INSTANCE_LAYERS": "VK_LAYER_dlssnr_intel",
                 "NR_LAYER_SPAWN": "1",
+                "NR_DAEMON_NATIVE": "1",
                 "NR_LAYER_SOCKET": ep_layer,
                 "NR_SETTINGS": str(l_settings),
                 "NR_ROOT": str(ROOT),
@@ -381,6 +456,8 @@ def main() -> int:
     assert texe.is_file(), f"missing {texe}; build test_daemon_c first"
     assert dexe.is_file(), f"missing {dexe}; build nr_daemon first"
     check_host_parity(texe, dexe)
+    check_frame_lines(texe)
+    check_live_defaults(texe)
     if "--host-only" not in sys.argv:
         check_live_daemon(dexe)
     return 0

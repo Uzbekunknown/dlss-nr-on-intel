@@ -57,7 +57,8 @@ static int run_host_tests(void)
 	struct nr_live_settings def;
 	nr_live_settings_default(&def);
 	CHECK(strcmp(def.profile, "standard") == 0);
-	CHECK(def.min_extent == 128);
+	CHECK(def.min_extent == 320);   /* nr_knobs' own; test_daemon_c.py holds the rest to it */
+	CHECK(def.temporal == 1.0f && def.hold == 1.0f && def.release == 24.0f);
 	CHECK(nr_profile_find("standard") != NULL);
 	CHECK(nr_profile_find("hogwarts") != NULL);
 	CHECK(nr_profile_find("hogwarts")->has_automatic_mask == 1);

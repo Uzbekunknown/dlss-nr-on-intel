@@ -344,8 +344,81 @@ static void test_gpu_packet_validation(void)
 	printf("test_daemon_c: packet validation ok\n");
 }
 
+/* `--frame-lines`: the C daemon's frame lines for test_daemon_c.py, which holds them to the Python
+ * daemon's own (`print_gpu_frame`, `gpu_line`) and feeds them to setup's and Save report's parsers.
+ * Each line is "name<TAB>text". */
+static void print_frame_lines(void)
+{
+	struct nr_frame_line f;
+	char line[640], head[160], middle[224];
+
+	/* A D3D12 frame in C, along the game's motion. */
+	memset(&f, 0, sizeof f);
+	f.width = 1920; f.height = 1080; f.vk_format = NR_VK_FORMAT_R8G8B8A8_UNORM;
+	f.total_s = 0.0544; f.cut = 0.00108; f.network_ms = 42.4;
+	f.network_w = 768; f.network_h = 448; f.render_scale = 0.4f;
+	f.transport = nr_transport_name(NR_GPU_D3D12_VERSION);
+	f.prep_ms = 4.3734; f.compose_ms = 0.0702;
+	f.history = 1; f.motion = 1; f.joined = 1; f.in_c = 1;
+	if (nr_format_frame_line(&f, line, sizeof line) < 0) { printf("error\tformat\n"); return; }
+	printf("d3d12\t%s\n", line);
+	nr_format_line_parts(&f, head, sizeof head, middle, sizeof middle);
+	printf("head\t%s\n", head);
+	printf("middle\t%s\n", middle);
+	/* The same frame as libxmx's `xmx_serve` writes a steady one, its numbers between the parts. */
+	printf("steady\t%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c\n",
+	       head, 0.0551, 0.00112, 43.0, middle, 4.391, 0.069, "moved", "", "", "");
+
+	/* A shrunk frame at the game's reset, its cut past the limit, at a scale float rounds. */
+	memset(&f, 0, sizeof f);
+	f.width = 768; f.height = 432; f.vk_format = NR_VK_FORMAT_B8G8R8A8_UNORM;
+	f.total_s = 0.0249; f.cut = 0.21875; f.network_ms = 9.5;
+	f.network_w = 768; f.network_h = 448; f.render_scale = 0.45f;
+	f.transport = nr_transport_name(NR_GPU_D3D12_VERSION);
+	f.prep_ms = 0.606; f.compose_ms = 0.185;
+	f.history = 1; f.game_reset = 1; f.cut_over = 1; f.shrunk = 1; f.joined = 1; f.in_c = 1;
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("shrunk\t%s\n", line);
+
+	/* A Vulkan client's frame with the change metric on, no history, six submissions. */
+	memset(&f, 0, sizeof f);
+	f.width = 1280; f.height = 720; f.vk_format = 64;
+	f.total_s = 0.0171; f.has_change = 1; f.change = 0.0123456; f.cut = 0.0;
+	f.network_ms = 12.0; f.network_w = 512; f.network_h = 320; f.render_scale = 1.0f;
+	f.transport = nr_transport_name(NR_GPU_VERSION);
+	f.prep_ms = 1.2125; f.compose_ms = 1.5;
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("vulkan\t%s\n", line);
+	f.transport = nr_transport_name(NR_GPU_FENCED_VERSION);
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("fenced\t%s\n", line);
+	f.transport = "gpu-image-host";
+	nr_format_frame_line(&f, line, sizeof line);
+	printf("host\t%s\n", line);
+}
+
+/* `--live-defaults`: the live settings a C daemon starts from, which test_daemon_c.py holds to
+ * `nr_knobs.KNOBS`' defaults. */
+static void print_live_defaults(void)
+{
+	struct nr_live_settings live;
+	nr_live_settings_default(&live);
+	printf("render_scale %.9g\nmin_extent %d\nprofile %s\nintensity %.9g\ndetail_strength %.9g\n"
+	       "colour_strength %.9g\ntemporal %.9g\nhold %.9g\nrelease %.9g\ncut_limit %.9g\n",
+	       live.render_scale, live.min_extent, live.profile, live.intensity, live.detail_strength,
+	       live.colour_strength, live.temporal, live.hold, live.release, live.cut_limit);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--frame-lines") == 0) {
+		print_frame_lines();
+		return 0;
+	}
+	if (argc == 2 && strcmp(argv[1], "--live-defaults") == 0) {
+		print_live_defaults();
+		return 0;
+	}
 	if (argc == 3 && strcmp(argv[1], "--endpoint-key") == 0) {
 		char key[65], mname[1100];
 		if (nr_endpoint_key(argv[2], key) != 0 ||

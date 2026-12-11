@@ -591,8 +591,7 @@ static void ensure_daemon(void)
 #ifdef _WIN32
 	{
 		HMODULE hmod;
-		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-				       | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
 				       (LPCWSTR)(const void *)&ensure_daemon, &hmod)) {
 			WCHAR w[1024];
 			if (GetModuleFileNameW(hmod, w, 1024))
@@ -619,94 +618,72 @@ static void ensure_daemon(void)
 		if (slash) *slash = '\0';
 	}
 
-	const char *force_py = getenv("NR_DAEMON_PYTHON");
-	int prefer_native = !(force_py && strcmp(force_py, "1") == 0);
+	/* The Python daemon, unless the C one is asked for: NR_DAEMON_NATIVE=1, or NR_DAEMON naming
+	 * nr_daemon.exe (nr_daemon on Linux). No release ships it yet, and a game runs on it only by
+	 * that choice until games have run on it. It is looked for in NR_ROOT's work folder, then
+	 * beside this library, where a build puts both; never in a game's folder. */
+#ifdef _WIN32
+	const char *native_name = "nr_daemon.exe";
+#else
+	const char *native_name = "nr_daemon";
+#endif
+	const char *native_env = getenv("NR_DAEMON_NATIVE");
+	int want_native = native_env && strcmp(native_env, "1") == 0;
 	const char *env_daemon = getenv("NR_DAEMON");
+	const char *env_root = getenv("NR_ROOT");
 	int is_native = 0;
 	char daemon_buf[1024];
 	const char *daemon = NULL;
 
-	/* Inspect env NR_DAEMON: a custom script name (like daemon.py in tests) keeps Python;
-	 * empty or nr_daemon[.py/.exe] prefers a sibling native binary when present. */
 	if (env_daemon && *env_daemon) {
 		const char *base = env_daemon;
 		for (const char *p = env_daemon; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
 #ifdef _WIN32
-		int is_std_py = _stricmp(base, "nr_daemon.py") == 0;
-		int is_std_exe = _stricmp(base, "nr_daemon.exe") == 0 || _stricmp(base, "nr_daemon") == 0;
+		is_native = _stricmp(base, native_name) == 0;
 #else
-		int is_std_py = strcmp(base, "nr_daemon.py") == 0;
-		int is_std_exe = strcmp(base, "nr_daemon") == 0;
+		is_native = strcmp(base, native_name) == 0;
 #endif
-		if (is_std_exe && access(env_daemon, F_OK) == 0) {
-			daemon = env_daemon;
-			is_native = 1;
-		} else if (!is_std_py || !prefer_native) {
-			daemon = env_daemon;
-		} else {
-			/* Caller passed nr_daemon.py (e.g. nr-env.txt): check native beside it or beside us. */
-			char env_dir[1024];
-			snprintf(env_dir, sizeof env_dir, "%s", env_daemon);
-			char *es = NULL;
-			for (char *p = env_dir; *p; p++) if (*p == '/' || *p == '\\') es = p;
-			if (es) *es = '\0'; else snprintf(env_dir, sizeof env_dir, ".");
-#ifdef _WIN32
-			const char *bin_cands[6];
-			char cand_store[6][1024];
-			snprintf(cand_store[0], 1024, "%s/nr_daemon.exe", self_dir);
-			snprintf(cand_store[1], 1024, "%s/work/nr_daemon.exe", self_dir);
-			snprintf(cand_store[2], 1024, "%s/../work/nr_daemon.exe", self_dir);
-			snprintf(cand_store[3], 1024, "%s/nr_daemon.exe", env_dir);
-			snprintf(cand_store[4], 1024, "%s/../../work/nr_daemon.exe", env_dir);
-			snprintf(cand_store[5], 1024, "%s/../nr_daemon.exe", self_dir);
-#else
-			const char *bin_cands[6];
-			char cand_store[6][1024];
-			snprintf(cand_store[0], 1024, "%s/nr_daemon", self_dir);
-			snprintf(cand_store[1], 1024, "%s/work/nr_daemon", self_dir);
-			snprintf(cand_store[2], 1024, "%s/../work/nr_daemon", self_dir);
-			snprintf(cand_store[3], 1024, "%s/nr_daemon", env_dir);
-			snprintf(cand_store[4], 1024, "%s/../../work/nr_daemon", env_dir);
-			snprintf(cand_store[5], 1024, "%s/../nr_daemon", self_dir);
-#endif
-			for (int i = 0; i < 6; i++) bin_cands[i] = cand_store[i];
-			for (int i = 0; i < 6; i++) {
-				if (access(bin_cands[i], F_OK) == 0) {
-					snprintf(daemon_buf, sizeof daemon_buf, "%s", bin_cands[i]);
-					daemon = daemon_buf;
-					is_native = 1;
-					break;
-				}
-			}
-			if (!daemon) daemon = env_daemon;
+		daemon = env_daemon;
+	}
+	if (want_native && !is_native) {
+		char root_work[1024];
+		const char *dirs[2] = { NULL, self_dir };
+		if (env_root && *env_root) {
+			snprintf(root_work, sizeof root_work, "%s/work", env_root);
+			dirs[0] = root_work;
 		}
-	} else {
-		if (prefer_native) {
-#ifdef _WIN32
-			const char *ncands[] = { "/nr_daemon.exe", "/work/nr_daemon.exe",
-						 "/../work/nr_daemon.exe", "/../nr_daemon.exe" };
-#else
-			const char *ncands[] = { "/nr_daemon", "/work/nr_daemon",
-						 "/../work/nr_daemon", "/../nr_daemon" };
-#endif
-			for (size_t i = 0; i < sizeof ncands / sizeof *ncands; i++) {
-				snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, ncands[i]);
-				if (access(daemon_buf, F_OK) == 0) {
-					daemon = daemon_buf;
-					is_native = 1;
-					break;
-				}
+		for (int i = 0; i < 2 && !is_native; i++) {
+			if (!dirs[i]) continue;
+			char cand[1100];
+			snprintf(cand, sizeof cand, "%s/%s", dirs[i], native_name);
+			if (access(cand, F_OK) == 0) {
+				snprintf(daemon_buf, sizeof daemon_buf, "%s", cand);
+				daemon = daemon_buf;
+				is_native = 1;
 			}
 		}
-		if (!daemon) {
-			const char *cands[] = { "/nr_daemon.py", "/src/layer/nr_daemon.py",
-						"/../src/layer/nr_daemon.py" };
-			for (size_t i = 0; i < sizeof cands / sizeof *cands; i++) {
-				snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, cands[i]);
-				if (access(daemon_buf, R_OK) == 0) { daemon = daemon_buf; break; }
-			}
+		if (!is_native)
+			fprintf(stderr, "[nr_layer] NR_DAEMON_NATIVE=1, but no %s in NR_ROOT's work folder "
+				"or beside the layer: the Python daemon instead\n", native_name);
+	}
+	if (!daemon) {
+		/* Where the daemon sits relative to the library, in the layouts this tree and
+		 * its build produce:
+		 *   <dir>/nr_daemon.py              flat deployment
+		 *   <dir>/src/layer/nr_daemon.py    a checkout, library beside the sources
+		 *   ../src/layer/nr_daemon.py       `make` builds the library into work/ and
+		 *                                   prepare_layer.py points the manifest there,
+		 *                                   so work/ is the directory beside it
+		 * The first that exists wins. */
+		const char *cands[] = { "/nr_daemon.py", "/src/layer/nr_daemon.py",
+					"/../src/layer/nr_daemon.py" };
+		for (size_t i = 0; i < sizeof cands / sizeof *cands; i++) {
+			snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, cands[i]);
+			if (access(daemon_buf, R_OK) == 0) { daemon = daemon_buf; break; }
 		}
 		if (daemon) {
+			/* The root is derived by stripping two levels off this path, so it must
+			 * not still contain a ".." when that happens. */
 			char resolved[1024];
 #ifdef _WIN32
 			void *ok = _fullpath(resolved, daemon, sizeof resolved);
@@ -719,7 +696,7 @@ static void ensure_daemon(void)
 			}
 		}
 		if (!daemon) {
-			fprintf(stderr, "[nr_layer] could not find nr_daemon next to the "
+			fprintf(stderr, "[nr_layer] could not find nr_daemon.py next to the "
 				"layer; set NR_DAEMON to its path\n");
 			return;
 		}
@@ -729,7 +706,8 @@ static void ensure_daemon(void)
 	if (!is_native && (!py || !*py)) py = nr_default_python();
 
 	/* The daemon's module root is two levels above src/layer/nr_daemon.py; for a flat
-	 * deployment or native work/ binary it is the directory holding it. NR_ROOT overrides both. */
+	 * deployment it is the directory holding the script, and for the C daemon the folder above
+	 * its work/. NR_ROOT overrides them. */
 	char root_buf[1024];
 	const char *root = getenv("NR_ROOT");
 	if (!root || !*root) {
@@ -744,6 +722,12 @@ static void ensure_daemon(void)
 			slash = root_buf;
 			for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
 			*slash = '\0';
+		}
+		if (is_native) {
+			/* <root>/work/nr_daemon.exe, where a build and a release put it */
+			slash = NULL;
+			for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
+			if (slash && !strcmp(slash + 1, "work")) *slash = '\0';
 		}
 		root = root_buf;
 	}

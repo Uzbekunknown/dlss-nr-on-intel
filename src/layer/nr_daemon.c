@@ -716,8 +716,12 @@ struct nr_gpu_ctx {
 	uint64_t input_addr;
 	int motion_session;
 	int resets;
-	uint64_t last_d3d12_value;
-	uint64_t last_answered_value;
+	/* As the transport's `_Context`: a session that failed a frame takes no other until the
+	 * client's next HELLO; `value` is the D3D12 fence as the daemon last moved it (V + 1 after
+	 * frame V), `answered` the frame answered last, which a frame's motion must lead back to. */
+	int usable;
+	uint64_t value;
+	uint64_t answered;
 
 #ifdef _WIN32
 	HANDLE peer_proc;
@@ -849,7 +853,12 @@ struct daemon_state {
 	struct nr_settings_watcher watcher;
 	struct nr_gpu_ctx contexts[NR_MAX_GPU_CONTEXTS];
 	int gpu_only;
-	int no_serve_c;
+	int no_serve_c;      /* unless NR_SERVE_C=1 (and not NR_DAEMON_NO_SERVE_C=1): see where it is set */
+	int serve_trace;     /* NR_SERVE_C_TRACE=1: a line each time the steady frames end */
+	int game_resets;     /* the transport's GAME_RESETS: NR_DX12_CUT_TEST is not 1 */
+	struct nr_gpu_ctx *active;   /* the session whose frames the history holds */
+	char fallback[512];          /* the last reason said for a request turned down */
+	char serve_why[128];         /* the last reason said for steady frames not answered in C */
 
 	/* Staging buffers for legacy unmasked SDR fallback */
 	int legacy_in_buf;
@@ -910,22 +919,89 @@ static const char *short_fmt_name(uint32_t fmt)
 	}
 }
 
+/* `print_gpu_frame`'s line for the frame the pipeline answered last (`nr_format_frame_line`). A
+ * shrunk frame runs at scale 1, but its line gives the settings' scale, the one it was made at. */
 static void print_gpu_frame_line(const struct nr_img_pipe *p, uint32_t w, uint32_t h,
-				 uint32_t fmt, const struct nr_live_settings *live,
-				 double total_s, int shrunk)
+				 uint32_t fmt, float settings_scale, const char *transport,
+				 double total_s, int shrunk, int game_reset)
 {
 	const struct nr_img_last *L = &p->last;
-	double net_ms = L->network_ms;
-	printf("gpu     %ux%u %-10s [%s]  %.3fs  change %s  cut %.4f  gpu 0+%.0f+0ms  "
-	       "%dx%d  prep=%.3fms compose=%.3fms history=%s%s%s%s\n",
-	       w, h, short_fmt_name(fmt), live->profile, total_s,
-	       L->has_change ? "on" : "off", L->cut, net_ms,
-	       L->network_w, L->network_h, L->preprocess_ms, L->compose_ms,
-	       L->history ? (L->motion ? "moved" : "still") : "none",
-	       L->cut_over ? " cut-over" : "",
-	       shrunk ? " shrunk" : "",
-	       L->in_c ? " joined c" : " joined");
-	fflush(stdout);
+	struct nr_frame_line f;
+	memset(&f, 0, sizeof f);
+	f.width = w;
+	f.height = h;
+	f.vk_format = (int)fmt;
+	f.total_s = total_s;
+	f.has_change = L->has_change;
+	f.change = L->change;
+	f.cut = L->cut;
+	f.network_ms = L->network_ms;
+	f.network_w = L->network_w;
+	f.network_h = L->network_h;
+	f.render_scale = (double)settings_scale;
+	f.transport = transport;
+	f.prep_ms = L->preprocess_ms;
+	f.compose_ms = L->compose_ms;
+	f.history = L->history;
+	f.motion = L->motion;
+	f.game_reset = game_reset == 1;
+	f.cut_over = L->cut_over;
+	f.shrunk = shrunk;
+	f.joined = L->joined;
+	f.in_c = L->in_c;
+	char line[640];
+	if (nr_format_frame_line(&f, line, sizeof line) >= 0) {
+		printf("%s\n", line);
+		fflush(stdout);
+	}
+}
+
+static double now_seconds(void)
+{
+#ifdef _WIN32
+	static LARGE_INTEGER freq;
+	LARGE_INTEGER t;
+	if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+	QueryPerformanceCounter(&t);
+	return (double)t.QuadPart / (double)freq.QuadPart;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+/* `_reached`: wait for the client's queue to reach V; a session whose client never gets there,
+ * or whose value does not rise, ends. 0 reached, -1 not. */
+static int d3d12_reached(struct nr_gpu_ctx *ctx, uint64_t v, char *err, size_t err_cap)
+{
+	if (v <= ctx->value) {
+		ctx->usable = 0;
+		snprintf(err, err_cap, "a D3D12 frame's fence value must rise");
+		return -1;
+	}
+	int waited = xmx_sem_wait(ctx->ready_sem, v, NR_GPU_WAIT_NS);
+	if (waited) {
+		ctx->usable = 0;
+		if (waited < 0) snprintf(err, err_cap, "D3D12 fence wait: %s", xmx_error());
+		else snprintf(err, err_cap, "the game's queue never reached the frame's fence value");
+		return -1;
+	}
+	return 0;
+}
+
+/* `_pass_or_fail`: a D3D12 frame not answered; its fence still goes on to V + 1, with no stamp,
+ * so the client's queue moves on and its proxy keeps the upscaler's own picture. */
+static int d3d12_pass(struct nr_gpu_ctx *ctx, uint64_t v, char *err, size_t err_cap)
+{
+	if (d3d12_reached(ctx, v, err, err_cap) != 0) return -1;
+	if (xmx_sem_pass(ctx->ready_sem, v, v + 1ULL)) {
+		ctx->usable = 0;
+		snprintf(err, err_cap, "D3D12 fence pass: %s", xmx_error());
+		return -1;
+	}
+	ctx->value = v + 1ULL;
+	return 0;
 }
 
 static uint32_t ms_to_us_u32(double ms)
@@ -936,19 +1012,21 @@ static uint32_t ms_to_us_u32(double ms)
 	return (uint32_t)llround(us);
 }
 
-static void release_dangling_ownership(struct nr_gpu_ownership *own)
+/* A failed frame's buffers handed back to the client, as the transport's except blocks do: the
+ * client's semaphore or fence signalled, and no stamp, so a D3D12 proxy does not take the
+ * output for an answer. 0 when nothing was held or the release went out. */
+static int release_failed_ownership(struct nr_gpu_ownership *own)
 {
 	if (!own || !own->enabled || !own->acquired || own->released || xmx_device_lost())
-		return;
-	if (own->signal_sem >= 0 && own->signal_value > 0ULL) {
-		(void)xmx_external_release_at(own->external_a, own->external_b,
-					      own->signal_sem, own->signal_value,
-					      own->stamp_offset, (const char *)own->stamp,
-					      own->stamp_bytes);
-	} else {
-		(void)xmx_external_release(own->external_a, own->external_b, own->signal_sem);
-	}
+		return 0;
+	int rc;
+	if (own->signal_sem >= 0 && own->signal_value > 0ULL)
+		rc = xmx_external_release_at(own->external_a, own->external_b, own->signal_sem,
+					     own->signal_value, 0ULL, NULL, 0u);
+	else
+		rc = xmx_external_release(own->external_a, own->external_b, own->signal_sem);
 	own->released = 1;
+	return rc ? -1 : 0;
 }
 
 static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
@@ -978,19 +1056,35 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		}
 	}
 
+	struct nr_live_settings hello_live = ds->watcher.live;
+	if (pkt->version == NR_GPU_D3D12_VERSION && nr_gpu_shrunk(pkt))
+		hello_live.render_scale = 1.0f;   /* `_AtScaleOne`, as for its frames */
 	if (!nr_img_pipe_supported(&ds->img_pipe, (int)pkt->width, (int)pkt->height,
-				   (int)pkt->format, &ds->watcher.live, 0, 0, err, err_cap)) {
+				   (int)pkt->format, &hello_live, 0, 0, err, err_cap)) {
 		(void)reply_packet(conn, pkt->session, NR_GPU_UNSUPPORTED, 0u);
 		return 1;
 	}
 
 	cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
 
-	if (find_ctx(ds->contexts, pkt->pid, pkt->session)) {
-		snprintf(err, err_cap, "duplicate GPU session %llu for pid %u",
-			 (unsigned long long)pkt->session, pkt->pid);
-		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
-		return 1;
+	struct nr_gpu_ctx *existing = find_ctx(ds->contexts, pkt->pid, pkt->session);
+	if (existing) {
+		/* As the transport: a HELLO again for a session it holds is answered as the first was,
+		 * unless the session failed a frame (it needs the client's RELEASE first) or the
+		 * request names other buffers. */
+		if (!existing->usable || existing->version != pkt->version ||
+		    existing->width != pkt->width || existing->height != pkt->height ||
+		    existing->format != pkt->format || existing->input_memory != pkt->input_memory ||
+		    existing->output_memory != pkt->output_memory) {
+			snprintf(err, err_cap, existing->usable
+				 ? "GPU request metadata does not match imported session"
+				 : "GPU imported session requires cleanup before reuse");
+			(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
+			return 1;
+		}
+		if (reply_packet(conn, pkt->session, NR_GPU_SUCCESS, current_self_pid()) != 0)
+			snprintf(err, err_cap, "failed sending HELLO reply");
+		return 0;
 	}
 
 	int slot_idx = -1;
@@ -1027,6 +1121,7 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	ctx.output_memory = pkt->output_memory;
 	ctx.ready_handle = pkt->ready_sem;
 	ctx.done_handle = pkt->done_sem;
+	ctx.usable = 1;
 
 	if (pkt->version == NR_GPU_D3D12_VERSION) {
 		ctx.input_buf = xmx_buf_import_d3d12(pkt->pid, pkt->input_memory, pkt->input_alloc);
@@ -1068,6 +1163,10 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	ctx.peer_pidfd = open_pidfd_compat((pid_t)pkt->pid);
 #endif
 	ctx.active = 1;
+	if (ds->active == &ds->contexts[slot_idx]) {
+		nr_img_pipe_reset_history(&ds->img_pipe);
+		ds->active = NULL;
+	}
 	ds->contexts[slot_idx] = ctx;
 
 	uint32_t self_pid = current_self_pid();
@@ -1096,6 +1195,10 @@ static int handle_gpu_release(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		return 0;
 	}
 	int rc = close_ctx_resources(ctx, err, err_cap);
+	if (ds->active == ctx) {
+		nr_img_pipe_reset_history(&ds->img_pipe);
+		ds->active = NULL;
+	}
 	(void)reply_packet(conn, pkt->session, rc == 0 ? NR_GPU_SUCCESS : NR_GPU_FAILURE, 0u);
 	if (!ds->cfg.quiet && rc == 0) {
 		printf("gpu: released session %llu for pid %u\n",
@@ -1107,43 +1210,148 @@ static int handle_gpu_release(struct daemon_state *ds, struct nr_ipc_conn *conn,
 
 static int run_serve_c_loop(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
 			    const uint8_t req_bytes[144], const struct nr_live_settings *frame_live,
-			    struct nr_ipc_server *srv, struct nr_ipc_conn *out_handed,
+			    int shrunk, struct nr_ipc_server *srv, struct nr_ipc_conn *out_handed,
 			    char *err, size_t err_cap);
+
+/* The history goes with the session that held it (the transport's `reset_history`). */
+static void drop_history(struct daemon_state *ds)
+{
+	nr_img_pipe_reset_history(&ds->img_pipe);
+	ds->active = NULL;
+}
+
+/* A request the transport turns down (`_decline`): the history dropped, and the reason said once
+ * each time it changes, as the Python daemon's "GPU shared transport fallback" line. */
+static void gpu_decline_said(struct daemon_state *ds, const char *reason)
+{
+	drop_history(ds);
+	if (strcmp(ds->fallback, reason) != 0) {
+		snprintf(ds->fallback, sizeof ds->fallback, "%s", reason);
+		if (!ds->cfg.quiet) {
+			printf("GPU shared transport fallback: %s\n", reason);
+			fflush(stdout);
+		}
+	}
+}
+
+/* A FRAME that failed after its checks, as `_frame_d3d12`'s and `_frame_vulkan`'s except blocks
+ * take it: the session takes no other frame until the client's next HELLO, the history goes, and
+ * the client's queue is let go, a D3D12 client's fence on to V + 1 whatever happened. */
+static void gpu_frame_failed(struct daemon_state *ds, struct nr_gpu_ctx *ctx, uint64_t v,
+			     int reached, struct nr_gpu_ownership *own)
+{
+	ctx->usable = 0;
+	ctx->answered = 0ULL;
+	drop_history(ds);
+	if (ctx->version != NR_GPU_D3D12_VERSION) {
+		(void)release_failed_ownership(own);
+		return;
+	}
+	if (own && own->released && ctx->value < v + 1ULL)
+		ctx->value = v + 1ULL;   /* the frame's last submission signalled it */
+	if (!reached || xmx_device_lost() || ctx->value > v)
+		return;
+	int rc = (own && own->acquired && !own->released)
+		? release_failed_ownership(own)
+		: (xmx_sem_pass(ctx->ready_sem, v, v + 1ULL) ? -1 : 0);
+	if (rc == 0) ctx->value = v + 1ULL;
+}
+
+/* After a frame the pipeline answered: the buffers back to the client where the frame's last
+ * submission did not take them ("if own is None or not own.released" in the transport), with the
+ * stamp that tells a D3D12 proxy its output is NR's answer. */
+static int gpu_frame_release(struct nr_gpu_ctx *ctx, struct nr_gpu_ownership *own, uint64_t v,
+			     char *err, size_t err_cap)
+{
+	if (own->released) return 0;
+	int rc = 0;
+	if (ctx->version == NR_GPU_D3D12_VERSION) {
+		if (own->acquired)
+			rc = xmx_external_release_at(ctx->input_buf, ctx->output_buf, ctx->ready_sem, v + 1ULL,
+						     own->stamp_offset, (const char *)own->stamp,
+						     own->stamp_bytes);
+		else
+			rc = xmx_sem_pass(ctx->ready_sem, v, v + 1ULL);   /* nothing held: no stamp */
+	} else {
+		if (!own->acquired)
+			rc = xmx_external_acquire(ctx->input_buf, ctx->output_buf, own->wait_sem);
+		if (!rc)
+			rc = xmx_external_release(ctx->input_buf, ctx->output_buf, own->signal_sem);
+	}
+	if (rc) {
+		snprintf(err, err_cap, "GPU output ownership release: %s", xmx_error());
+		return -1;
+	}
+	own->acquired = 1;
+	own->released = 1;
+	return 0;
+}
+
+/* The steady frames' and a frame's game-side word on resets, for the pipeline: -1 where the game
+ * says nothing or NR_DX12_CUT_TEST=1 leaves the cut test alone to decide. */
+static int game_reset_word(const struct daemon_state *ds, struct nr_gpu_ctx *ctx,
+			   const struct nr_gpu_packet *pkt)
+{
+	if (!ds->game_resets || !nr_gpu_tells_resets(pkt)) return -1;
+	ctx->resets = 1;
+	return nr_gpu_reset_at(pkt) ? 1 : 0;
+}
 
 static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 			    const struct nr_gpu_header *hdr, const struct nr_gpu_packet *pkt,
 			    const uint8_t raw144[144], struct nr_ipc_server *srv,
 			    struct nr_ipc_conn *out_handed, char *err, size_t err_cap)
 {
+	int d3d12 = pkt->version == NR_GPU_D3D12_VERSION;
+	uint64_t v = d3d12 ? pkt->done_sem : 0ULL;   /* protocol 3: a FRAME's fence value V */
 	struct nr_gpu_ctx *ctx = find_ctx(ds->contexts, pkt->pid, pkt->session);
 	if (!ctx) {
 		snprintf(err, err_cap, "GPU frame has no matching imported session");
 		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
 		return 1;
 	}
-
 	if (ctx->version != pkt->version || ctx->width != pkt->width ||
 	    ctx->height != pkt->height || ctx->format != pkt->format ||
 	    ctx->input_alloc != pkt->input_alloc || ctx->output_alloc != pkt->output_alloc ||
 	    ctx->input_memory != pkt->input_memory || ctx->output_memory != pkt->output_memory ||
 	    ctx->ready_handle != pkt->ready_sem ||
-	    (ctx->version != NR_GPU_D3D12_VERSION && ctx->done_handle != pkt->done_sem)) {
-		snprintf(err, err_cap, "GPU frame descriptor mismatches HELLO");
+	    (!d3d12 && ctx->done_handle != pkt->done_sem)) {
+		snprintf(err, err_cap, "GPU request metadata does not match imported session");
 		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
 		return 1;
 	}
 
+	/* A frame the proxy made smaller itself (`shrink`, SHRUNK) runs at render scale 1, every
+	 * other knob as the settings have it, the minimum extent too (`_AtScaleOne`). */
 	struct nr_live_settings frame_live = ds->watcher.live;
-	int shrunk = (pkt->version == NR_GPU_D3D12_VERSION) && nr_gpu_shrunk(pkt);
-	if (shrunk) {
-		frame_live.render_scale = 1.0f;
-		frame_live.min_extent = 1;
-	}
+	int shrunk = d3d12 && nr_gpu_shrunk(pkt);
+	if (shrunk) frame_live.render_scale = 1.0f;
 	if (!nr_img_pipe_supported(&ds->img_pipe, (int)pkt->width, (int)pkt->height,
 				   (int)pkt->format, &frame_live, 0, 0, err, err_cap)) {
+		/* Turned down, and a D3D12 client's fence still goes on to V + 1 (`_pass_or_fail`),
+		 * or its queue would wait for this frame's answer for good. */
+		char reason[512];
+		snprintf(reason, sizeof reason, "%s", err);
+		if (d3d12 && d3d12_pass(ctx, v, err, err_cap) != 0) {
+			(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
+			return xmx_device_lost() ? -1 : 1;
+		}
+		gpu_decline_said(ds, reason);
 		(void)reply_packet(conn, pkt->session, NR_GPU_UNSUPPORTED, 0u);
-		return 1;
+		return 0;
 	}
+	ds->fallback[0] = '\0';
+	if (!ctx->usable) {
+		if (d3d12) (void)d3d12_pass(ctx, v, err, err_cap);
+		snprintf(err, err_cap, "GPU frame has no matching imported session");
+		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
+		return xmx_device_lost() ? -1 : 1;
+	}
+	if (ds->active != ctx) {
+		nr_img_pipe_reset_history(&ds->img_pipe);
+		ds->active = ctx;
+	}
+	double started = now_seconds();
 
 	struct nr_gpu_ownership own;
 	memset(&own, 0, sizeof(own));
@@ -1154,35 +1362,22 @@ static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	own.signal_sem = -1;
 
 	uint64_t motion_addr = 0ULL;
-	int game_reset = -1;
-
-	if (pkt->version == NR_GPU_D3D12_VERSION) {
-		uint64_t v = pkt->done_sem;
-		if (ctx->last_d3d12_value != 0ULL && v <= ctx->last_d3d12_value) {
-			snprintf(err, err_cap, "D3D12 fence value %llu did not advance past %llu",
-				 (unsigned long long)v, (unsigned long long)ctx->last_d3d12_value);
+	int game_reset = -1, reset_here = 0;
+	if (d3d12) {
+		if (d3d12_reached(ctx, v, err, err_cap) != 0) {
+			gpu_frame_failed(ds, ctx, v, 0, NULL);
 			(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
-			return 0;
+			return xmx_device_lost() ? -1 : 1;
 		}
 		if (!ctx->motion_session && nr_gpu_carries_motion(pkt) && ctx->input_addr != 0ULL)
 			ctx->motion_session = 1;
+		/* The offsets are followed only back to the frame the history holds. */
 		uint64_t before = nr_gpu_motion_from(pkt);
-		if (ctx->motion_session && before != 0ULL &&
-		    before == ctx->last_answered_value && ctx->input_addr != 0ULL) {
+		if (ctx->motion_session && before != 0ULL && before == ctx->answered &&
+		    ctx->input_addr != 0ULL)
 			motion_addr = ctx->input_addr + pkt->bytes;
-		}
-		if (!env_truthy("NR_DX12_CUT_TEST") && nr_gpu_tells_resets(pkt)) {
-			ctx->resets = 1;
-			game_reset = nr_gpu_reset_at(pkt) ? 1 : 0;
-		} else {
-			game_reset = -1;
-		}
-		if (xmx_sem_wait(ctx->ready_sem, v, NR_GPU_WAIT_NS) != 0) {
-			snprintf(err, err_cap, "xmx_sem_wait(%llu): %s",
-				 (unsigned long long)v, xmx_error());
-			(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
-			return xmx_device_lost() ? -1 : 0;
-		}
+		game_reset = game_reset_word(ds, ctx, pkt);
+		reset_here = nr_gpu_reset_at(pkt) ? 1 : 0;
 		own.wait_sem = ctx->ready_sem;
 		own.wait_value = v;
 		own.signal_sem = ctx->ready_sem;
@@ -1195,11 +1390,9 @@ static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		own.stamp_offset = pkt->bytes;
 		own.stamp_bytes = (uint32_t)sizeof(stamp);
 		memcpy(own.stamp, &stamp, sizeof(stamp));
-	} else {
-		if (pkt->version == NR_GPU_VERSION) {
-			own.wait_sem = ctx->ready_sem;
-			own.signal_sem = ctx->done_sem;
-		}
+	} else if (pkt->version == NR_GPU_VERSION) {
+		own.wait_sem = ctx->ready_sem;
+		own.signal_sem = ctx->done_sem;
 	}
 
 	int res_buf = -1;
@@ -1208,39 +1401,40 @@ static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 				     &frame_live, motion_addr, ctx->output_buf,
 				     game_reset, ctx->motion_session, &own,
 				     &res_buf, err, err_cap);
+	if (rc == 0) rc = gpu_frame_release(ctx, &own, v, err, err_cap);
 	if (rc != 0) {
-		release_dangling_ownership(&own);
-		if (pkt->version == NR_GPU_D3D12_VERSION)
-			ctx->last_d3d12_value = pkt->done_sem;
+		gpu_frame_failed(ds, ctx, v, d3d12, &own);
 		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
-		return xmx_device_lost() ? -1 : 0;
+		return xmx_device_lost() ? -1 : 1;
 	}
-
-	if (pkt->version == NR_GPU_D3D12_VERSION) {
-		ctx->last_d3d12_value = pkt->done_sem;
-		ctx->last_answered_value = pkt->done_sem;
+	if (d3d12) {
+		ctx->value = v + 1ULL;
+		ctx->answered = v;
 	}
+	double total_s = now_seconds() - started;
 	uint32_t net_us = ms_to_us_u32(ds->img_pipe.last.network_ms);
-	if (!ds->cfg.quiet) {
-		double total_s = (ds->img_pipe.last.preprocess_ms +
-				  ds->img_pipe.last.network_ms +
-				  ds->img_pipe.last.compose_ms) / 1000.0;
-		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,
-				     &frame_live, total_s, shrunk);
-	}
 	if (reply_packet(conn, pkt->session, NR_GPU_SUCCESS, net_us) != 0) {
+		ctx->usable = 0;   /* as `_lost_reply` */
+		drop_history(ds);
 		snprintf(err, err_cap, "failed sending FRAME reply");
-		return 0;
+		return 1;
 	}
-
+	if (!ds->cfg.quiet)
+		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,
+				     ds->watcher.live.render_scale, nr_transport_name(pkt->version),
+				     total_s, shrunk, reset_here);
 	ipc_conn_close(conn);
 
 #ifdef _WIN32
+	/* A frame that ran in C arms the steady frames after it (`serve_c`), unless the change metric,
+	 * which only the daemon reads exactly, is on (`gpu_line` gives no line then). */
 	if (srv && !ds->no_serve_c && !ds->cfg.once &&
 	    strncmp(ds->cfg.socket_path, "\\\\.\\pipe\\", 9) == 0 &&
+	    ds->img_pipe.last.in_c && !ds->img_pipe.last.has_change &&
 	    ds->img_pipe.c_last_valid && ds->img_pipe.fg_valid && !ds->img_pipe.change_metric) {
-		if (run_serve_c_loop(ds, ctx, raw144, &frame_live, srv, out_handed, err, err_cap) < 0)
-			return -1;
+		int served = run_serve_c_loop(ds, ctx, raw144, &frame_live, shrunk, srv, out_handed,
+					      err, err_cap);
+		if (served != 0) return served;
 	}
 #else
 	(void)raw144;
@@ -1281,33 +1475,64 @@ static int handle_gpu_packet_bytes(struct daemon_state *ds, struct nr_ipc_conn *
 }
 
 #ifdef _WIN32
-static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
-				    struct xmx_serve_args *s,
-				    const struct nr_live_settings *frame_live,
-				    struct nr_ipc_conn *out_handed,
-				    char *err, size_t err_cap)
+/* With NR_SERVE_C_TRACE=1, why the steady frames are not answered in C, once each time it changes
+ * (`_not_served`). */
+static void serve_not_now(struct daemon_state *ds, const char *why)
 {
-	int any_answered = (s->served > 0 || s->reason == 2);
-	if (any_answered) {
-		nr_img_pipe_serve_state(&ds->img_pipe, s, 1);
-		if (ctx->version == NR_GPU_D3D12_VERSION) {
-			ctx->last_d3d12_value = s->value;
-			ctx->last_answered_value = s->answered;
-		}
-	}
+	if (!ds->serve_trace || !strcmp(ds->serve_why, why)) return;
+	snprintf(ds->serve_why, sizeof ds->serve_why, "%s", why);
+	printf("steady frames in C: not now, %s\n", why);
+	fflush(stdout);
+}
 
-	/* Reply lost on already-answered frame (reason == 2) */
+/* `gpu_line`: the frame's line in two parts around its numbers, which C writes for each steady frame. */
+static void serve_line_parts(const struct daemon_state *ds, const struct nr_gpu_ctx *ctx,
+			     struct xmx_serve_args *s)
+{
+	struct nr_frame_line f;
+	memset(&f, 0, sizeof f);
+	f.width = ctx->width;
+	f.height = ctx->height;
+	f.vk_format = (int)ctx->format;
+	f.network_w = ds->img_pipe.last.network_w;
+	f.network_h = ds->img_pipe.last.network_h;
+	f.render_scale = (double)ds->watcher.live.render_scale;
+	f.transport = nr_transport_name(ctx->version);
+	(void)nr_format_line_parts(&f, s->head, sizeof s->head, s->middle, sizeof s->middle);
+	snprintf(s->newline, sizeof s->newline, "\n");
+}
+
+/* After `xmx_serve` returned: the history's state back, the fence and the frame answered last back
+ * for a D3D12 client, and the request it stopped at, as `serve_c` and `_resume` take them. */
+static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
+				  struct xmx_serve_args *s, const struct nr_live_settings *frame_live,
+				  int shrunk, struct nr_ipc_conn *out_handed,
+				  char *err, size_t err_cap)
+{
+	int d3d12 = ctx->version == NR_GPU_D3D12_VERSION;
+	if (d3d12) {
+		ctx->value = s->value;
+		ctx->answered = s->answered;
+	}
+	int answered = s->served > 0 && (s->reason == 0 || s->reason == 2);
+	nr_img_pipe_serve_state(&ds->img_pipe, s, answered);
+
 	if (s->reason == 2) {
+		/* A frame answered whose reply could not be written: the session ends (`_lost_reply`). */
 		if (s->connection) {
 			CloseHandle((HANDLE)s->connection);
 			s->connection = NULL;
 		}
-		snprintf(err, err_cap, "lost reply writing to pipe in xmx_serve (%u)", s->error);
-		return 0;
+		ctx->usable = 0;
+		drop_history(ds);
+		snprintf(err, err_cap, "a steady frame's reply could not be written (%u)", s->error);
+		return 1;
 	}
 
-	/* Frame started inside xmx_serve and yielded/failed (reason 1 or 3) */
 	if (s->reason == 1 || s->reason == 3) {
+		/* A frame xmx_serve began and handed back (the bars moved, the head not finite, the cut's
+		 * float64 sum, or its own call failed): finished here as a FRAME is, from its own packet,
+		 * whose fence value C already waited for. */
 		struct nr_ipc_conn hconn;
 		memset(&hconn, 0, sizeof(hconn));
 		if (s->connection) {
@@ -1315,6 +1540,7 @@ static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ct
 			hconn.valid = 1;
 			s->connection = NULL;
 		}
+		uint64_t v = d3d12 ? s->frame.wait_value : 0ULL;
 		struct nr_gpu_ownership own;
 		memset(&own, 0, sizeof(own));
 		own.enabled = 1;
@@ -1326,32 +1552,47 @@ static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ct
 		own.signal_value = s->frame.signal_value;
 		own.stamp_offset = s->frame.stamp_offset;
 		own.stamp_bytes = s->frame.stamp_bytes;
-		memcpy(own.stamp, s->frame.stamp, sizeof(own.stamp));
-
+		memcpy(own.stamp, s->frame.stamp,
+		       sizeof(own.stamp) < sizeof(s->frame.stamp) ? sizeof(own.stamp) : sizeof(s->frame.stamp));
+		double started = now_seconds();
 		int res_buf = -1;
 		int rc = nr_img_pipe_resume(&ds->img_pipe, ctx->input_buf,
 					    (int)ctx->width, (int)ctx->height, (int)ctx->format,
 					    frame_live, ctx->output_buf, &own, s,
 					    s->reason == 3 ? 1 : 0, &res_buf, err, err_cap);
-		if (ctx->version == NR_GPU_D3D12_VERSION && s->frame.wait_value > 0ULL) {
-			ctx->last_d3d12_value = s->frame.wait_value;
-			if (rc == 0) ctx->last_answered_value = s->frame.wait_value;
+		if (rc == 0) rc = gpu_frame_release(ctx, &own, v, err, err_cap);
+		if (rc != 0) {
+			gpu_frame_failed(ds, ctx, v, d3d12, &own);
+			if (hconn.valid) {
+				(void)reply_packet(&hconn, ctx->session, NR_GPU_FAILURE, 0u);
+				ipc_conn_close(&hconn);
+			}
+			return xmx_device_lost() ? -1 : 1;
 		}
-		if (rc != 0) release_dangling_ownership(&own);
+		if (d3d12) {
+			ctx->value = v + 1ULL;
+			ctx->answered = v;
+		}
+		double total_s = now_seconds() - started;
 		if (hconn.valid) {
-			uint32_t net_us = rc == 0 ? ms_to_us_u32(ds->img_pipe.last.network_ms) : 0u;
-			(void)reply_packet(&hconn, ctx->session,
-					   rc == 0 ? NR_GPU_SUCCESS : NR_GPU_FAILURE, net_us);
+			uint32_t net_us = ms_to_us_u32(ds->img_pipe.last.network_ms);
+			int sent = reply_packet(&hconn, ctx->session, NR_GPU_SUCCESS, net_us);
 			ipc_conn_close(&hconn);
+			if (sent != 0) {
+				ctx->usable = 0;
+				drop_history(ds);
+				snprintf(err, err_cap, "failed sending FRAME reply");
+				return 1;
+			}
 		}
-		if (rc != 0 && !ds->cfg.quiet) {
-			printf("frame rejected/failed: %s\n", err);
-			fflush(stdout);
-		}
-		return xmx_device_lost() ? -1 : 0;
+		if (!ds->cfg.quiet)
+			print_gpu_frame_line(&ds->img_pipe, ctx->width, ctx->height, ctx->format,
+					     ds->watcher.live.render_scale, nr_transport_name(ctx->version),
+					     total_s, shrunk, d3d12 ? (s->bytes[136] & 1u) : 0);
+		return 0;
 	}
 
-	/* reason == 4 (other session died) or reason == 0 with handed bytes / connection */
+	/* A request for the daemon, taken from its start with what C read of it put back in front. */
 	if (s->connection) {
 		if (out_handed) {
 			memset(out_handed, 0, sizeof(*out_handed));
@@ -1369,20 +1610,42 @@ static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ct
 	return 0;
 }
 
+/* `serve_c`: the steady frames answered in C (`xmx_serve`) until a request is the daemon's. Armed by
+ * the FRAME just answered in C: every request of the same 144 bytes after it asks for that frame
+ * again, a D3D12 client's but for its fence value, motion and word on resets. */
 static int run_serve_c_loop(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
 			    const uint8_t req_bytes[144], const struct nr_live_settings *frame_live,
-			    struct nr_ipc_server *srv, struct nr_ipc_conn *out_handed,
+			    int shrunk, struct nr_ipc_server *srv, struct nr_ipc_conn *out_handed,
 			    char *err, size_t err_cap)
 {
+	if (xmx_serve_sizes() != (int)sizeof(struct xmx_serve_args)) {   /* `serve_layout_ok` */
+		serve_not_now(ds, "the library's steady-frame layout is not this daemon's");
+		return 0;
+	}
+	if (!ctx->usable || ds->active != ctx || !ctx->peer_proc) {
+		serve_not_now(ds, "the session or the pipe");
+		return 0;
+	}
 	struct xmx_serve_args s;
 	memset(&s, 0, sizeof(s));
 	int armed = nr_img_pipe_serve_table(&ds->img_pipe, &s, frame_live, err, err_cap);
-	if (armed <= 0) return armed < 0 && xmx_device_lost() ? -1 : 0;
+	if (armed <= 0) {
+		serve_not_now(ds, "no C frame to repeat");
+		return armed < 0 && xmx_device_lost() ? -1 : 0;
+	}
 
 	const char *spaths[2] = { NULL, NULL };
 	int64_t sstamps[2] = { -1, -1 };
-	if (!nr_settings_watcher_settled_stamps(&ds->watcher, spaths, sstamps))
+	if (!nr_settings_watcher_settled_stamps(&ds->watcher, spaths, sstamps)) {
+		serve_not_now(ds, "settings written lately");
 		return 0;
+	}
+	HANDLE stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
+	if (!ds->cfg.quiet && (stdout_h == INVALID_HANDLE_VALUE || stdout_h == NULL)) {
+		serve_not_now(ds, "no standard output");
+		return 0;
+	}
+	ds->serve_why[0] = '\0';
 
 	wchar_t ws0[1024], ws1[1024];
 	if (spaths[0]) {
@@ -1404,38 +1667,82 @@ static int run_serve_c_loop(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
 	s.buffer_size = NR_PIPE_BUFFER_SIZE;
 	s.listening = (srv->listening != INVALID_HANDLE_VALUE) ? srv->listening : NULL;
 	srv->listening = INVALID_HANDLE_VALUE;
-
-	HANDLE stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
-	s.log = (!ds->cfg.quiet && stdout_h != INVALID_HANDLE_VALUE) ? stdout_h : NULL;
-	snprintf(s.head, sizeof(s.head), "gpu     %ux%u %-10s [%s]  ",
-		 ctx->width, ctx->height, short_fmt_name(ctx->format), frame_live->profile);
-	snprintf(s.middle, sizeof(s.middle), "%dx%d  prep=",
-		 ds->img_pipe.net_w, ds->img_pipe.net_h);
-	snprintf(s.newline, sizeof(s.newline), "\n");
-
-	int oi = 0;
-	for (int i = 0; i < NR_MAX_GPU_CONTEXTS && oi < 2; ++i) {
-		if (ds->contexts[i].active && &ds->contexts[i] != ctx && ds->contexts[i].peer_proc)
-			s.others[oi++] = ds->contexts[i].peer_proc;
+	s.log = ds->cfg.quiet ? NULL : stdout_h;
+	serve_line_parts(ds, ctx, &s);
+	int d3d12 = ctx->version == NR_GPU_D3D12_VERSION;
+	if (d3d12) {
+		/* Protocol 3: C waits for each frame's fence value and moves the fence on as a FRAME here
+		 * does; the fence and the frame answered last come back after. */
+		s.d3d12 = 1;
+		s.motion_session = ctx->motion_session;
+		s.resets = ds->game_resets;
+		s.value = ctx->value;
+		s.answered = ctx->answered;
 	}
-	s.d3d12 = (ctx->version == NR_GPU_D3D12_VERSION);
-	s.motion_session = ctx->motion_session;
-	s.resets = ctx->resets;
-	s.value = ctx->last_d3d12_value;
-	s.answered = ctx->last_answered_value;
 
-	fflush(stdout);
-	int rc = xmx_serve(&s);
+	unsigned served = 0;
+	void *ignored[NR_MAX_GPU_CONTEXTS];
+	int n_ignored = 0;
+	int rc;
+	for (;;) {
+		/* The other sessions' processes, which C watches between frames (two at most). */
+		int oi = 0;
+		s.others[0] = s.others[1] = NULL;
+		for (int i = 0; i < NR_MAX_GPU_CONTEXTS && oi < 2; ++i) {
+			struct nr_gpu_ctx *o = &ds->contexts[i];
+			if (!o->active || o == ctx || !o->peer_proc) continue;
+			int skip = 0;
+			for (int k = 0; k < n_ignored; ++k) if (ignored[k] == o->peer_proc) skip = 1;
+			if (!skip) s.others[oi++] = o->peer_proc;
+		}
+		fflush(stdout);
+		rc = xmx_serve(&s);
+		served += s.served;
+		if (rc != 0 || s.reason != 4) break;
+		/* Between two frames, nothing read: another session's process ended. Its clean-up, then C
+		 * again with the same state; a handle that ends nothing is not watched again. */
+		int before = 0, after = 0;
+		for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) before += ds->contexts[i].active;
+		cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
+		for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) after += ds->contexts[i].active;
+		if (before == after)
+			for (int k = 0; k < 2 && n_ignored < NR_MAX_GPU_CONTEXTS; ++k)
+				if (s.others[k]) ignored[n_ignored++] = s.others[k];
+		if (ds->serve_trace) {
+			printf("steady frames in C: %u answered, another session cleaned up between frames\n",
+			       served);
+			fflush(stdout);
+		}
+		if (d3d12) {
+			ctx->value = s.value;
+			ctx->answered = s.answered;
+		}
+		if (!ctx->active || !ctx->usable || ds->active != ctx) {
+			nr_img_pipe_serve_state(&ds->img_pipe, &s, served > 0);
+			srv->listening = s.listening ? (HANDLE)s.listening : INVALID_HANDLE_VALUE;
+			serve_not_now(ds, "the session ended");
+			return 0;
+		}
+	}
 	srv->listening = s.listening ? (HANDLE)s.listening : INVALID_HANDLE_VALUE;
+	s.served = served;
 	if (rc != 0) {
 		if (s.connection) {
 			CloseHandle((HANDLE)s.connection);
 			s.connection = NULL;
 		}
+		nr_img_pipe_serve_state(&ds->img_pipe, &s, 0);
 		snprintf(err, err_cap, "xmx_serve: %s", xmx_error());
-		return xmx_device_lost() ? -1 : 0;
+		return xmx_device_lost() ? -1 : 1;
 	}
-	return handle_serve_c_handoff(ds, ctx, &s, frame_live, out_handed, err, err_cap);
+	if (ds->serve_trace) {
+		static const char *why[] = { "a request for the daemon", "a frame handed back",
+					     "a reply lost", "a frame failed", "another session ended" };
+		printf("steady frames in C: %u answered, then %s (%u bytes read)\n", s.served,
+		       why[s.reason >= 0 && s.reason <= 4 ? s.reason : 0], s.got);
+		fflush(stdout);
+	}
+	return handle_serve_c_handoff(ds, ctx, &s, frame_live, shrunk, out_handed, err, err_cap);
 }
 #endif
 
@@ -1498,6 +1805,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 		}
 		ds->legacy_cap = body_bytes;
 	}
+	double started = now_seconds();
 	if (xmx_buf_upload(ds->legacy_in_buf, raw, 0, body_bytes) != 0) {
 		snprintf(err, err_cap, "xmx_buf_upload: %s", xmx_error());
 		free(raw);
@@ -1531,13 +1839,10 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 		snprintf(err, err_cap, "failed writing legacy GPU reply");
 		return 1;
 	}
-	if (!ds->cfg.quiet) {
-		double total_s = (ds->img_pipe.last.preprocess_ms +
-				  ds->img_pipe.last.network_ms +
-				  ds->img_pipe.last.compose_ms) / 1000.0;
+	if (!ds->cfg.quiet)
 		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,
-				     &ds->watcher.live, total_s, 0);
-	}
+				     ds->watcher.live.render_scale, "gpu-image-host",
+				     now_seconds() - started, 0, 0);
 	return 0;
 }
 
@@ -1549,7 +1854,8 @@ static int process_connection(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	if (ipc_conn_recv_exact(conn, &hdr, sizeof(hdr), &got) != 0) {
 		if (got == 0) return 0; /* status probe */
 		if (!ds->cfg.quiet) {
-			printf("frame rejected/failed: truncated header (%zu bytes)\n", got);
+			printf("frame rejected/failed; game keeps original: truncated header (%zu bytes)\n",
+			       got);
 			fflush(stdout);
 		}
 		return 0;
@@ -1562,7 +1868,7 @@ static int process_connection(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		memcpy(req, &hdr, sizeof(hdr));
 		if (ipc_conn_recv_exact(conn, req + sizeof(hdr), sizeof(struct nr_gpu_packet), &got) != 0) {
 			if (!ds->cfg.quiet) {
-				printf("frame rejected/failed: truncated GPU control packet\n");
+				printf("frame rejected/failed; game keeps original: truncated GPU control packet\n");
 				fflush(stdout);
 			}
 			return 0;
@@ -1573,7 +1879,7 @@ static int process_connection(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	}
 
 	if (rc > 0 && !ds->cfg.quiet) {
-		printf("frame rejected/failed: %s\n", err);
+		printf("frame rejected/failed; game keeps original: %s\n", err);
 		fflush(stdout);
 	}
 	if (rc < 0) {
@@ -1733,6 +2039,16 @@ static void cleanup_daemon(struct daemon_state *ds)
 	ds->rt_loaded = 0;
 }
 
+/* Sessions whose process ended released; the history goes with the one that held it. */
+static void sessions_cleanup(struct daemon_state *ds)
+{
+	cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
+	if (ds->active && !ds->active->active) {
+		nr_img_pipe_reset_history(&ds->img_pipe);
+		ds->active = NULL;
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct daemon_cfg cfg;
@@ -1793,7 +2109,19 @@ int main(int argc, char **argv)
 	ds->legacy_in_buf = -1;
 	ds->legacy_out_buf = -1;
 	ds->gpu_only = env_truthy("NR_GPU_ONLY");
-	ds->no_serve_c = env_truthy("NR_DAEMON_NO_SERVE_C");
+	{
+		/* The steady frames through `xmx_serve` only when asked (NR_SERVE_C=1). It was made to take
+		 * Python off a steady frame, and this daemon's own frame is C already: 0.02 ms of the CPU
+		 * before the frame here, against Python's 0.13. In Mortal Kombat 11 (2026-12-11) this daemon
+		 * ran at 57-60 frames a second without it in 4 of 5 runs, and at 51.5-55.6 with it in 8 of 8,
+		 * though Python's daemon gains a little from it; why is not found. */
+		const char *serve = getenv("NR_SERVE_C");
+		ds->no_serve_c = env_truthy("NR_DAEMON_NO_SERVE_C") || !(serve && strcmp(serve, "1") == 0);
+		const char *cut_test = getenv("NR_DX12_CUT_TEST");
+		ds->game_resets = !(cut_test && strcmp(cut_test, "1") == 0);
+		const char *trace = getenv("NR_SERVE_C_TRACE");
+		ds->serve_trace = trace && strcmp(trace, "1") == 0;
+	}
 	for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) {
 		ds->contexts[i].input_buf = -1;
 		ds->contexts[i].output_buf = -1;
@@ -1843,7 +2171,7 @@ int main(int argc, char **argv)
 	struct nr_ipc_conn pending_conn;
 	memset(&pending_conn, 0, sizeof(pending_conn));
 	while (!g_stop_requested) {
-		cleanup_stale_contexts(ds->contexts, cfg.quiet);
+		sessions_cleanup(ds);
 		if (nr_settings_watcher_refresh(&ds->watcher, cfg.quiet))
 			refresh_model_if_needed(ds);
 
@@ -1868,7 +2196,7 @@ int main(int argc, char **argv)
 
 		int rc = process_connection(ds, &conn, &srv, &pending_conn);
 		ipc_conn_close(&conn);
-		cleanup_stale_contexts(ds->contexts, cfg.quiet);
+		sessions_cleanup(ds);
 		if (rc < 0) {
 			ipc_conn_close(&pending_conn);
 			exit_code = 1;
