@@ -21,6 +21,10 @@ Two times for each:
 No game runs, so these are the best NR does on this PC. In a game the game draws on the same
 GPU, so its frame rate is lower.
 
+The GPU is warmed first, untimed (WARM_SECONDS of the heaviest case): Intel's Windows driver lowers
+its clock in some periods for work on the GPU alone, and a test that began in one read its light
+cases 2-3x slow, where a game's load keeps the clock up.
+
     python src/bench/speed_test.py [--root RELEASE] [--json FILE] [--preset A|B] [--path gpu|pipe]
 
 Writes JSON: the path, the GPU, how long the model took to load and the network preset it runs,
@@ -55,6 +59,12 @@ SIZES = ((640, 360), (800, 450), (1280, 720), (1920, 1080))
 # More than live_rates.py's nine and three: through the setup window, with the window itself on
 # screen, nine put 1280x720 at 38 ms in one run and 50 in the next.
 FRAMES, WARMUP = 15, 5
+# Before any case: the heaviest one's frames back to back, untimed, for this long and at least
+# three of them. One test of six on Intel's Windows driver read its cases at 0.4 2-3x slow, the
+# driver's slow state for GPU-only work, where its cases at 1.0 after them came back to within
+# 10 % (HANDOFF 2026-12-01); a game's own load holds the clock up (2026-11-22).
+WARM_SECONDS = 3.0
+WARM_CASE = (1920, 1080, 1.0)
 
 
 def network_of(log):
@@ -140,6 +150,25 @@ def tail(path, size=4000):
         return ""
 
 
+def warmed(run_frame, seconds=WARM_SECONDS):
+    """`run_frame(i)`, the heaviest case's i-th frame, back to back for `seconds` and at least three
+    times, untimed: what it ran, for the result."""
+    took = []
+    started = time.perf_counter()
+    while len(took) < 3 or time.perf_counter() - started < seconds:
+        took.append(run_frame(len(took)))
+    width, height, scale = WARM_CASE
+    return {"width": width, "height": height, "render_scale": scale, "frames": len(took),
+            "seconds": round(time.perf_counter() - started, 1), "first_ms": round(1000 * took[0], 1),
+            "last_ms": round(1000 * took[-1], 1)}
+
+
+def say_warming():
+    width, height, scale = WARM_CASE
+    print(f"warming the GPU: {width}x{height} at {scale:g} for {WARM_SECONDS:g} s, untimed",
+          file=sys.stderr, flush=True)
+
+
 def measure(endpoint, log, width, height, scale, count, warmup):
     """One case: the round trips, and the daemon's own lines for the same frames."""
     header = struct.pack("<4I", MAGIC, width, height, FORMAT_B8G8R8A8)
@@ -210,6 +239,27 @@ def measure_on_gpu(pipe, backend, xmxres, submits, daemon, keeping, width, heigh
             "prep_ms": round(statistics.median(preps), 2), "compose_ms": round(statistics.median(composes), 2)}
 
 
+def warm_on_gpu(pipe, backend, xmxres, submits, daemon, keeping):
+    """`gpu`'s warm-up: the heaviest case's frames on the GPU, as `measure_on_gpu` runs them."""
+    width, height, scale = WARM_CASE
+    live = settings_for(daemon, scale)
+    raw = backend.runtime.buffer(width * height * 4, np.uint8, kind=xmxres.DEVICE)
+    made = [np.frombuffer(frame, np.uint8) for frame in frames(width, height)]
+
+    def run_frame(i):
+        raw.upload(made[i % len(made)])
+        took = time.perf_counter()
+        pipe.process_device(raw, width, height, FORMAT_B8G8R8A8, live, own=submits())
+        took = time.perf_counter() - took
+        if keeping:
+            keeping.frame_done()
+        return took
+    try:
+        return warmed(run_frame)
+    finally:
+        raw.free()
+
+
 def run_gpu(root, args, result):
     """`gpu`: the frames on the GPU, as the module's docstring says."""
     started = time.perf_counter()
@@ -250,6 +300,8 @@ def run_gpu(root, args, result):
             keeping = nr_alloc if nr_alloc.install() else None
         pipe = GPUImagePipeline(backend)
         try:
+            say_warming()
+            result["warm"] = warm_on_gpu(pipe, backend, xmxres, LocalSubmits, nr_daemon, keeping)
             for scale in SCALES:
                 for width, height in SIZES:
                     case = measure_on_gpu(pipe, backend, xmxres, LocalSubmits, nr_daemon, keeping,
@@ -343,6 +395,15 @@ def run_pipe(root, args, result):
         memory = re.search(r"buffers in (.+)", text)
         if memory:
             result["memory"] = memory.group(1).strip()
+        # The warm-up over the pipe, the daemon at the heaviest case's scale; each case below
+        # writes its own, which its warm-up frames take.
+        say_warming()
+        width, height, scale = WARM_CASE
+        settings.write_text(json.dumps({"render_scale": scale, "min_extent": MIN_EXTENT}), encoding="utf-8")
+        header = struct.pack("<4I", MAGIC, width, height, FORMAT_B8G8R8A8)
+        heavy = frames(width, height)
+        result["warm"] = warmed(lambda i: round_trip(endpoint, header, heavy[i % len(heavy)],
+                                                     4 * width * height))
         for scale in SCALES:
             # The daemon reads its settings between frames; the warm-up frames take the change.
             settings.write_text(json.dumps({"render_scale": scale, "min_extent": MIN_EXTENT}), encoding="utf-8")

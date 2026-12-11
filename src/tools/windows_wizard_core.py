@@ -3153,7 +3153,8 @@ def speed_test(profile, emit=None, preset=None):
     # What each daemon said it ran beside what it was asked for: the two differ only if NR_PRESET
     # stopped reaching it, which is how a report would come to name the wrong network.
     networks = [{"preset": name, "reported": measured.get("preset"), "blocks": measured.get("blocks"),
-                 "model_ready_s": measured.get("model_ready_s"), "memory": measured.get("memory")}
+                 "model_ready_s": measured.get("model_ready_s"), "memory": measured.get("memory"),
+                 "warm": measured.get("warm")}
                 for name, measured in zip(wanted, runs)]
     result = dict(runs[0], preset=", ".join(wanted), cases=cases, networks=networks,
                   schema_version=SCHEMA_VERSION, created_utc=datetime.now(timezone.utc).isoformat(),

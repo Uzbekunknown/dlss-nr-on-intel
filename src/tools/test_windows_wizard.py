@@ -2423,6 +2423,26 @@ class WizardFixture(unittest.TestCase):
         # The panel's line names a network and no blocks: not the one the daemon runs.
         self.assertIsNone(speed.network_of("settings: network preset B (from the panel)\nready\n"))
 
+    def test_the_speed_test_warms_the_gpu_before_it_measures(self):
+        # Before any case, the heaviest one's frames back to back, untimed, for WARM_SECONDS and at
+        # least three of them (2026-12-12): Intel's Windows driver read a test that began in its slow
+        # state 2-3x slow at 0.4.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "speed_test", Path(__file__).resolve().parents[2] / "src/bench/speed_test.py")
+        speed = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(speed)
+        self.assertEqual(speed.WARM_CASE, max(((w, h, s) for w, h in speed.SIZES for s in speed.SCALES),
+                                              key=lambda case: case[0] * case[1] * case[2] ** 2))
+        ran = []
+        warm = speed.warmed(lambda i: ran.append(i) or 0.002, seconds=0)
+        self.assertEqual((ran, warm["frames"]), ([0, 1, 2], 3))
+        ran.clear()
+        warm = speed.warmed(lambda i: (time.sleep(0.01), ran.append(i))[1] or 0.01, seconds=0.05)
+        self.assertGreaterEqual(warm["frames"], 4)
+        self.assertEqual(ran, list(range(warm["frames"])))
+        self.assertEqual((warm["width"], warm["height"], warm["render_scale"]), speed.WARM_CASE)
+
     def test_the_speed_test_needs_the_weights_and_the_gpu_to_itself_and_says_what_failed(self):
         self.speed_script()
         self.weights.unlink()
