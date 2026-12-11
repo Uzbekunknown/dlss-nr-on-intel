@@ -859,6 +859,7 @@ struct daemon_state {
 	struct nr_gpu_ctx *active;   /* the session whose frames the history holds */
 	char fallback[512];          /* the last reason said for a request turned down */
 	char serve_why[128];         /* the last reason said for steady frames not answered in C */
+	int trailer_refused;         /* a client closed before the trailer: said once, as Python */
 
 	/* Staging buffers for legacy unmasked SDR fallback */
 	int legacy_in_buf;
@@ -1764,8 +1765,11 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 			 hdr->magic, hdr->width, hdr->height);
 		return 1;
 	}
-	if (hdr->magic != NR_LEGACY_MAGIC) {
-		snprintf(err, err_cap, "masked/motion legacy CPU frame unsupported in native C daemon");
+	if (hdr->magic == NR_LEGACY_MAGIC_MASKED) {
+		/* The Python daemon takes a frame with an interface mask down its CPU image path
+		 * (`fallback_reason`: the GPU composition has no mask), which this daemon has not. */
+		snprintf(err, err_cap, "a frame with an interface mask takes the CPU image path, "
+			 "which the C daemon has not");
 		return 1;
 	}
 
@@ -1783,6 +1787,22 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 		free(raw);
 		snprintf(err, err_cap, "truncated frame payload");
 		return 1;
+	}
+	if (hdr->magic == NR_LEGACY_MAGIC_MOTION) {
+		/* Two floats a pixel of motion after the colour. The Python daemon's GPU image path
+		 * answers a host frame from its colour alone (`process_host`), and only its CPU path
+		 * reads the motion: read past it, as that path does, for the same answer. */
+		uint8_t skip[65536];
+		uint64_t left = (uint64_t)hdr->width * (uint64_t)hdr->height * 8ULL;
+		while (left > 0) {
+			size_t take = left < sizeof skip ? (size_t)left : sizeof skip;
+			if (ipc_conn_recv_exact(conn, skip, take, NULL) != 0) {
+				free(raw);
+				snprintf(err, err_cap, "truncated motion payload");
+				return 1;
+			}
+			left -= take;
+		}
 	}
 
 	if (!nr_format_supported((int)hdr->format)) {
@@ -1835,11 +1855,22 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 	memcpy(trailer + 4, &us, 4);
 
 	int send_rc = ipc_conn_send_exact(conn, raw, (size_t)body_bytes);
-	if (send_rc == 0) send_rc = ipc_conn_send_exact(conn, trailer, sizeof(trailer));
 	free(raw);
 	if (send_rc != 0) {
 		snprintf(err, err_cap, "failed writing legacy GPU reply");
 		return 1;
+	}
+	/* The trailer in a write of its own, as the Python daemon's `send_trailer`. A client that
+	 * reads its pixels and closes - Linux's layer, with no panel to graph the network's time -
+	 * declined it, and the game has its frame: not a failed one. Once in 40 frames in Dead or
+	 * Alive 5 the layer had closed before this write, and the frame was reported failed. */
+	if (ipc_conn_send_exact(conn, trailer, sizeof(trailer)) != 0 && !ds->trailer_refused) {
+		ds->trailer_refused = 1;
+		if (!ds->cfg.quiet) {
+			printf("this client reads its pixels and closes: its daemon speaks a "
+			       "version before the network time (the graph will show none)\n");
+			fflush(stdout);
+		}
 	}
 	if (!ds->cfg.quiet)
 		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,

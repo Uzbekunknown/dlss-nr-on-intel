@@ -469,18 +469,55 @@ def _frame_bytes(width: int, height: int, index: int) -> bytes:
 
 
 def _answers(endpoint: str, proc: subprocess.Popen, frames: list[bytes], width: int,
-             height: int, vk_format: int) -> list[bytes]:
+             height: int, vk_format: int, motion: dict | None = None) -> list[bytes]:
+    """Each frame on a connection of its own, as the layer sends them; a frame `motion` names
+    goes with two floats a pixel of motion after its colour."""
     answers = []
-    for payload in frames:
+    for index, payload in enumerate(frames):
         conn = connect_endpoint(endpoint, timeout=120.0, proc=proc)
         try:
-            send_all(conn, struct.pack("<4I", nr_daemon.MAGIC, width, height, vk_format) + payload)
+            moved = (motion or {}).get(index)
+            magic = nr_daemon.MAGIC_MOTION if moved is not None else nr_daemon.MAGIC
+            send_all(conn, struct.pack("<4I", magic, width, height, vk_format) + payload
+                     + (moved or b""))
             answers.append(recv_exact(conn, len(payload)))
             trailer = recv_exact(conn, 8)
             assert len(trailer) == 8, f"missing trailer ({len(trailer)} bytes)"
         finally:
             conn.close()
     return answers
+
+
+def check_device_probe_lines(dexe: pathlib.Path) -> None:
+    """The C daemon's start-up check says what the Python daemon's says, line for line but for
+    its own counts: the half rounding's three spellings, the matrix shape, and NOT CHECKED where
+    a check is skipped. Before, it printed nothing when it passed, and checked other things."""
+    import re
+
+    def lines(command, extra=None):
+        env = dict(os.environ, NR_ROOT=str(ROOT), **(extra or {}))
+        got = subprocess.run(command, capture_output=True, text=True, env=env, timeout=300)
+        said = [line for line in got.stdout.splitlines() if not line.startswith("ATTENTION")]
+        return got.returncode, said
+
+    def shape(line):
+        return re.sub(r"\d+/\d+", "N/N", re.sub(r"exact on \d+ of \d+", "exact on N of N", line))
+
+    c_code, c_said = lines([str(dexe), "--device-probe", str(ROOT / "work")])
+    py_code, py_said = lines([sys.executable, str(ROOT / "src" / "layer" / "nr_daemon.py"),
+                              "--device-probe"])
+    if py_code != 0:
+        print(f"test_daemon_c.py: skipped the start-up check's lines (Python's probe: {py_said})")
+        return
+    assert c_code == 0, c_said
+    assert [shape(line) for line in c_said] == [shape(line) for line in py_said], (c_said, py_said)
+    assert any(line.startswith("half rounding: bit-twiddled ") for line in c_said), c_said
+    assert any(line.startswith("matrix shape: float16 8x16x16 into float32 exact on ")
+               for line in c_said), c_said
+    for flag, word in (("NR_SKIP_HALF_CHECK", "half rounding"), ("NR_SKIP_SHAPE_CHECK", "matrix shape")):
+        code, said = lines([str(dexe), "--device-probe", str(ROOT / "work")], {flag: "1"})
+        assert code == 0 and f"{word}: NOT CHECKED ({flag}=1)" in said, said
+    print("test_daemon_c.py: OK the start-up check's lines are the Python daemon's")
 
 
 def check_same_bytes(dexe: pathlib.Path) -> None:
@@ -495,6 +532,11 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
     preset = "B" if (ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors").is_file() else "A"
     width, height, vk_format = 1280, 720, 44
     frames = [_frame_bytes(width, height, index) for index in range(8)]
+    # The last two with motion, which both daemons' GPU image path leaves to the CPU path.
+    import numpy as np
+    field = np.zeros((height, width, 2), np.float32)
+    field[..., 0], field[..., 1] = 9.0, 6.0
+    motion = {6: field.tobytes(), 7: field.tobytes()}
     with tempfile.TemporaryDirectory(prefix="nr_daemon_same_") as tmp_s:
         tmp = pathlib.Path(tmp_s)
         settings = tmp / "nr_settings.json"
@@ -513,7 +555,7 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
                            "--preset", preset],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
             try:
-                answers[name] = _answers(endpoint, proc, frames, width, height, vk_format)
+                answers[name] = _answers(endpoint, proc, frames, width, height, vk_format, motion)
             finally:
                 log = stop_proc(proc)
             assert "rejected" not in log and "failed" not in log, f"{name} daemon:\n{log}"
@@ -527,8 +569,8 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
                     f"frame {index}: the C daemon's answer is not the Python daemon's: "
                     f"{int((a != b).sum())} bytes differ, {float(np.abs(a - b).mean()):.4f} levels "
                     f"on average, {int(np.abs(a - b).max())} at most")
-    print(f"test_daemon_c.py: OK the C and Python daemons answer {len(frames)} frames with the "
-          f"same bytes (network {preset}, 1280x720 at render scale 0.4)")
+    print(f"test_daemon_c.py: OK the C and Python daemons answer {len(frames)} frames, two with "
+          f"motion, with the same bytes (network {preset}, 1280x720 at render scale 0.4)")
 
 
 def main() -> int:
@@ -542,6 +584,10 @@ def main() -> int:
     if "--host-only" not in sys.argv:
         check_live_daemon(dexe)
         if (ROOT / "work" / "mlxw" / "dlssnr-logical.safetensors").is_file():
+            probe = subprocess.run([str(dexe), "--device-probe", "--root", str(ROOT)],
+                                   capture_output=True, text=True)
+            if probe.returncode == 0:
+                check_device_probe_lines(dexe)
             check_same_bytes(dexe)
     return 0
 

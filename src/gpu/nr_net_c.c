@@ -486,11 +486,17 @@ static void set_env_var(const char *k, const char *v)
 #endif
 }
 
-static int run_half_probe(const char *work_dir)
+/* The probes print what the Python daemon's print (`half_rounding_probe`, `matrix_shape_probe`,
+ * `device_probe_child`), word for word, so a log reads the same from either daemon; what each
+ * fails on is Python's too. */
+static int run_half_probe(const char *work_dir, int *did_init)
 {
-	char hp[640];
-	if (spv_from_dir(work_dir, NULL, "half_probe.spv", hp, sizeof hp) || !file_exists(hp))
-		return 0; /* probe shader optional if not built in minimal check */
+	char hp[640] = "half_probe.spv";
+	if (spv_from_dir(work_dir, NULL, "half_probe.spv", hp, sizeof hp) || !file_exists(hp)) {
+		printf("half rounding: NOT CHECKED (no %s)\n", hp);
+		fflush(stdout);
+		return 0;
+	}
 
 	set_env_var("XMX_UNARY_SPV", hp);
 
@@ -511,15 +517,16 @@ static int run_half_probe(const char *work_dir)
 		fprintf(stderr, "device probe xmx_res_init: %s\n", xmx_error());
 		return -1;
 	}
+	*did_init = 1;
 
 	/* Cover ordinary values, FP16 subnormals, far-below subnormals, overflow & exact boundaries. */
 	enum { COUNT = 16384 };
 	float *in = (float *)calloc(COUNT, sizeof(float));
-	float *out_bit = (float *)malloc(COUNT * sizeof(float));
-	float *out_pack = (float *)malloc(COUNT * sizeof(float));
-	float *out_cast = (float *)malloc(COUNT * sizeof(float));
-	if (!in || !out_bit || !out_pack || !out_cast) {
-		free(in); free(out_bit); free(out_pack); free(out_cast);
+	float *out[3];
+	for (int s = 0; s < 3; s++) out[s] = (float *)malloc(COUNT * sizeof(float));
+	if (!in || !out[0] || !out[1] || !out[2]) {
+		free(in);
+		for (int s = 0; s < 3; s++) free(out[s]);
 		return -1;
 	}
 	uint32_t rng = 0x55551111u;
@@ -537,41 +544,59 @@ static int run_half_probe(const char *work_dir)
 	};
 	memcpy(in + (COUNT - 16), specials, sizeof specials);
 
+	/* half_probe.comp writes its three spellings to the second, third and fourth buffers. */
+	static const char *const names[3] = { "bit-twiddled", "packHalf2x16", "float16_t" };
 	int b_in = xmx_buf_create_kind((uint64_t)COUNT * 4u, XMX_BUF_HOST_WRITE);
-	int b_bit = xmx_buf_create_kind((uint64_t)COUNT * 4u, XMX_BUF_HOST_READ);
-	int b_pack = xmx_buf_create_kind((uint64_t)COUNT * 4u, XMX_BUF_HOST_READ);
-	int b_cast = xmx_buf_create_kind((uint64_t)COUNT * 4u, XMX_BUF_HOST_READ);
+	int b_out[3];
+	for (int s = 0; s < 3; s++) b_out[s] = xmx_buf_create_kind((uint64_t)COUNT * 4u, XMX_BUF_HOST_READ);
 	int rc = -1;
 
-	if (b_in >= 0 && b_bit >= 0 && b_pack >= 0 && b_cast >= 0 &&
+	if (b_in >= 0 && b_out[0] >= 0 && b_out[1] >= 0 && b_out[2] >= 0 &&
 	    xmx_buf_upload(b_in, in, 0, (uint64_t)COUNT * 4u) == 0 &&
 	    xmx_begin() == 0 &&
-	    xmx_rec_unary(0u, b_in, b_bit, b_pack, b_cast, COUNT, 1, 1.0f, 0, 0, 0, 0, 0) == 0 &&
+	    xmx_rec_unary(0u, b_in, b_out[0], b_out[1], b_out[2], COUNT, 1, 1.0f, 0, 0, 0, 0, 0) == 0 &&
 	    xmx_submit() >= 0 &&
-	    xmx_buf_download(b_bit, out_bit, 0, (uint64_t)COUNT * 4u) == 0 &&
-	    xmx_buf_download(b_cast, out_cast, 0, (uint64_t)COUNT * 4u) == 0) {
-		int bit_bad = 0, cast_bad = 0;
+	    xmx_buf_download(b_out[0], out[0], 0, (uint64_t)COUNT * 4u) == 0 &&
+	    xmx_buf_download(b_out[1], out[1], 0, (uint64_t)COUNT * 4u) == 0 &&
+	    xmx_buf_download(b_out[2], out[2], 0, (uint64_t)COUNT * 4u) == 0) {
+		int bad[3] = { 0, 0, 0 };
 		for (int i = 0; i < COUNT; i++) {
 			float want = nr_half_to_float(nr_float_to_half(in[i]));
-			uint32_t wb, gb, cb;
+			uint32_t wb;
 			memcpy(&wb, &want, 4);
-			memcpy(&gb, &out_bit[i], 4);
-			memcpy(&cb, &out_cast[i], 4);
-			if (wb != gb && !(isnan(want) && isnan(out_bit[i]))) bit_bad++;
-			if (wb != cb && !(isnan(want) && isnan(out_cast[i]))) cast_bad++;
+			for (int s = 0; s < 3; s++) {
+				uint32_t gb;
+				memcpy(&gb, &out[s][i], 4);
+				if (wb != gb && !(isnan(want) && isnan(out[s][i]))) bad[s]++;
+			}
 		}
-		if (bit_bad == 0 && (!xmx_half_by_cast() || cast_bad == 0)) rc = 0;
-		else fprintf(stderr, "half probe mismatch: bit=%d cast=%d (by_cast=%d)\n",
-			     bit_bad, cast_bad, xmx_half_by_cast());
+		printf("half rounding: %s %d/%d, %s %d/%d, %s %d/%d\n", names[0], bad[0], COUNT,
+		       names[1], bad[1], COUNT, names[2], bad[2], COUNT);
+		/* What publish.glsl's half_round runs on this driver, which libxmx chose (xmx_init). */
+		int used = xmx_half_by_cast() ? 2 : 1;
+		if (bad[used] > 0) {
+			printf("FAIL: %s disagrees with float16 on %d of %d values; every rounding point in "
+			       "publish.glsl would move, per frame, silently.\n", names[used], bad[used], COUNT);
+		} else {
+			if (bad[1] > 0 && used != 1)
+				printf("  note: packHalf2x16's round trip is folded on this driver (%d/%d values); "
+				       "half_round uses %s here\n", bad[1], COUNT, names[used]);
+			rc = 0;
+		}
+		fflush(stdout);
 	}
-	if (b_cast >= 0) xmx_buf_destroy(b_cast);
-	if (b_pack >= 0) xmx_buf_destroy(b_pack);
-	if (b_bit >= 0) xmx_buf_destroy(b_bit);
+	for (int s = 0; s < 3; s++) {
+		if (b_out[s] >= 0) xmx_buf_destroy(b_out[s]);
+		free(out[s]);
+	}
 	if (b_in >= 0) xmx_buf_destroy(b_in);
-	free(in); free(out_bit); free(out_pack); free(out_cast);
+	free(in);
 	return rc;
 }
 
+/* NR's matrix shape as the graph's plain GEMMs run it: small integers, whose products and sums
+ * float32 holds exactly, so any difference from the exact product is the device's (issue #48).
+ * A device that does not offer the shape is tried all the same, as Arc A-series cards are. */
 static int run_shape_probe(const char *work_dir, int need_init)
 {
 	if (need_init) {
@@ -589,54 +614,63 @@ static int run_shape_probe(const char *work_dir, int need_init)
 			return -1;
 		}
 	}
-	if (xmx_shape_unoffered()) {
-		fprintf(stderr, "cooperative matrix shape 8x16x16 unoffered on this device\n");
+	const char *offer = xmx_shape_unoffered()
+		? " (the device does not offer this shape; it is tried, as on Arc A-series)" : "";
+	enum { M = 128, N = 64, K = 256 };
+	uint16_t *a_h = (uint16_t *)malloc(sizeof(uint16_t) * M * K);
+	uint16_t *b_h = (uint16_t *)malloc(sizeof(uint16_t) * K * N);
+	float *got = (float *)malloc(sizeof(float) * M * N);
+	int *a_i = (int *)malloc(sizeof(int) * M * K);
+	int *b_i = (int *)malloc(sizeof(int) * K * N);
+	if (!a_h || !b_h || !got || !a_i || !b_i) {
+		free(a_h); free(b_h); free(got); free(a_i); free(b_i);
 		return -1;
 	}
-	enum { M = 64, N = 80, K = 96 };
-	uint16_t a_h[M * K], b_h[K * N];
-	float got[M * N];
 	uint32_t rng = 0x33333333u;
 	for (int i = 0; i < M * K; i++) {
 		rng = rng * 1664525u + 1013904223u;
-		float v = ((float)(int32_t)((rng >> 16) & 0xFFu) - 127.5f) * 0.005f;
-		a_h[i] = nr_float_to_half(v);
+		a_i[i] = (int)((rng >> 16) % 9u) - 4;           /* -4..4, as numpy's integers(-4, 5) */
+		a_h[i] = nr_float_to_half((float)a_i[i]);
 	}
 	for (int i = 0; i < K * N; i++) {
 		rng = rng * 1664525u + 1013904223u;
-		float v = ((float)(int32_t)((rng >> 16) & 0xFFu) - 127.5f) * 0.005f;
-		b_h[i] = nr_float_to_half(v);
+		b_i[i] = (int)((rng >> 16) % 9u) - 4;
+		b_h[i] = nr_float_to_half((float)b_i[i]);
 	}
 	int ba = xmx_buf_create_kind((uint64_t)(M * K) * 2u, XMX_BUF_HOST_WRITE);
 	int bb = xmx_buf_create_kind((uint64_t)(K * N) * 2u, XMX_BUF_HOST_WRITE);
 	int bc = xmx_buf_create_kind((uint64_t)(M * N) * 4u, XMX_BUF_HOST_READ);
 	int rc = -1;
 	if (ba >= 0 && bb >= 0 && bc >= 0 &&
-	    xmx_buf_upload(ba, a_h, 0, sizeof a_h) == 0 &&
-	    xmx_buf_upload(bb, b_h, 0, sizeof b_h) == 0 &&
+	    xmx_buf_upload(ba, a_h, 0, sizeof(uint16_t) * M * K) == 0 &&
+	    xmx_buf_upload(bb, b_h, 0, sizeof(uint16_t) * K * N) == 0 &&
 	    xmx_begin() == 0 &&
 	    xmx_rec_gemm(ba, bb, bc, M, N, K, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) == 0 &&
 	    xmx_submit() >= 0 &&
-	    xmx_buf_download(bc, got, 0, sizeof got) == 0) {
-		double max_ref = 0.0, max_err = 0.0;
-		for (int m = 0; m < M; m++) {
+	    xmx_buf_download(bc, got, 0, sizeof(float) * M * N) == 0) {
+		int wrong = 0;
+		for (int m = 0; m < M; m++)
 			for (int n = 0; n < N; n++) {
-				double sum = 0.0;
-				for (int k = 0; k < K; k++)
-					sum += (double)nr_half_to_float(a_h[m * K + k])
-					     * (double)nr_half_to_float(b_h[k * N + n]);
-				double a = fabs(sum);
-				double d = fabs(sum - (double)got[m * N + n]);
-				if (a > max_ref) max_ref = a;
-				if (d > max_err) max_err = d;
+				int sum = 0;
+				for (int k = 0; k < K; k++) sum += a_i[m * K + k] * b_i[k * N + n];
+				if (got[m * N + n] != (float)sum) wrong++;
 			}
+		if (wrong) {
+			printf("FAIL: this GPU computes NR's matrix shape (float16 8x16x16 into float32, 32 lanes) "
+			       "wrong on %d of %d values of an exact product%s. The network would draw a wrong "
+			       "picture, so NR does not start here (issue #48). NR_SKIP_SHAPE_CHECK=1 runs it "
+			       "anyway.\n", wrong, M * N, offer);
+		} else {
+			printf("matrix shape: float16 8x16x16 into float32 exact on %d of %d values%s\n",
+			       M * N, M * N, offer);
+			rc = 0;
 		}
-		if (max_ref > 0.0 && max_err / max_ref <= 1e-2) rc = 0;
-		else fprintf(stderr, "shape probe GEMM rel err %.4g\n", max_ref > 0.0 ? max_err / max_ref : -1.0);
+		fflush(stdout);
 	}
 	if (bc >= 0) xmx_buf_destroy(bc);
 	if (bb >= 0) xmx_buf_destroy(bb);
 	if (ba >= 0) xmx_buf_destroy(ba);
+	free(a_h); free(b_h); free(got); free(a_i); free(b_i);
 	return rc;
 }
 
@@ -645,13 +679,18 @@ int nr_device_probe_child(const char *work_dir)
 	if (!work_dir || !*work_dir) return -1;
 	int skip_half = env_flag("NR_SKIP_HALF_CHECK", 0);
 	int skip_shape = env_flag("NR_SKIP_SHAPE_CHECK", 0);
-	int did_half = 0;
-	if (!skip_half) {
-		if (run_half_probe(work_dir) != 0) return -1;
-		did_half = 1;
+	int did_init = 0;
+	if (skip_half) {
+		printf("half rounding: NOT CHECKED (NR_SKIP_HALF_CHECK=1)\n");
+		fflush(stdout);
+	} else if (run_half_probe(work_dir, &did_init) != 0) {
+		return -1;
 	}
-	if (!skip_shape) {
-		if (run_shape_probe(work_dir, !did_half) != 0) return -1;
+	if (skip_shape) {
+		printf("matrix shape: NOT CHECKED (NR_SKIP_SHAPE_CHECK=1)\n");
+		fflush(stdout);
+	} else if (run_shape_probe(work_dir, !did_init) != 0) {
+		return -1;
 	}
 	return 0;
 }
@@ -712,7 +751,15 @@ int nr_check_device(const char *self_exe, const char *work_dir, char *err, size_
 	memset(&si, 0, sizeof si);
 	memset(&pi, 0, sizeof pi);
 	si.cb = sizeof si;
-	if (!CreateProcessA(self_exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+	/* The probe's lines go where the daemon's go (the log the layer opened for it), as the
+	 * Python daemon prints its child's; no stdin, as Python gives it none. */
+	fflush(stdout);
+	fflush(stderr);
+	si.dwFlags = STARTF_USESTDHANDLES;
+	si.hStdInput = NULL;
+	si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+	si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+	if (!CreateProcessA(self_exe, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
 		set_err(err, err_cap, "CreateProcess device probe failed (%lu)",
 			(unsigned long)GetLastError());
 		return -1;
@@ -728,6 +775,8 @@ int nr_check_device(const char *self_exe, const char *work_dir, char *err, size_
 	}
 	return 0;
 #else
+	fflush(stdout);
+	fflush(stderr);
 	pid_t pid = fork();
 	if (pid < 0) {
 		set_err(err, err_cap, "fork device probe failed");
