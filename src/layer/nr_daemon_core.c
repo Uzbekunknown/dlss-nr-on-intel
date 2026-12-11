@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
-#define _POSIX_C_SOURCE 200809L
+/* POSIX.1-2008 with XSI: glibc 2.44 declares realpath only for XSI or _DEFAULT_SOURCE. */
+#define _XOPEN_SOURCE 700
 
 #include "nr_daemon_core.h"
 
@@ -158,7 +159,11 @@ int nr_endpoint_normalize(const char *endpoint, char *out, size_t cap)
 	free(wdst);
 	return rc;
 #else
-	/* Resolve parent with realpath when leaf doesn't exist yet */
+	/* As nr_daemon_owner keys it, os.path.realpath(os.path.abspath(endpoint)): the path made
+	 * absolute and normalised as text first (empty and '.' parts dropped, '..' taking the part
+	 * before it, so no trailing slash), then its longest leading part that exists resolved,
+	 * and the rest, which cannot exist, kept as written. A dangling link at the end, which
+	 * Python follows, stays as written here. */
 	char abs_buf[PATH_MAX];
 	if (endpoint[0] == '/') {
 		if (snprintf(abs_buf, sizeof(abs_buf), "%s", endpoint) >= (int)sizeof(abs_buf))
@@ -169,23 +174,41 @@ int nr_endpoint_normalize(const char *endpoint, char *out, size_t cap)
 		if (snprintf(abs_buf, sizeof(abs_buf), "%s/%s", cwd, endpoint) >= (int)sizeof(abs_buf))
 			return -1;
 	}
+	char norm[PATH_MAX];
+	size_t n = 0;
+	for (const char *p = abs_buf; *p;) {
+		while (*p == '/') p++;
+		const char *part = p;
+		while (*p && *p != '/') p++;
+		size_t len = (size_t)(p - part);
+		if (len == 0 || (len == 1 && part[0] == '.')) continue;
+		if (len == 2 && part[0] == '.' && part[1] == '.') {
+			while (n > 0 && norm[n - 1] != '/') n--;
+			if (n > 0) n--;
+			continue;
+		}
+		if (n + 1 + len >= sizeof(norm)) return -1;
+		norm[n++] = '/';
+		memcpy(norm + n, part, len);
+		n += len;
+	}
+	norm[n] = '\0';
 	char rp[PATH_MAX];
-	if (realpath(abs_buf, rp)) {
-		return snprintf(out, cap, "%s", rp) < (int)cap ? 0 : -1;
+	size_t end = n;
+	for (;;) {
+		char kept = norm[end];
+		norm[end] = '\0';
+		int found = realpath(end ? norm : "/", rp) != NULL;
+		norm[end] = kept;
+		if (found) break;
+		if (end == 0) return snprintf(out, cap, "%s", n ? norm : "/") < (int)cap ? 0 : -1;
+		while (end > 0 && norm[end - 1] != '/') end--;
+		if (end > 0) end--;
 	}
-	char parent[PATH_MAX];
-	snprintf(parent, sizeof(parent), "%s", abs_buf);
-	char *slash = strrchr(parent, '/');
-	if (!slash) return -1;
-	const char *leaf = slash + 1;
-	if (slash == parent) {
-		return snprintf(out, cap, "/%s", leaf) < (int)cap ? 0 : -1;
-	}
-	*slash = '\0';
-	if (realpath(parent, rp)) {
-		return snprintf(out, cap, "%s/%s", rp, leaf) < (int)cap ? 0 : -1;
-	}
-	return snprintf(out, cap, "%s", abs_buf) < (int)cap ? 0 : -1;
+	const char *rest = norm + end;
+	if (strcmp(rp, "/") == 0)
+		return snprintf(out, cap, "%s", *rest ? rest : "/") < (int)cap ? 0 : -1;
+	return snprintf(out, cap, "%s%s", rp, rest) < (int)cap ? 0 : -1;
 #endif
 }
 

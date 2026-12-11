@@ -107,6 +107,9 @@ def check_host_parity(texe: pathlib.Path, dexe: pathlib.Path) -> None:
         r"\\.\PIPE\DLSS-NR_Test/",
         r"\\.\pipe\dlss-nr",
         "/tmp/./dlss-nr-test.sock",
+        # POSIX: '..' inside a part that does not exist, and a trailing slash, as abspath has them
+        "dlss-nr-missing/./a/../dlss-nr.sock",
+        "/tmp//dlss-nr-missing/x/",
     ]
     for ep in samples:
         out = subprocess.check_output([str(texe), "--endpoint-key", ep], text=True).strip().split()
