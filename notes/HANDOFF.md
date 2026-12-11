@@ -159,6 +159,10 @@ under that date. A closed item is deleted; its entry keeps the story.
   Left: a pipe connection kept across frames (0.15 ms a frame), which needs a daemon serving
   several connections at once (archive, 11-26); the daemon's start-up and capture in C, so that a
   release needs no Python.
+- The C daemon (`daemon-c2`, below, 12-11): its answers are not the Python daemon's bytes (its noise,
+  gate table and gaussian from the C library; 0.33 levels on average). One deterministic implementation
+  for both would make them so and move the reference heads: not decided. Why `xmx_serve` driven
+  from it costs Mortal Kombat 11 about 5 frames a second is not found; it is off there by default.
 - Judgements in a game, pending since September: whether render scale 0.9 still looks better than
   1.0 for screenshots (archive, 09-27), and whether Mortal Kombat 1 fits at render scale 1.0 now
   that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
@@ -281,6 +285,124 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The daemon in C through a game's frames: Python's frame lines, shrunk frames at scale 1, a D3D12 client's fence always moved on, the knobs' own defaults, the steady frames its own; started only when asked (2026-12-11, Windows, branch `daemon-c2`)
+
+At the maintainers' word, the C daemon (`daemon-c`, three commits of 12-04 and 12-05) taken to where
+a game runs on it: its review of 12-05 and its game runs that day found the problems below. The
+three commits rebased onto `xess-exposure` without a conflict; the fixes on top. Arc 140V, Intel
+101.9150, Windows 11, on AC.
+
+- **Windows Update put Intel's driver back to 101.6042.** On 12-09, while it installed a cumulative
+  update, Windows gave the Arc 140V the OEM package 32.0.101.6042 of 09/2024 in place of 101.9150:
+  the OEM INF names this laptop's subsystem (`SUBSYS_184E1025`), which outranks Intel's generic
+  match. On 101.6042 the halo recording (below) gave "GPU network head contains nonfinite values"
+  after about 20 frames with every daemon, 0.0.8's Python daemon included, and with the 12-03 paths
+  off it lost the device. 101.9150, still in the driver store, was put back over it
+  (`UpdateDriverForPlugAndPlayDevices` with `INSTALLFLAG_FORCE`) and the 101.6042 display package
+  deleted, at the maintainers' word; the recording ran clean again with Python. Results on Windows
+  from 12-09 to 12-11 need a look at the driver they ran on.
+- **Hogwarts' two failures of 12-05**, both in `nr_daemon.c`:
+  - a frame the proxy made smaller (`shrink`, SHRUNK) ran with `min_extent` 1, which the
+    pipeline's own check refuses, so every frame was turned down ("invalid live image
+    settings"). It runs at render scale 1 alone now, as `_AtScaleOne`;
+  - a D3D12 frame the daemon did not answer left the client's fence short of V + 1, so the game's
+    queue waited for it, and Unreal stopped the game after 120 s. Now as the transport: a frame
+    turned down still moves the fence on (`d3d12_pass`: V reached, `xmx_sem_pass` to V + 1, as
+    `_pass_or_fail`); a failed frame's buffers go back without the stamp, or its fence is passed
+    on; a session that failed a frame takes none until the client's next HELLO; the fence is
+    kept as the daemon last moved it (V + 1, what `xmx_serve` takes as `value`) and the frame
+    answered last as the motion's anchor; a frame the pipeline answered without releasing its
+    buffers is released here with the stamp.
+- **The frame lines are Python's** (`print_gpu_frame`, word for word): setup's status and Save
+  report's digest counted no frame of the C daemon's. One formatter in `nr_daemon_core.c`
+  (`nr_format_frame_line`, and `nr_format_line_parts` for the steady frames `xmx_serve` writes);
+  ` game-reset`, ` joined` and ` c` from the frame; "frame rejected/failed; game keeps original:"
+  and "GPU shared transport fallback:" (once a reason) as Python writes them; `NR_SERVE_C_TRACE=1`
+  as in Python.
+- **The knobs' defaults were the C pipeline's own**: temporal 0.8, hold 0.4, release 8, cut limit
+  0.18 and minimum extent 128, against `nr_knobs`' 1.0, 1.0, 24, 0.15 and 320, so every frame with a
+  history differed from Python's wherever the settings file left a knob out. Now `nr_knobs`', and
+  `test_daemon_c.py` holds them to it.
+- **Started only when asked**: `NR_DAEMON_NATIVE=1` (or `NR_DAEMON` naming `nr_daemon.exe`). The layer
+  looks in `NR_ROOT\work`, then beside itself (a build's `work`); the D3D12 proxies in
+  `NR_ROOT\work` only, never in a game's folder. Without `NR_ROOT` the C daemon's root is the folder
+  above its `work`. The layer's `GetModuleHandleExW` takes its reference again (the change to
+  `UNCHANGED_REFCOUNT` let the DLL unload under `nr_focus.c`'s thread). `docs/DEVS.md` has the
+  variable.
+- **The steady frames are this daemon's own; `xmx_serve` only with `NR_SERVE_C=1`.** Mortal
+  Kombat 11 through DXVK (network B, the GPU path, 1280x720 at 0.4, a 512x320 field; the pacing
+  harness's 40 s from 60 s after the game's start; each run its own game start, the order
+  alternated; a release root built from this tree):
+
+  | | C daemon | Python daemon |
+  | --- | --- | --- |
+  | steady frames through `xmx_serve` (both daemons' default until now) | 51.5-55.6 fps, 8 runs | 55.7-57.9, 7 runs |
+  | every frame the daemon's own (`NR_SERVE_C=0`) | 57.1-59.8 in 4 of 5 runs, 52.6 the fifth | 55.1-58.4, 3 runs |
+
+  - In that window MK11 plays its attract mode: a fight the engine draws, then the title screen
+    about 80 s after the start (screen captures), then another fight, so a run's figure moves with
+    where its window falls; a window at 100-140 s gave C 52.6, 54.3, 53.7 against Python 51.6,
+    56.1, 54.1, both with `xmx_serve`.
+  - NR's own part of a frame, by a diagnostic build that printed each frame's split (not kept),
+    four runs without `xmx_serve`: the daemon's CPU before the frame 0.021 ms in C against
+    0.128-0.135 in Python; the GPU's prep 0.313-0.316 against 0.334-0.336, the network
+    10.52-10.57 against 10.58-10.62 (one C process 11.05), the composition 0.40-0.41 against
+    0.44-0.46. The rest of a frame is the wait for the game's own frame. On the light client
+    (`test_gpu_present`, no game) the two are level, with and without `xmx_serve` (1280x720
+    12.6-13.0 ms a present in both, 1920x1080 22.3-22.7 against 23.0-23.2), and the GPU stayed
+    96 % busy at 1930-1950 MHz in both daemons' game runs.
+  - So `xmx_serve` driven by this daemon costs it about 5 frames a second in this game, where it
+    gives Python's a little; its arguments are Python's (the 144 bytes, the pipe's instances and
+    buffer, the settings' stamps, the table), and opting the daemon's process out of power
+    throttling changed nothing (54.7 against 55.6). The cause is not found. This daemon's own frame
+    is C already, which is what `xmx_serve` was made to give a Python daemon, so it is off here
+    unless `NR_SERVE_C=1` (`NR_DAEMON_NO_SERVE_C=1` keeps it off); `docs/DEVS.md` says so.
+- **Hogwarts Legacy through the FSR 3.1 proxy**, the game's FSR 3 Quality in a 1680x1050 window,
+  B at 0.4 (shrunk to 688x430, a 704x448 field, `history=moved`), each run its own game start into
+  the same save, 60 s of the proxy's five-second windows in a still scene
+  (`nr-game\hogwarts-daemonc2-ab.ps1`):
+
+  | pair (first run first) | C daemon | Python daemon |
+  | --- | --- | --- |
+  | 1 (C) | 29.77 fps | 29.62 |
+  | 2 (Python) | 29.75 | 30.15 |
+
+  - 32-33 ms from the proxy's copy to the answer in both, 0 declined, no error line; prep
+    1.22-1.25 ms, the network 19.
+  - **With `shrink=0`**, 12-05's stall: 27.37 frames a second, 35 ms, 0 declined, prep 1.96 ms.
+  - The game closed itself after every run and wrote no crash report; Remove NR left the XeSS and
+    executable folders as before (names, sizes, SHA-256). The game wrote its autosaves and a crash
+    reporter's config at each start, as before.
+  - While the save loaded, one frame's answer reached the proxy 22.7 s after its copy, in the first
+    C run; the daemon's own lines have no frame over 1.23 s (the first, capturing its graphs). The
+    proxy sees an answer at the game's next frame through FSR, and the loading screen sent none
+    for that long; Python's run of 12-05 had 5.2 s there.
+- **Checked:** MSVC `build_win.bat` and `build_xess.bat` with no warning; `test_daemon_c.py`, host
+  and live: the C lines against `print_gpu_frame` and `gpu_line` and through setup's and Save
+  report's parsers (one mutation, ` game-reset` left out, caught), the defaults against `nr_knobs`,
+  the layer starting the C daemon with `NR_DAEMON_NATIVE=1`; `test_image_c`; CTest 77 of 78, `release` failing its three Linux-payload tests on Windows with `os.symlink`'s WinError 1314 (no privilege for links), as on `newnr` without these changes. The
+  halo recording (200 frames, mode=after, B at 0.4, `work\dc2-logs\dc_replay.py`), with `shrink`:
+  the C daemon answered 198 frames with none turned down and 593 answers, as Python, 26-27 ms from
+  the copy to the answer without `xmx_serve`, against Python's 27 with 189 of them through it;
+  with `xmx_serve` (before it went off here) 196 of them through it, 26 ms against 28, and 29
+  against 31 without `shrink`.
+- **Not the same bytes.** Every answer differs from Python's: 0.33 levels on average, 11 at most, 31 %
+  of the values. The network is the same bits (`test_net_c`); the C pipeline makes its noise
+  channels (Box-Muller with `logf`, `sqrtf`, `cosf`, `sinf`), its gate table (`expf`) and its gaussian
+  kernel with the C library, where Python's come from NumPy's float32 functions (SIMD on AVX2
+  here): up to one half ULP in the noise and four float ULPs in the table (`test_image_c.py`'s own
+  tolerances), which the network carries to a level or more. The same bytes would need one
+  implementation for both, for instance those three in plain C arithmetic in `libnr_image`, which
+  Python would call too; that moves the reference heads, so it is the maintainers' call.
+- **Not run:** Linux (gcc `-Wall -Wextra`, `make test`); CPU frames with a UI mask or motion, which the
+  C daemon still turns down; a desktop card; the cause of `xmx_serve`'s cost from this daemon.
+
+**Next on Linux:** `make` with no warning, `make test` (`test_daemon_c.py`'s host checks). **Next on
+Windows:** a release that ships the C daemon, at the maintainers' word, once the same-bytes question
+is settled. Its start-up check (`nr_check_device`: the half rounding and the matrix shape) runs but
+prints nothing when it passes, where the Python daemon writes both results: whether setup's status
+reads a failure of the C daemon's the same way is not checked.
 
 ## The game's exposure texture read back: Spider-Man Remastered's green speckle (#59) (2026-12-08, Windows, branch `xess-exposure`)
 
