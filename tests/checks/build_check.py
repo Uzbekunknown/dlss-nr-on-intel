@@ -84,8 +84,18 @@ def uncommented(text):
     return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in text.splitlines())
 
 
+def all_cmake_text():
+    """Concatenate the root CMakeLists.txt and its modular includes/subdirectories."""
+    files = [ROOT / "CMakeLists.txt"]
+    files += sorted((ROOT / "cmake").glob("*.cmake"))
+    files += sorted((ROOT / "src").glob("*/CMakeLists.txt"))
+    files += [ROOT / "tests" / "CMakeLists.txt"]
+    return "\n".join(uncommented(p.read_text(encoding="utf-8")) for p in files if p.is_file())
+
+
 def main():
-    cmake = uncommented((ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+    cmake = all_cmake_text()
+    ref_cmake = uncommented((ROOT / "src" / "ref" / "CMakeLists.txt").read_text(encoding="utf-8"))
     named, built = named_shaders(), cmake_shaders(cmake)
     check(f"the {len(named)} shaders the runtime, the layer and a release name are built by CMake",
           named <= set(built), ", ".join(sorted(named - set(built))))
@@ -97,12 +107,12 @@ def main():
     check(f"CTest registers every script `make test` runs ({len(ran)})", ran <= registered,
           ", ".join(sorted(ran - registered)))
 
-    gcc = cmake[cmake.index("add_library(nr_image SHARED"):]
+    gcc = ref_cmake[ref_cmake.index("add_library(nr_image SHARED"):]
     gcc = gcc[gcc.index("else()"):gcc.index("\nendif()", gcc.index("else()"))]
     for flag in ("-ffp-contract=off", "-fno-fast-math", "-fno-trapping-math"):
         check(f"the native passes get {flag} from gcc", flag in gcc)
     check("and OpenMP", "OpenMP::OpenMP_C" in gcc)
-    msvc = branch(cmake, "MSVC")
+    msvc = branch(ref_cmake, "MSVC")
     for flag in ("/fp:precise", "NR_F16C", "OpenMP::OpenMP_CXX", "LANGUAGE CXX"):
         check(f"and {flag} from MSVC", flag in msvc)
     # A release copies the library to other machines, so it may not be built for this one.

@@ -1,0 +1,30 @@
+# Host image pre/post passes in C (`libnr_image`), byte-identical to the NumPy reference.
+
+add_library(nr_image SHARED nr_image.c)
+nr_python_library(nr_image SOURCE src/ref/nr_image.c PREFIX nr_)
+if(MSVC)
+  # Compiled as C++ so MSVC /openmp accepts `#pragma omp parallel for`; F16C intrinsics enabled.
+  set_source_files_properties(nr_image.c PROPERTIES LANGUAGE CXX)
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  target_compile_options(nr_image PRIVATE /fp:precise)
+  target_compile_definitions(nr_image PRIVATE NR_F16C _CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(nr_image PRIVATE OpenMP::OpenMP_CXX)
+else()
+  find_package(OpenMP REQUIRED COMPONENTS C)
+  target_compile_options(nr_image PRIVATE -O3 -ffp-contract=off -fno-fast-math
+    -fno-trapping-math -fno-math-errno)
+  target_link_libraries(nr_image PRIVATE OpenMP::OpenMP_C)
+  if(UNIX)
+    target_link_libraries(nr_image PRIVATE m)
+  endif()
+  include(CheckCCompilerFlag)
+  unset(NR_IMAGE_ARCH_OK CACHE)
+  check_c_compiler_flag("${NR_IMAGE_ARCH}" NR_IMAGE_ARCH_OK)
+  if(NR_IMAGE_ARCH_OK)
+    separate_arguments(NR_IMAGE_ARCH_FLAGS UNIX_COMMAND "${NR_IMAGE_ARCH}")
+    target_compile_options(nr_image PRIVATE ${NR_IMAGE_ARCH_FLAGS})
+  else()
+    message(WARNING "the compiler takes no ${NR_IMAGE_ARCH}: the host passes will convert "
+                    "every half through libgcc, several times slower")
+  endif()
+endif()
