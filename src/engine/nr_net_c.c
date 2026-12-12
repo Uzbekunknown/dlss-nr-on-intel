@@ -133,26 +133,25 @@ static int check_e4m3_decodes(void)
 {
 	if (!xmx_e4m3_weights()) return 0;
 
-	static const uint16_t sample_e4m3[16] = {
-		0x0000, 0x3C00, 0xBC00, 0x3800, 0x4000, 0xC000, 0x4400, 0x2400,
-		0xA400, 0x6200, 0xE200, 0x1000, 0x0100, 0x8100, 0x3E00, 0xBE00
-	};
-	enum { M = 64, N = 32, K = 32 };
+	/* Gather all 254 representable E4M3 FP16 bit patterns from nr_e4m3_build_lookup. */
+	int16_t tbl[65536];
+	uint16_t valid[256];
+	int nvalid = 0;
+	nr_e4m3_build_lookup(tbl);
+	for (int i = 0; i < 65536 && nvalid < 256; i++)
+		if (tbl[i] >= 0) valid[nvalid++] = (uint16_t)i;
+	if (nvalid < 254) return 0;
+
+	enum { M = 64, N = 32, K = 64 };
 	uint16_t a_h[M * K];
 	uint16_t b_h[K * N];
 	uint8_t b_e4[K * N];
 	float out_ref[M * N];
 	float out_e4[M * N];
 
-	uint32_t rng = 0x13579BDFu;
-	for (int i = 0; i < M * K; i++) {
-		rng = rng * 1664525u + 1013904223u;
-		a_h[i] = sample_e4m3[(rng >> 28) & 15u];
-	}
-	for (int i = 0; i < K * N; i++) {
-		rng = rng * 1664525u + 1013904223u;
-		b_h[i] = sample_e4m3[(rng >> 28) & 15u];
-	}
+	memset(a_h, 0, sizeof a_h);
+	for (int i = 0; i < M; i++) a_h[i * K + i] = 0x3C00u; /* identity A */
+	for (int i = 0; i < K * N; i++) b_h[i] = valid[i % nvalid];
 	if (nr_e4m3_encode_f16(b_h, K * N, N, b_e4) != 0) return 0;
 
 	int ba = xmx_buf_create_kind((uint64_t)(M * K) * 2u, XMX_BUF_HOST_WRITE);
