@@ -3,7 +3,7 @@
 Every setting here changes while the game runs: on Windows in the panel in the game (**Insert**)
 and in the setup window's **NR controls**, on Linux with `nr-panel`, `nr-ctl` or `nr-toggle`
 ([DEVS.md](DEVS.md#the-three-tools)). The two tables below are generated from
-`src/layer/nr_knobs.py`, the table the tools read, so they cannot drift from the programs.
+`src/daemon/nr_knobs.py`, the table the tools read, so they cannot drift from the programs.
 
 ## Frame times
 

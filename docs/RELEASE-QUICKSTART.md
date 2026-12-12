@@ -301,7 +301,7 @@ Report the release/commit, GPU/CPU, OS/driver, game/API, resolution, render scal
 `min_extent`, FPS off/on and daemon output in the project's
 [Issues](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues).
 
-Maintainers: `tools/deploy.* --release <folder>` assembles a new or empty folder
+Maintainers: `packaging/linux/deploy.sh --release <folder>` / `packaging\windows\deploy.bat --release <folder>` assembles a new or empty folder
 from a complete build. Linux's release build compiles the host passes for
 `x86-64-v3` (AVX2 and F16C), the floor every build uses; with `--skip-build`, supply
 binaries compatible with the target CPU and OS. This folder is platform-specific.

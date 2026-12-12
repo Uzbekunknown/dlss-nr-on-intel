@@ -30,10 +30,28 @@ Current status, metrics, traps, and open work live in `STATE.md`. User docs live
   - `menu.comp` (`menu.spv`, `menu_rgb10a2.spv`) MUST compile at `--target-env vulkan1.0` so Vulkan 1.0–1.2 games stay valid.
   - Never delete `work/mlx-dlss` or `work/mlxw` during clean builds — clean only `work/cmake*`.
 
+## Repository Layout
+
+- `src/engine/` — Vulkan XMX compute runtime (`libxmx.c`, `nr_*_c.{c,h}`, Python bindings) & `shaders/` (`*.comp`, `*.glsl`)
+- `src/ipc/` — Wire protocol, Unix socket / Win32 pipe, and cross-process GPU shared transport
+- `src/daemon/` — Native C daemon (`nr_daemon.c`, `nr_daemon_core.c`) + Python fallback (`nr_daemon.py`), knobs & paths
+- `src/layer/` — Vulkan implicit layer (`nr_layer.c`), `vulkan-1.dll` proxy, and manifest generator
+- `src/overlay/` — In-game Dear ImGui settings panel (Windows Vulkan + D3D12)
+- `src/dx12/` — DirectX 12 XeSS (`nr_xess.c`) and FSR 3.1 / OptiScaler (`nr_ffx.c`) proxies
+- `src/ref/` — CPU reference model, deterministic math (`nr_detmath.h`), and C host passes (`nr_image.c`)
+- `src/cli/` — User controls (`nr-ctl`, `nr-toggle`, `nr-panel`, `nr-photo`) and probes (`coopmat_probe.c`, `speed_test.py`)
+- `tests/` — Test runner (`run_tests.py`), repo checkers (`checks/`), and domain test suites mirroring `src/`
+- `packaging/` — Platform launchers & installers (`linux/`, `windows/`) and release assembly (`release/`)
+- `tools/` — Developer microbenchmarks (`bench/`), hardware probes (`probe/`), and RE tools (`re/`)
+- `cmake/` — CMake helpers (`helpers.cmake`, `shaders.cmake`, `msvc_exports.cmake`)
+- `docs/` — User & developer guides (`archive/` holds historical bring-up logs)
+- `notes/` — Research index (`INDEX.md`), `MODEL-SPEC.txt`, `measurements/`, `reference/`, `archive/`
+
 ## Commands (Before Pushing Any Code Change)
 
 - **Linux build:** `make` (configures `work/cmake`, builds 64/32-bit layers, `libxmx`, `nr_daemon`, shaders, fixtures into `work/`, 0 warnings).
-- **Full local test suite:** `make test` (`run_tests.py` — CPU + GPU + integration).
+- **Windows build:** `packaging\windows\build_win.bat` and `packaging\windows\build_xess.bat`.
+- **Full local test suite:** `make test` (`tests/run_tests.py` — CPU + GPU + integration).
 - **Discrete-VRAM / staging memory test:** `XMX_STAGING=1 make test-gpu`.
 - **CTest:** `ctest --test-dir work/cmake --output-on-failure`.
 - **CI check (Linux gcc + Windows MSVC x64/x86 + XeSS/FSR proxies, 0 warnings):** `git push origin HEAD:ci`.

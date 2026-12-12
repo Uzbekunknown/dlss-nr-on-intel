@@ -18,7 +18,7 @@ That is stated here rather than left to be noticed, because it changes how you s
 everything else. What it means in practice:
 
 - **Nothing is asserted that was not measured.** Every number in the notes has a program
-  behind it in `src/bench/`, and `make test` runs 80 checks, including the
+  behind it in `tools/bench/`, and `make test` runs 80 checks, including the
   native passes against the NumPy they replace byte for byte.
 - **The wrong turns are in the notes too**, deliberately. A hypothesis about shared-memory
   bank conflicts that measured 1.11x instead of the textbook 32x. A "driver bug" that
@@ -29,7 +29,7 @@ everything else. What it means in practice:
   conclusion was reached — including the ones that were wrong.
 
 Judge it on that. If something here is wrong, the measurement that would show it is
-probably already in `src/bench/`.
+probably already in `tools/bench/`.
 
 ## Windows and Linux
 
@@ -42,14 +42,14 @@ and since 2026-10-01 Intel's Windows driver and Mesa compute the graph bit for b
 | Install | the release ZIP and its setup window, in English, Chinese, Russian or Spanish | the release archive and its `nr-setup`, run once ([Linux guide](LINUX-QUICKSTART.md)); or built from source with `make` (CMake underneath) |
 | GPU driver | Intel's own | Mesa ANV |
 | Games | native Vulkan, and DirectX 8–11 through the DXVK 3.1.1 that setup puts beside the game, 64- and 32-bit; **DirectX 12 through the game's own XeSS, or its FSR 3.1 where it has no XeSS**, NR on the upscaler's output (Hogwarts Legacy so far, both ways) | whatever Proton runs, since DXVK and VKD3D-Proton come with it: DirectX 12 too (Mortal Kombat 1) |
-| Starting the game | any way at all — Steam, a shortcut, another launcher: setup puts a `vulkan-1.dll` beside the game that gives it NR | with `nr-run` in front of the game's command: the launch option `nr-setup` prints, `"<folder>/nr-run" %command%`, which starts the daemon with the game. From a clone, `dist-tools/nr-run` the same way, or the launch option `nr-photo --steam` prints |
+| Starting the game | any way at all — Steam, a shortcut, another launcher: setup puts a `vulkan-1.dll` beside the game that gives it NR | with `nr-run` in front of the game's command: the launch option `nr-setup` prints, `"<folder>/nr-run" %command%`, which starts the daemon with the game. From a clone, `packaging/linux/nr-run` the same way, or the launch option `nr-photo --steam` prints |
 | Controls | the panel in the game (Insert opens it, Home turns NR on and off), and the setup window's NR controls | `nr-panel`, `nr-ctl`, and `nr-toggle` on a key |
 | Modes | live | live, and the photo mode |
 | Taking it out | **Remove NR** puts the game's folder back as it was | remove the launch option |
 
 The network runs slower on Intel's Windows compiler at large frames — about 170 ms against
 140 at 1344x768 — and as fast at the live sizes, about 24 ms at 320x320 on both
-(`src/bench/frame_replay.py`). Around the network the two are level.
+(`tools/bench/frame_replay.py`). Around the network the two are level.
 
 ## What you need
 
@@ -71,7 +71,7 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   ```
 
   Where the build's libxmx and shaders are there too, it then runs NR's network itself
-  (`src/bench/gpu_report_network.py`): networks B and A built from their tensors' shapes, with
+  (`src/cli/gpu_report_network.py`): networks B and A built from their tensors' shapes, with
   random weights, timed at three game sizes, against the weights as 0.0.5 kept them, and where
   B's frame goes pass by pass, in under a minute; `--no-network` leaves it out, and any other
   argument goes to that script. The Windows release carries it as `nr_gpu_probe.exe`. On an
@@ -84,7 +84,7 @@ The network runs slower on Intel's Windows compiler at large frames — about 17
   integrated GPU; it has not been measured on a discrete card.
 - On Linux: Python 3 with NumPy, a C compiler, CMake 3.21 or newer, `glslangValidator` and the
   Vulkan loader. On Windows the release needs only your DLL: since 0.0.4 it brings its own
-  Python. Building it needs a 64-bit Python, MSVC, CMake and the Vulkan SDK (`tools/build_win.bat`,
+  Python. Building it needs a 64-bit Python, MSVC, CMake and the Vulkan SDK (`packaging/windows/build_win.bat`,
   [docs/WINDOWS.md](WINDOWS.md)). The network's output is the same on both, bit for bit.
 - **ImageMagick** for the still-frame tools, which read and write pictures through
   `magick`. The game path does not touch it.
@@ -131,9 +131,9 @@ macOS/Windows runtime and C frame library are separate changes, not included her
 It builds the 32-bit layer, `work/libnr_layer32.so`, for 32-bit games, wherever a 32-bit
 compiler and a 32-bit Vulkan loader are installed (on Arch, `lib32-glibc`, `lib32-gcc-libs`
 and `lib32-vulkan-icd-loader` from multilib); `make LAYER32=0` or `-DNR_BUILD_LAYER32=OFF`
-leaves it out. On Windows `tools/build_win.bat` runs the same file with MSVC. Until 2026-12 the
+leaves it out. On Windows `packaging/windows/build_win.bat` runs the same file with MSVC. Until 2026-12 the
 Makefile and `build_win.bat` were build descriptions of their own, which drifted apart;
-`src/tools/build_check.py` fails the suite if either compiles anything itself again, or if
+`tests/checks/build_check.py` fails the suite if either compiles anything itself again, or if
 CMake misses a shader the runtime loads.
 
 Then extract the weights from your own DLL (needs `safetensors` as well as NumPy):
@@ -155,7 +155,7 @@ Network B, NVIDIA's smaller model, comes in `nvngx_dlssnr.dll` 310.9.16 and late
 of the same DLL, and start the daemon with `NR_PRESET=B` to run it (`notes/phase72-preset-b.md`):
 
 ```sh
-python3 src/tools/unpack_preset.py /path/to/nvngx_dlssnr.dll work/mlxw/dlssnr-b-logical.safetensors
+python3 packaging/release/unpack_preset.py /path/to/nvngx_dlssnr.dll work/mlxw/dlssnr-b-logical.safetensors
 ```
 
 `make` also builds `work/libnr_image.so`: the full-frame passes around the network —
@@ -187,8 +187,8 @@ on Windows. A release does all of what follows: on Windows the setup window
 ([Linux guide](LINUX-QUICKSTART.md)).
 
 ```sh
-python3 src/layer/nr_daemon.py --settings /tmp/nr_settings.json
-NR_LIVE=1 src/layer/nr-photo --steam <appid>   # prints the Steam launch option to paste
+python3 src/daemon/nr_daemon.py --settings /tmp/nr_settings.json
+NR_LIVE=1 src/cli/nr-photo --steam <appid>   # prints the Steam launch option to paste
 ```
 
 **Generate the launch option on your own machine, in your own clone, and paste what it
@@ -202,11 +202,11 @@ VK_LAYER_PATH=/path/to/your/clone/work/layer VK_INSTANCE_LAYERS=VK_LAYER_dlssnr_
 
 `nr-photo` also writes the layer manifests into `work/layer` for you; if you move the clone,
 run it again. Leave out `NR_LIVE=1` for photo mode. For a native Vulkan game,
-`src/layer/nr-photo <game>` sets the environment itself.
+`src/cli/nr-photo <game>` sets the environment itself.
 
 The Linux release's launcher runs from a clone too, once `work/layer` has its manifests
 (`python3 src/layer/prepare_layer.py work/layer`): the launch option
-`"/path/to/your/clone/dist-tools/nr-run" %command%` starts the daemon on the host, gives the
+`"/path/to/your/clone/packaging/linux/nr-run" %command%` starts the daemon on the host, gives the
 game the layer and live mode, turns NR on, and ends the daemon with the game. The daemon is the
 one in C (`work/nr_daemon`, which `make` builds); `NR_DAEMON_NATIVE=0` before it starts the Python
 one. `--proton`, which
@@ -220,12 +220,12 @@ Alive 5 found no 32-bit GStreamer or audio on the host that way and hung on its 
 | `NR_LAYER_SOCKET` | where the daemon listens. **Required, no default** — without it the layer never contacts the daemon at all. The daemon and the tools use `/tmp/nr_layer.sock` |
 | `NR_LAYER_TRIGGER` | the file that means "do it". **Required for the toggle** — without it, live mode captures every frame whether the effect is on or not. The tools use `/tmp/nr_trigger` |
 | `NR_LAYER_LIVE=N` | live mode: every Nth present goes through the network |
-| `NR_LAYER_ASYNC=1` | with live mode: each processed present shows the answer for the one before it, so the daemon works while the game draws its next frame — more frames a second, one more frame of latency. Off by default; `NR_ASYNC=1 NR_LIVE=1 src/layer/nr-photo --steam <appid>` prints it into the launch option |
+| `NR_LAYER_ASYNC=1` | with live mode: each processed present shows the answer for the one before it, so the daemon works while the game draws its next frame — more frames a second, one more frame of latency. Off by default; `NR_ASYNC=1 NR_LIVE=1 src/cli/nr-photo --steam <appid>` prints it into the launch option |
 | `NR_LAYER_UI_MASK=1` | mark pixels that held still and leave them as the game drew them |
 | `NR_LAYER_SYNC` | accepted for old launchers and ignored: there is one synchronisation path, described under **Capture synchronization** below |
 | `NR_GPU_IMAGE=0` | the daemon's own: its passes around the network (the frame's resize and features, the head's upscale, the composition and the encode) on the CPU. By default they run on the GPU wherever that gives the CPU path's bytes, which on Linux is Mesa with `shaderFloat64`, and that takes 4-10 ms off a frame at render scale 0.4-0.5; `NR_GPU_IMAGE=1` takes the GPU path on any device. A daemon the layer starts inherits it from the game |
 | `NR_GPU_TRANSPORT` | shared GPU buffers between the layer and the daemon so frames stay on the GPU (opaque Win32 handles on Windows, opaque file descriptors over the socket on Linux). `nr-run` sets `1` by default; `NR_GPU_TRANSPORT=0` uses host copies instead. Games on Vulkan 1.0 or non-SDR swapchains fall back automatically |
-| `NR_DAEMON_NATIVE` | which daemon starts: the one in C (`work/nr_daemon`, `nr_daemon.exe`) or `nr_daemon.py`. `nr-run` starts the one in C, which the Linux release carries, unless `NR_DAEMON_NATIVE=0` is in the launch option or in `work/nr-linux.env`; `nr-setup` writes `0` there with `--daemon python` and where the one in C does not start (a glibc older than 2.38, which it needs since `sqrtf` stopped calling glibc's). The layer, and on Windows the DirectX 12 proxies, start the one in C only with `NR_DAEMON_NATIVE=1` (from `NR_ROOT`'s `work`, or beside the layer), as `NR_DAEMON` naming it does: no Windows release ships it yet. Its answers are the Python daemon's bytes, and its start-up check says what Python's says (`src/layer/test_daemon_c.py`: both take the noise, the gate table and the Gaussian from `src/ref/nr_detmath.h`). It has no CPU image path and needs none: a frame with an interface mask (`NR_LAYER_UI_MASK`) and an A2B10G10R10 frame run on the GPU image path in both daemons, with the bytes of the Python daemon's CPU path (`test_daemon_c.py`); a frame's motion it reads past, as Python's GPU image path does. It answers a game's steady frames off the pipe (`xmx_serve`) only with `NR_SERVE_C=1`: its own frame is C already, and in Mortal Kombat 11 it ran slower with that path than without |
+| `NR_DAEMON_NATIVE` | which daemon starts: the one in C (`work/nr_daemon`, `nr_daemon.exe`) or `nr_daemon.py`. `nr-run` starts the one in C, which the Linux release carries, unless `NR_DAEMON_NATIVE=0` is in the launch option or in `work/nr-linux.env`; `nr-setup` writes `0` there with `--daemon python` and where the one in C does not start (a glibc older than 2.38, which it needs since `sqrtf` stopped calling glibc's). The layer, and on Windows the DirectX 12 proxies, start the one in C only with `NR_DAEMON_NATIVE=1` (from `NR_ROOT`'s `work`, or beside the layer), as `NR_DAEMON` naming it does: no Windows release ships it yet. Its answers are the Python daemon's bytes, and its start-up check says what Python's says (`tests/daemon/test_daemon_c.py`: both take the noise, the gate table and the Gaussian from `src/ref/nr_detmath.h`). It has no CPU image path and needs none: a frame with an interface mask (`NR_LAYER_UI_MASK`) and an A2B10G10R10 frame run on the GPU image path in both daemons, with the bytes of the Python daemon's CPU path (`test_daemon_c.py`); a frame's motion it reads past, as Python's GPU image path does. It answers a game's steady frames off the pipe (`xmx_serve`) only with `NR_SERVE_C=1`: its own frame is C already, and in Mortal Kombat 11 it ran slower with that path than without |
 
 **If your frame rate drops as soon as the game starts and the daemon's log shows no frames**,
 one of the first four is missing or wrong: the layer is capturing and has nowhere to send it.
@@ -242,7 +242,7 @@ process id. Steam counts every process a game starts as part of the game, and a 
 stayed kept the game running for Steam after it had closed. While it runs it holds its buffers
 and the weights, **0.7 GiB at 720p and 1.2 GiB at 1920x1088, weights included**, and it ends
 on its own when the GPU is lost; a daemon you start yourself runs until you end it. Its settings and log follow
-`src/layer/nr_paths.py` (`/tmp/nr_settings.json`, `NR_LAYER_LOG`), the same files `nr-ctl`
+`src/daemon/nr_paths.py` (`/tmp/nr_settings.json`, `NR_LAYER_LOG`), the same files `nr-ctl`
 and `nr-panel` write, so the knobs reach a daemon started this way too.
 
 `NR_PYTHON` names the interpreter to start it with, for an install the layer cannot guess
@@ -264,7 +264,7 @@ between frames while the game runs.
 ### `nr-panel` — everything on one screen
 
 ```sh
-src/layer/nr-panel
+src/cli/nr-panel
 ```
 
 Arrow keys pick a knob and change it. The bottom of the screen is what the daemon is
@@ -279,13 +279,13 @@ over ssh.
 ### `nr-ctl` — the same thing, one shot
 
 ```sh
-src/layer/nr-ctl                       an interactive session
-src/layer/nr-ctl on                    start enhancing
-src/layer/nr-ctl off                   hand the game back
-src/layer/nr-ctl set scale 0.5
-src/layer/nr-ctl help colour_strength  what a knob actually does
-src/layer/nr-ctl rates                 measured frame times by extent and scale
-src/layer/nr-ctl report                everything a bug report needs, in one paste
+src/cli/nr-ctl                       an interactive session
+src/cli/nr-ctl on                    start enhancing
+src/cli/nr-ctl off                   hand the game back
+src/cli/nr-ctl set scale 0.5
+src/cli/nr-ctl help colour_strength  what a knob actually does
+src/cli/nr-ctl rates                 measured frame times by extent and scale
+src/cli/nr-ctl report                everything a bug report needs, in one paste
 ```
 
 `report` is the one to run when the picture stops changing and you cannot tell why: it
@@ -297,9 +297,9 @@ game simply shows its own picture.
 ### `nr-toggle` — on and off, from a key
 
 ```sh
-src/layer/nr-toggle            flip it
-src/layer/nr-toggle temporal   flip the temporal path, to see the flicker it removes
-src/layer/nr-toggle install    print the commands and open the key settings
+src/cli/nr-toggle            flip it
+src/cli/nr-toggle temporal   flip the temporal path, to see the flicker it removes
+src/cli/nr-toggle install    print the commands and open the key settings
 ```
 
 Answers with a desktop notification, because a fullscreen game covers a terminal and does
@@ -374,8 +374,8 @@ Stills with the model at full resolution. Left, or on top: the game's own frame.
 below: the same frame through DLSS-NR on this Intel Arc 140V.
 
 <sub>Captured on 2026-09-16 and rendered again on 2026-09-28, from the same captured frames,
-through the graph as it is now (`src/bench/restill.py`); the images and the table below come
-out of `src/tools/comparisons.py`.</sub>
+through the graph as it is now (`tools/bench/restill.py`); the images and the table below come
+out of `tools/re/comparisons.py`.</sub>
 
 **Tekken 7** — Unreal Engine 4, D3D11, 1920x1080, crops enlarged 2x:
 
@@ -432,21 +432,21 @@ respective owners. Shown for comparison.</sub>
 
 ## Troubleshooting
 
-**The picture stops changing, and nothing looks broken.** Run `src/layer/nr-ctl report`.
+**The picture stops changing, and nothing looks broken.** Run `src/cli/nr-ctl report`.
 A failing frame does not announce itself — the daemon writes a line and the game keeps its
 own picture — so the two things to look at are the refused count and the last frames. Raising
 the render scale is the usual cause: the buffers for a large extent may not fit, and then
 every frame is refused with `(-2)`.
 
-**"no daemon" / nothing happens.** `src/layer/nr-ctl status` says whether the daemon is
+**"no daemon" / nothing happens.** `src/cli/nr-ctl status` says whether the daemon is
 listening and whether the effect is on. They are independent: the trigger can be up with
 no daemon, and a daemon can be idle with the trigger down.
 
 **The game runs but the picture never changes.** The layer only attaches with
 `ENABLE_NR_LAYER=1` in the *game's* environment. Steam launches the game as a child of
 the client, so exporting it in your shell does not reach it — put `nr-run` in front of
-`%command%` in the launch option (the release's, or `dist-tools/nr-run` in a clone), or use the
-one `src/layer/nr-photo --steam <appid>` prints.
+`%command%` in the launch option (the release's, or `packaging/linux/nr-run` in a clone), or use the
+one `src/cli/nr-photo --steam <appid>` prints.
 
 **A 32-bit game (D3D9 through DXVK) does not load the layer.** It needs the 32-bit
 library, which `make` builds only where a 32-bit compiler and a 32-bit Vulkan loader are
@@ -507,7 +507,7 @@ control must detect a layer with the wait deliberately removed. See
 `SteamAppId`, `SteamGameId` and `STEAM_COMPAT_APP_ID`, as Steam normally does. For a log:
 
 ```sh
-PROTON_LOG=1 NR_PROTON=/path/to/Proton/proton src/layer/nr-photo --proton <appid> /path/to/game.exe
+PROTON_LOG=1 NR_PROTON=/path/to/Proton/proton src/cli/nr-photo --proton <appid> /path/to/game.exe
 ```
 
 The launcher prints the runtime and log path (`work/proton-logs` by default).
@@ -529,26 +529,23 @@ than a HUD.
 ## Layout
 
 ```
-src/ref/      the CPU reference: the graph, features, composition, the temporal path
-src/gpu/      the XMX runtime — compute shaders and the resident Vulkan context
-src/layer/    the Vulkan layer, the daemon, and the three control tools
-src/xess/     the DirectX 12 path on Windows: NR's libxess.dll in front of the game's XeSS, and
-              the same built as amd_fidelityfx_dx12.dll in front of its FSR 3.1 (nr_ffx.c)
-src/bench/    measurement programs; every number in the notes came from one
-src/probe/    what your GPU can do, answered before anything else is built
-src/tools/    the DLL and weight-container readers, the players' reports read into data
-              (player_reports.py), and the checks that keep this page honest: what may
-              be published, and what may still be claimed
-docs/         the recovered architecture, written as a specification, and the setup guides
-dist-tools/   what a release sets up with: the Windows setup window and setup.bat, and
-              Linux's nr-setup and nr-run (setup.sh is the old Linux installer, unshipped)
-scripts/      the release builder, DXVK's fetcher and the weight extractor
-tools/        the Windows build's driver (build_win.bat: CMake with MSVC) and the release
-              scripts (deploy.bat, deploy.sh)
-third_party/  Dear ImGui, which draws the panel in the game
-licenses/     the licence texts of code taken in from other projects
-notes/        what was measured, including the measurements that turned out wrong,
-              and the working briefs the agents building this were given
+src/engine/   the XMX runtime — compute shaders (shaders/), libxmx, and the C/Python inference graph
+src/ipc/      wire protocol, Unix socket / Win32 pipe, and cross-process GPU shared transport
+src/daemon/   native C daemon (nr_daemon), Python fallback daemon, settings/knobs and path defaults
+src/layer/    the Vulkan implicit layer (nr_layer.c), vulkan-1.dll proxy, and manifest generator
+src/overlay/  in-game Dear ImGui settings panel (Windows Vulkan + D3D12)
+src/dx12/     DirectX 12 proxies on Windows: XeSS (nr_xess.c) and FSR 3.1 / OptiScaler (nr_ffx.c)
+src/ref/      the CPU reference model, deterministic math (nr_detmath.h), and C host passes
+src/cli/      control tools (nr-ctl, nr-panel, nr-toggle, nr-photo) and GPU/speed probes
+tests/        test runner (run_tests.py), repo checks (checks/), and per-module test suites
+packaging/    Linux (nr-run, nr-setup), Windows (NR-Setup, wizard, build_win.bat, build_xess.bat),
+              and release assembly (release/build_release.py, weight & dependency fetchers)
+tools/        developer microbenchmarks (bench/), hardware probes (probe/), and RE scripts (re/)
+cmake/        CMake build helpers and shader definitions
+docs/         architecture specification and platform guides (archive/ holds historical logs)
+third_party/  vendored Dear ImGui (unmodified)
+licenses/     third-party licence notices
+notes/        research index, MODEL-SPEC.txt, measurements/, reference/, and archive/
 work/         builds, checkouts and your weights. Ignored, and stays that way.
 ```
 
@@ -566,11 +563,11 @@ a pseudo-terminal. The pages are checked too: the knob and frame-time tables in
 [SETTINGS.md](SETTINGS.md) are generated from the same table the tools read, and its table by
 GPU from the players' data in `notes/measurements/players.json`; every `src/…` path
 in the README, these docs and NOTICE has to exist, and
-`src/tools/claims_check.py` fails the suite if a withdrawn claim — a number this project
+`tests/checks/claims_check.py` fails the suite if a withdrawn claim — a number this project
 published and then corrected — turns up anywhere but the notes that withdrew it. They skip the weight-dependent parts if you have not supplied weights,
 and a skip is not a pass.
 
-`src/tools/run_tests.py` holds the list and runs it. The checks that open no device run in a
+`tests/run_tests.py` holds the list and runs it. The checks that open no device run in a
 pool beside the GPU's queue, which keeps one process on the device at a time, as `make test`
 always did; the ones that load the whole network have the device to themselves, and the two
 that need a quiet machine, a timing gate and a check that reads the process list, run last and
@@ -584,10 +581,10 @@ what opens the device, so `make test-gpu` runs just those.
 
 CTest registers the same scripts for the CMake build above (`ctest --test-dir work/cmake`), and
 on Windows, where there is no `make`, it is the runner (`ctest --test-dir work\cmake-msvc` after
-`build_win.bat`), with the Windows-only checks besides. `src/tools/build_check.py` fails the
+`build_win.bat`), with the Windows-only checks besides. `tests/checks/build_check.py` fails the
 suite when a script `make test` runs is missing from it.
 
-`src/tools/publish_check.py` keeps NVIDIA's binaries and weights out of the repository: it checks
+`tests/checks/publish_check.py` keeps NVIDIA's binaries and weights out of the repository: it checks
 the tracked tree on every `make test`, and `make publish-check` walks the whole history as well,
 since a deleted file still ships with a repository.
 

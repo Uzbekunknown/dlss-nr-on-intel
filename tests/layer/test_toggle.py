@@ -182,7 +182,8 @@ def manual_checks():
         return False
 
     broken = []
-    pages = ("README.md", "docs/ARCHITECTURE.md", "docs/DEVS.md", "docs/SETTINGS.md", "NOTICE")
+    pages = ("README.md", "CLAUDE.md", "STATE.md", "docs/ARCHITECTURE.md", "docs/DEVS.md",
+             "docs/SETTINGS.md", "NOTICE")
     for page in (ROOT / name for name in pages):
         if not page.exists():
             broken.append(f"{page.name} is missing")
@@ -195,16 +196,16 @@ def manual_checks():
         targets = [note if note.startswith("notes/") else f"notes/{note}"
                     for note in re.findall(
                         r"`(notes/[A-Za-z0-9._-]+|phase[0-9][A-Za-z0-9._-]*\.md)`", text)]
-        # a renamed program is the other half of the same rot: `src/layer/nr-panel` in a
+        # a renamed program is the other half of the same rot: `src/cli/nr-panel` in a
         # code span is an instruction, and an instruction that names nothing is worse than
         # none. `work/` is deliberately not checked — it is built, not shipped.
-        targets += re.findall(r"`((?:src|docs)/[A-Za-z0-9._/-]+)`", text)
+        targets += re.findall(r"`((?:src|docs|tests|packaging|tools)/[A-Za-z0-9._/-]+)`", text)
         targets += re.findall(
             r"^\s*(?:[A-Z_][A-Z0-9_]*=\S+ )*(?:python3 |gcc [^`\n]*?)?"
-            r"((?:src|docs)/[A-Za-z0-9._/-]+)", text, re.M)
+            r"((?:src|docs|tests|packaging|tools)/[A-Za-z0-9._/-]+)", text, re.M)
         broken += [f"{page.name} -> {target}" for target in targets if not resolves(target)]
     check("the published pages point at files that exist", not broken,
-          "README, the docs and NOTICE" if not broken else "; ".join(broken[:3]))
+          "README, CLAUDE, STATE, the docs and NOTICE" if not broken else "; ".join(broken[:5]))
 
 
 def probe_checks(daemon):

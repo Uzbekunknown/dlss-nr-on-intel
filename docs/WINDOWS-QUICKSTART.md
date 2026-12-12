@@ -10,7 +10,7 @@ Follow them from one checkout. This guide is published on `improve`, which inclu
 the Windows port, its updates through `e616afc`, and the Windows manifest helper
 used below. Use the checkout command here until this integration joins `master`.
 
-The longer [Windows status page](WINDOWS.md) and [port history](WINDOWS-PORT.md)
+The longer [Windows status page](WINDOWS.md) and [port history](archive/WINDOWS-PORT.md)
 are background material. This page gives one MSVC setup path; MSYS2 is not needed.
 
 ## 1. Check your hardware and install the tools
@@ -86,7 +86,7 @@ cd /d C:\dlss-nr
 set "PYTHONUTF8=1"
 echo %VULKAN_SDK%
 where cl
-tools\build_win.bat
+packaging\windows\build_win.bat
 ```
 
 The build must produce `work\libxmx.dll`, `work\nr_layer.dll`,
@@ -256,7 +256,7 @@ relevant log section rather than the DLL or model weights.
 
 Before rebuilding, close the test game and stop the NR daemon shown in your
 process list. Do not stop every Python process. Then `git pull`, rebuild with
-`tools\build_win.bat`, and regenerate the manifest. A running daemon keeps the
+`packaging\windows\build_win.bat`, and regenerate the manifest. A running daemon keeps the
 old loaded DLLs and shader pipelines; updating files in another checkout does
 not update it.
 
@@ -265,8 +265,8 @@ in PowerShell, inspect `Get-CimInstance Win32_Process` for the `nr_daemon.py`
 command containing this checkout and pipe, then stop that specific process.
 Removing the trigger turns the effect off but leaves the model resident.
 
-`dist-tools\setup.bat` is for a prepared binary distribution, not a substitute
-for building a source clone. `tools\deploy.bat` is an alternative deployment
+`packaging\windows\setup.bat` is for a prepared binary distribution, not a substitute
+for building a source clone. `packaging\windows\deploy.bat` is an alternative deployment
 workflow; this guide intentionally keeps the runtime and weights in one checkout.
 
 Validation of this guide: the Python manifest generation and launcher regressions

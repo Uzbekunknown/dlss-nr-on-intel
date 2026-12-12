@@ -37,17 +37,17 @@ flowchart TD
     end
 
     subgraph build["build (this repo)"]
-        bw["tools/build_win.bat<br/>CMakeLists.txt with MSVC: layer, proxy,<br/>shaders, fixtures, NR-Setup.exe"]
+        bw["packaging/windows/build_win.bat<br/>CMakeLists.txt with MSVC: layer, proxy,<br/>shaders, fixtures, NR-Setup.exe"]
         cm["make<br/>CMakeLists.txt on Linux: layer .so, CTest"]
-        br["scripts/build_release.py<br/>release tree + ZIP"]
+        br["packaging/release/build_release.py<br/>release tree + ZIP"]
     end
 
     subgraph install["install (release tree)"]
-        setup["dist-tools/setup.bat<br/>Windows installer"]
-        sh["dist-tools/nr-setup<br/>Linux installer"]
-        wiz["NR-Setup.exe -><br/>dist-tools/windows-wizard.ps1"]
-        gw["scripts/get_weights.py<br/>(one call now)"]
-        nw["scripts/nr_weights.py<br/>detect + extract + manifest"]
+        setup["packaging/windows/setup.bat<br/>Windows installer"]
+        sh["packaging/linux/nr-setup<br/>Linux installer"]
+        wiz["NR-Setup.exe -><br/>packaging/windows/windows-wizard.ps1"]
+        gw["packaging/release/get_weights.py<br/>(one call now)"]
+        nw["packaging/release/nr_weights.py<br/>detect + extract + manifest"]
         mlx["work/mlx-dlss/python/mlxdlss/tools/<br/>extract_dlssnr_weights.py<br/>unpack_dlssnr_weights.py<br/>(third party, pinned, untouched)"]
     end
 
@@ -55,10 +55,10 @@ flowchart TD
         man["work/mlxw/weights.json<br/>the manifest"]
         log["work/mlxw/dlssnr-logical.safetensors<br/>(HT, the file the tree has always used)"]
         fp8["work/mlxw/cc_small_fp8-packed.safetensors<br/>(new model, not loadable)"]
-        daemon["src/layer/nr_daemon.py<br/>holds the model"]
+        daemon["src/daemon/nr_daemon.py<br/>holds the model"]
         nwm["src/ref/nr_weight_models.py<br/>the table + manifest + resolve"]
-        bridge["src/layer/nr_menu_bridge.c<br/>settings <-> panel"]
-        panel["in-game panel (ImGui)<br/>src/layer/nr_menu_ui.cpp"]
+        bridge["src/overlay/nr_menu_bridge.c<br/>settings <-> panel"]
+        panel["in-game panel (ImGui)<br/>src/overlay/nr_menu_ui.cpp"]
         cfg["nr_settings.json<br/>+ .json.live (the panel's preview)"]
     end
 
@@ -87,7 +87,7 @@ it. No second copy of "which model is this file" exists anywhere.
 ## 3. Detection, in one command
 
 ```
-python scripts/nr_weights.py --inspect D:\nvngx_dlssnr.dll
+python packaging/release/nr_weights.py --inspect D:\nvngx_dlssnr.dll
 ```
 
 walks the PE resource directory for `RCDATA` entries named `WEIGHTS*` and prints what it found. It
@@ -97,7 +97,7 @@ resource has to read as "there is something here this build does not understand"
 weights".
 
 ```
-python scripts/nr_weights.py --extract D:\nvngx_dlssnr.dll --work-dir work
+python packaging/release/nr_weights.py --extract D:\nvngx_dlssnr.dll --work-dir work
 ```
 
 extracts **every** resource it found, in one run:
@@ -175,13 +175,13 @@ so a repeated value costs nothing and an impossible one is explained once, not o
 The config and daemon halves are done; the panel half is a knob, and a knob in this tree is six
 joined files. In order:
 
-1. `src/layer/nr_knobs.py` - the knob's name, kind (`choice`), default and explanation.
-2. `src/layer/nr_menu_bridge.c` - the same entry in `knobs[]`, with `ht,cc_small_fp8` as the choices.
-3. `dist-tools/windows-wizard.ps1` - `Hint.weights` in all four languages (the panel's tooltip comes
+1. `src/daemon/nr_knobs.py` - the knob's name, kind (`choice`), default and explanation.
+2. `src/overlay/nr_menu_bridge.c` - the same entry in `knobs[]`, with `ht,cc_small_fp8` as the choices.
+3. `packaging/windows/windows-wizard.ps1` - `Hint.weights` in all four languages (the panel's tooltip comes
    from the wizard's hint table, which is what keeps the installer and the overlay saying the same
    words).
-4. `py tools/gen_menu_strings.py` - regenerate `nr_menu_strings.{c,h,py}`.
-5. `py src/tools/knob_doc.py --write` - regenerate the knob table in `docs/SETTINGS.md`.
+4. `py src/overlay/gen_menu_strings.py` - regenerate `nr_menu_strings.{c,h,py}`.
+5. `py tests/checks/knob_doc.py --write` - regenerate the knob table in `docs/SETTINGS.md`.
 6. `py -m unittest` over `test_menu_rows`, `test_menu_hints`, `test_settings_live`,
    `test_windows_wizard`, and `knob_doc --check`.
 

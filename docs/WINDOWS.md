@@ -12,7 +12,7 @@ in the profile) and is no longer strict: where the shared path stands aside, as 
 a game that asks for Vulkan 1.0 (DOOM 2016), NR takes its usual path, and the
 layer writes why into `nr_daemon.log`, which status and Save report read.
 `NR_GPU_ONLY=1`, set by hand, still keeps the original game image instead of
-capturing pixels through the host. See [strict-path checks](GPU-PRESENT-SMOKE.md).
+capturing pixels through the host. See [strict-path checks](archive/GPU-PRESENT-SMOKE.md).
 Warm image-processing
 measurements are recorded through full 1440p; actual game/desktop measurements
 remain pending. This is not a released game-FPS claim.
@@ -40,7 +40,7 @@ and there the staged GEMM kernel measured slower than the tiled one on an A770 (
 another matrix kernel for Arc A-series", in the setup window's frame pacing card and in the
 in-game panel, writes `XMX_PREFER_TILED=1` into `dlss-nr\nr-env.txt`: from the next start the
 daemon's plain GEMMs run on the tiled kernel, the E4M3 bytes and the weights by column with them
-off. The picture is the same bytes either way (`src/gpu/test_prefer_tiled.py`); on Arc B-series
+off. The picture is the same bytes either way (`tests/engine/test_prefer_tiled.py`); on Arc B-series
 and Core Ultra it is slower (B at 512x320 on an Arc 140V: 13.0 ms on the device against 18.7).
 On an A-series card the GPU report times the network with it off and on.
 
@@ -56,7 +56,7 @@ alone, as before.
 The setup window's "Faster, experimental: the network on every other frame (DirectX 12)" (0.0.7)
 writes `cache=2` into the proxy's `nr-xess.txt`: the network answers every other frame, and on
 the frame between the proxy carries its newest change along the game's motion and depth (the
-passes after the upscaler in `src/xess/nr_xess.hlsl`); a fast turn of the camera is answered on
+passes after the upscaler in `src/dx12/nr_xess.hlsl`); a fast turn of the camera is answered on
 every frame. In Hogwarts Legacy at 1920x1080 and render scale 0.4 on Arc 140V it took the game from
 16.2 to 18.8 frames a second (2026-11-20). "Smooth in each new answer of the network" writes
 `cache_fade=1`: each answer fades in over the frames until the next instead of replacing the last
@@ -89,7 +89,7 @@ as `mode=before` does.
 
 **Experimental; first run on Windows on 2026-09-29/30** (Arc 140V, Intel's driver 101.8991,
 then 101.9033). The compute side builds and runs there, and since PR #3 joined (2026-10-02) the
-layer and the daemon do too, from an MSVC build (`docs/WINDOWS-PORT.md`). What
+layer and the daemon do too, from an MSVC build (`docs/archive/WINDOWS-PORT.md`). What
 the machine said is `notes/phase71-intel-windows-driver.md`. The plan below was written on Linux
 before that session, and it is corrected where the machine disagreed.
 
@@ -101,12 +101,12 @@ before that session, and it is corrected where the machine disagreed.
 | the native host passes, `libnr_image` | yes | `work/libnr_image.dll` |
 | `coopmat_probe`, the GPU tests | yes | yes |
 | photo mode on a still, `src/ref/nr_frame.py` | yes | yes |
-| the game layer and live mode | yes | the MSVC build, on a named pipe (`docs/WINDOWS-PORT.md`) |
+| the game layer and live mode | yes | the MSVC build, on a named pipe (`docs/archive/WINDOWS-PORT.md`) |
 | `nr-photo`, `nr-toggle` (bash) | yes | no |
 
 The runtime is plain C and Vulkan and the native passes plain C with OpenMP, so the compute side
 needs no porting — only a build. The Python side loads `work/lib<name>.dll` there, with its
-search path set as Python 3.8+ requires (`src/gpu/xmx.py`, `native_library`).
+search path set as Python 3.8+ requires (`src/engine/xmx.py`, `native_library`).
 
 ## The one unknown that decides everything
 
@@ -166,7 +166,7 @@ front of them.
 ## Build
 
 ```bat
-tools\build_win.bat
+packaging\windows\build_win.bat
 work\coopmat_probe
 ctest --test-dir work\cmake-msvc --output-on-failure
 ```
@@ -253,7 +253,7 @@ card before an integrated one. A desktop's older Intel iGPU, a card of another v
 virtual device is passed over, and since frames reach the daemon through host memory, a game
 on another card can have its network on the Arc. With more than one device, the daemon's log
 lists them, what each lacks, and the one chosen. `XMX_DEVICE` names another: its index in
-that list, or part of its name (`B580`). `src/gpu/test_device_pick.py` checks the choice on
+that list, or part of its name (`B580`). `tests/engine/test_device_pick.py` checks the choice on
 machines this one is not, and this machine's own devices through `xmx_init`.
 
 **Its queue.** `XMX_QUEUE_PRIORITY=low|medium|high|realtime` asks for that global priority on
@@ -280,9 +280,9 @@ in two GEMMs and 378 values of the ViT attention's unfused reference differed he
 2. **CTest**: every GPU test compares against a reference — bit for bit where the path is meant
    to be exact. A failure here is a driver difference to understand before anything is timed.
 3. **Photo mode** on a frame both systems have: `python src/ref/nr_frame.py IN.png OUT.png
-   --resident`. The picture should be the Linux one; `src/bench/frame_replay.py` prints the
+   --resident`. The picture should be the Linux one; `tools/bench/frame_replay.py` prints the
    head's hash and the warm graph time, the same numbers on both.
-4. **Timing** with `src/bench/frame_replay.py --size 320 320` and `--size 720 1280`: the live
+4. **Timing** with `tools/bench/frame_replay.py --size 320 320` and `--size 720 1280`: the live
    extent and a 720p frame (on its 1344x768 field), against the same commands on Linux. `live_rates.py` speaks `AF_UNIX`,
    which Python has not here; the daemon itself listens on a named pipe.
 
@@ -388,20 +388,20 @@ no daemon log at all, though the cause is not confirmed there.
 
 Two scripts, and the split between them is the point:
 
-- **`tools\deploy.bat --release <folder>`** runs here, on a machine with MSVC and the Vulkan
+- **`packaging\windows\deploy.bat --release <folder>`** runs here, on a machine with MSVC and the Vulkan
   SDK. It builds and assembles a distributable in a new or empty folder. The shared
   assembler requires the layer, `libxmx.dll`, `libnr_image.dll`, **`libnr_alloc.dll`**,
   the runtime shaders, startup probe and MLX-DLSS modules/tools before copying.
   The output contains neither the model weights nor NVIDIA's DLL. A build that already
   has the MLX-DLSS modules can use `--skip-weights`; users extract their own weights later.
-- **`dist-tools\setup.bat`** runs on the *other* machine, from inside that folder, with
+- **`packaging\windows\setup.bat`** runs on the *other* machine, from inside that folder, with
   Python but no compiler. It finds the user's own `nvngx_dlssnr.dll` (beside the script, a
   `--dll` path, or a prompt), extracts the 649 tensors from it, installs the layer into the
   game folder under a name they choose, writes the manifest with an absolute `library_path`,
   and writes a launcher that sets `VK_LAYER_PATH`, `NR_LAYER_SPAWN`, the pipe name and
   `NR_ROOT`.
 
-    tools\deploy.bat --release dist\dlss-nr-windows --dll X:\path\nvngx_dlssnr.dll
+    packaging\windows\deploy.bat --release dist\dlss-nr-windows --dll X:\path\nvngx_dlssnr.dll
 
   then the user unpacks `dist\dlss-nr-windows` anywhere and runs `setup.bat`.
 

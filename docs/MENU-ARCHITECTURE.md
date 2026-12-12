@@ -3,7 +3,7 @@
 **Scope:** the parts of `src/layer/` that concern the in-game settings menu
 **Reader:** whoever is changing this layer, and whoever has to judge whether a change is safe
 **Relation to its predecessor:** `docs/ARCHITECTURE.md` is about the **network itself** — graph,
-weights, numerics — and does not touch this layer. `docs/WINDOWS-PORT.md` is the port's history in
+weights, numerics — and does not touch this layer. `docs/archive/WINDOWS-PORT.md` is the port's history in
 time order. This is the **first time this subsystem has been described as an architecture**.
 
 ---
@@ -163,7 +163,7 @@ address.
 The correct spelling is `VKAPI_PTR` (Vulkan's calling-convention macro, `__stdcall` on 32-bit).
 
 **Why this only showed on 32-bit, and why the 32-bit build does exist:**
-`tools/build_win.bat:257` compiles `nr_menu_ui.cpp` with `%VCX86%` (the x86 vcvars), and
+`packaging/windows/build_win.bat:257` compiles `nr_menu_ui.cpp` with `%VCX86%` (the x86 vcvars), and
 `build_win.bat:261` links it into `nr_layer32.dll` with `/MACHINE:X86`. So the 32-bit DLL
 **ships with the full menu**, and this ABI error goes out with it.
 
@@ -327,9 +327,9 @@ it. That is the right shape and worth keeping.
 ## 6. Localisation: one generator, two consumers
 
 ```
-dist-tools/windows-wizard.ps1  (the setup window's 4-language table, 178 keys)
+packaging/windows/windows-wizard.ps1  (the setup window's 4-language table, 178 keys)
              │
-             │ tools/gen_menu_strings.py
+             │ src/overlay/gen_menu_strings.py
              ▼
     ┌────────────────────┬────────────────────┐
     ▼                    ▼                    ▼
