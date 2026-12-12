@@ -87,7 +87,7 @@ jobs:
           fi
 
       - name: The CPU checks (run_tests.py --only cpu)
-        run: python src/tools/run_tests.py --only cpu --here
+        run: python tests/run_tests.py --only cpu --here
 
   windows:
     name: Windows (MSVC)
@@ -156,20 +156,20 @@ jobs:
           git -C work\mlx-dlss fetch -q --depth 1 https://github.com/iamwavecut/MLX-DLSS $env:MLX_DLSS_COMMIT
           git -C work\mlx-dlss checkout -q FETCH_HEAD
 
-      - name: Build x64 and x86, with no warning (tools\build_win.bat)
+      - name: Build x64 and x86, with no warning (packaging\windows\build_win.bat)
         shell: cmd
         run: |
-          call tools\build_win.bat > "%RUNNER_TEMP%\build-win.log" 2>&1
+          call packaging\windows\build_win.bat > "%RUNNER_TEMP%\build-win.log" 2>&1
           set rc=%errorlevel%
           type "%RUNNER_TEMP%\build-win.log"
           if not "%rc%"=="0" exit /b %rc%
           findstr /i /n /c:"warning" "%RUNNER_TEMP%\build-win.log" && (echo ::error::build_win.bat printed warnings & exit /b 1)
           exit /b 0
 
-      - name: The XeSS and FSR 3.1 proxies, with no warning (src\xess\build_xess.bat)
+      - name: The XeSS and FSR 3.1 proxies, with no warning (packaging\windows\build_xess.bat)
         shell: cmd
         run: |
-          call src\xess\build_xess.bat > "%RUNNER_TEMP%\build-xess.log" 2>&1
+          call packaging\windows\build_xess.bat > "%RUNNER_TEMP%\build-xess.log" 2>&1
           set rc=%errorlevel%
           type "%RUNNER_TEMP%\build-xess.log"
           if not "%rc%"=="0" exit /b %rc%
@@ -177,4 +177,4 @@ jobs:
           exit /b 0
 
       - name: The CPU checks (run_tests.py --only cpu)
-        run: python src\tools\run_tests.py --only cpu --here
+        run: python tests\run_tests.py --only cpu --here

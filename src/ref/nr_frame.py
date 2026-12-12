@@ -617,7 +617,7 @@ class ResidentBackend:
     def __init__(self, weights_path=None, *, max_cached_frames=1):
         if not isinstance(max_cached_frames, int) or max_cached_frames < 1:
             raise ValueError("max_cached_frames must be a positive integer")
-        sys.path.insert(0, str(ROOT / "src" / "gpu"))
+        sys.path.insert(0, str(ROOT / "src" / "engine"))
         import xmxres
         import nr_frame_resident
         self._module = nr_frame_resident
@@ -963,7 +963,7 @@ def main():
 
     backend = None
     if args.gpu and not args.resident:
-        sys.path.insert(0, str(ROOT / "src" / "gpu"))
+        sys.path.insert(0, str(ROOT / "src" / "engine"))
         import nr_xmx
         backend = nr_xmx
         print(f"backend {backend.install()}", flush=True)

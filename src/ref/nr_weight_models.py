@@ -85,7 +85,7 @@ def missing_message(work_dir, preset):
     preset = preset_of(preset)
     path = weights_path(work_dir, preset)
     return (f"preset {preset} needs {path.name}, which is not in {path.parent}. "
-            f"Run src/tools/unpack_preset.py on a 310.9.16-or-later nvngx_dlssnr.dll to extract "
+            f"Run packaging/release/unpack_preset.py on a 310.9.16-or-later nvngx_dlssnr.dll to extract "
             f"it - the installer does this when it is given one.")
 
 

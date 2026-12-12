@@ -15,7 +15,7 @@ import sys
 
 def load_core(root):
     root = Path(root)
-    candidates = (root / "scripts/windows_wizard_core.py", root / "src/tools/windows_wizard_core.py")
+    candidates = (root / "scripts/windows_wizard_core.py", root / "packaging/windows/windows_wizard_core.py")
     source = next((path for path in candidates if path.is_file()), None)
     if source is None:
         raise ValueError("The release is missing windows_wizard_core.py")

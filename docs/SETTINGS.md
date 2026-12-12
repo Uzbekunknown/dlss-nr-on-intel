@@ -9,7 +9,7 @@ and in the setup window's **NR controls**, on Linux with `nr-panel`, `nr-ctl` or
 
 <!-- rates:begin -->
 
-Measured on this project's Arc 140V under Linux, through the socket on 2026-12-04 by `python3 src/bench/live_rates.py`, on network A — the whole round trip a game waits for, median of nine frames, not graph time alone:
+Measured on this project's Arc 140V under Linux, through the socket on 2026-12-04 by `python3 tools/bench/live_rates.py`, on network A — the whole round trip a game waits for, median of nine frames, not graph time alone:
 
 | swapchain | render scale | ms | fps |
 | --- | ---: | ---: | ---: |

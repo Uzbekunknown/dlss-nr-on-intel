@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# nr-run - start a game with DLSS-NR on Linux.
+#
+#   Steam, a game's Properties > Launch Options:   "/path/to/dlss-nr/nr-run" %command%
+#   Lutris, Heroic, a script:                       /path/to/dlss-nr/nr-run <game command> [args]
+#
+# Steam runs what stands before %command% on the host, before its own container starts the game.
+# So NR's daemon starts here, on the host, and not inside the Steam Linux Runtime. The game gets
+# the layer's environment, and the layer inside it reaches the daemon over /tmp, which the
+# container shares. When the game ends, a daemon this started ends with it; one that was already
+# running is left alone.
+#
+# The daemon is the one in C (work/nr_daemon). NR_DAEMON_NATIVE=0 starts the Python one on the
+# Python nr-setup prepared instead, and nr-setup writes that where the one in C does not run; the
+# two answer with the same bytes. A game's frames and NR's answers stay on the GPU, in buffers the
+# layer shares with the daemon (the GPU transport); NR_GPU_TRANSPORT=0 sends them through the host
+# instead, and a game the transport cannot serve (one on Vulkan 1.0, an HDR swapchain) takes that
+# path on its own. NR is on from the first frame unless NR_START=off. nr-toggle turns it on and off
+# (bind it to a key in the desktop's settings), and nr-panel sets render scale, intensity and the
+# rest while the game runs.
+set -u
+
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+root="$here"
+[ -f "$root/src/daemon/nr_daemon.py" ] || root="$(dirname "$(dirname "$here")")"   # packaging/linux/ in a checkout
+if [ "$#" -eq 0 ]; then
+  echo "usage: nr-run <game command> [args]    (in Steam: \"$root/nr-run\" %command%)" >&2
+  exit 2
+fi
+config="$root/work/nr-linux.env"
+if [ ! -f "$root/src/daemon/nr_daemon.py" ] || [ ! -f "$config" ]; then
+  # Never keep a game from starting: say why NR is not there, and start it as it is.
+  echo "nr-run: $root is not set up (run nr-setup there); starting the game without NR" >&2
+  exec "$@"
+fi
+
+# What nr-setup chose: the network (NR_PRESET) and the Python it prepared (NR_PYTHON), as
+# KEY=VALUE lines. The environment the game was started with wins over the file.
+if [ -f "$config" ]; then
+  while IFS='=' read -r key value; do
+    case "$key" in
+      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE|NR_GPU_TRANSPORT)
+        if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
+    esac
+  done < <(grep -E '^[A-Z_]+=' "$config")
+fi
+
+python="${NR_PYTHON:-}"
+if [ -z "$python" ]; then
+  if [ -x "$root/work/venv/bin/python" ]; then python="$root/work/venv/bin/python"; else python=python3; fi
+fi
+# The manifests name the layer by its absolute path, so a release moved since nr-setup would
+# give the game a layer that is not there - and the loader says nothing. Write them again then.
+manifest="$root/work/layer/VkLayer_dlss_nr.json"
+if ! grep -qF "\"$root/work/libnr_layer.so\"" "$manifest" 2>/dev/null; then
+  "$python" "$root/src/layer/prepare_layer.py" "$root/work/layer" --platform linux > /dev/null 2>&1 ||
+    echo "nr-run: could not write the layer's manifests in $root/work/layer" >&2
+fi
+export NR_ROOT="$root"
+export NR_SETTINGS="${NR_SETTINGS:-$root/work/nr_settings.json}"
+export NR_LAYER_LOG="${NR_LAYER_LOG:-$root/work/nr_daemon.log}"
+export NR_LAYER_SOCKET="${NR_LAYER_SOCKET:-/tmp/nr_layer.sock}"
+export NR_LAYER_TRIGGER="${NR_LAYER_TRIGGER:-/tmp/nr_trigger}"
+export NR_LAYER_LIVE="${NR_LAYER_LIVE:-1}"
+# The layer in the game and the daemon started here both read it.
+export NR_GPU_TRANSPORT="${NR_GPU_TRANSPORT:-1}"
+export ENABLE_NR_LAYER=1
+export VK_LAYER_PATH="$root/work/layer${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
+case ":${VK_INSTANCE_LAYERS:-}:" in
+  *:VK_LAYER_dlssnr_intel:*) ;;
+  *) export VK_INSTANCE_LAYERS="VK_LAYER_dlssnr_intel${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}" ;;
+esac
+
+listening() {
+  "$python" - "$NR_LAYER_SOCKET" <<'EOF' 2>/dev/null
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(0.5)
+s.connect(sys.argv[1])
+EOF
+}
+
+started=""
+stop_daemon() {
+  if [ -n "$started" ] && kill -0 "$started" 2>/dev/null; then
+    kill "$started" 2>/dev/null
+  fi
+}
+if ! listening; then
+  preset=()
+  if [ -n "${NR_PRESET:-}" ]; then preset=(--preset "$NR_PRESET"); fi
+  daemon=("$python" "$root/src/daemon/nr_daemon.py")
+  if [ "${NR_DAEMON_NATIVE:-1}" != 0 ]; then
+    if [ -x "$root/work/nr_daemon" ]; then
+      daemon=("$root/work/nr_daemon")
+    else
+      echo "nr-run: $root/work/nr_daemon is not there; the Python daemon instead" >&2
+    fi
+  fi
+  # Steam's LD_PRELOAD, its overlay in 32 and 64 bits, is the game's. Taken away in this shell,
+  # before any program starts: setsid and env started with it each wrote an ld.so error for the
+  # 32-bit overlay into the log, and the daemon took the 64-bit one in.
+  ( unset LD_PRELOAD
+    exec setsid "${daemon[@]}" --root "$root" --socket "$NR_LAYER_SOCKET" \
+      --settings "$NR_SETTINGS" "${preset[@]}" >> "$NR_LAYER_LOG" 2>&1 < /dev/null ) &
+  started=$!
+  echo "nr-run: started NR's daemon (process $started); its log is $NR_LAYER_LOG" >&2
+fi
+trap 'stop_daemon; exit 143' TERM
+trap 'stop_daemon; exit 130' INT
+if [ "${NR_START:-on}" != off ]; then
+  touch "$NR_LAYER_TRIGGER"
+fi
+
+"$@"
+status=$?
+stop_daemon
+exit "$status"

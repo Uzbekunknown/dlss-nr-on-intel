@@ -307,7 +307,7 @@ def main():
         print(f"accel {'on' if nr_accel.install() else 'requested, but torch is absent'}",
               flush=True)
     if args.gpu:
-        sys.path.insert(0, str(ROOT / "src" / "gpu"))
+        sys.path.insert(0, str(ROOT / "src" / "engine"))
         import nr_xmx
         print(f"backend {nr_xmx.install()}", flush=True)
 

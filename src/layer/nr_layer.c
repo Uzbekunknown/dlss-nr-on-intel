@@ -674,14 +674,14 @@ static void ensure_daemon(void)
 	if (!daemon) {
 		/* Where the daemon sits relative to the library, in the layouts this tree and
 		 * its build produce:
-		 *   <dir>/nr_daemon.py              flat deployment
-		 *   <dir>/src/layer/nr_daemon.py    a checkout, library beside the sources
-		 *   ../src/layer/nr_daemon.py       `make` builds the library into work/ and
-		 *                                   prepare_layer.py points the manifest there,
-		 *                                   so work/ is the directory beside it
+		 *   <dir>/nr_daemon.py               flat deployment
+		 *   <dir>/src/daemon/nr_daemon.py    a checkout, library beside the sources
+		 *   ../src/daemon/nr_daemon.py       `make` builds the library into work/ and
+		 *                                    prepare_layer.py points the manifest there,
+		 *                                    so work/ is the directory beside it
 		 * The first that exists wins. */
-		const char *cands[] = { "/nr_daemon.py", "/src/layer/nr_daemon.py",
-					"/../src/layer/nr_daemon.py" };
+		const char *cands[] = { "/nr_daemon.py", "/src/daemon/nr_daemon.py",
+					"/../src/daemon/nr_daemon.py" };
 		for (size_t i = 0; i < sizeof cands / sizeof *cands; i++) {
 			snprintf(daemon_buf, sizeof daemon_buf, "%s%s", self_dir, cands[i]);
 			if (access(daemon_buf, R_OK) == 0) { daemon = daemon_buf; break; }
@@ -710,7 +710,7 @@ static void ensure_daemon(void)
 	const char *py = is_native ? NULL : getenv("NR_PYTHON");
 	if (!is_native && (!py || !*py)) py = nr_default_python();
 
-	/* The daemon's module root is two levels above src/layer/nr_daemon.py; for a flat
+	/* The daemon's module root is two levels above src/daemon/nr_daemon.py; for a flat
 	 * deployment it is the directory holding the script, and for the C daemon the folder above
 	 * its work/. NR_ROOT overrides them. */
 	char root_buf[1024];
@@ -720,7 +720,7 @@ static void ensure_daemon(void)
 		char *slash = root_buf;
 		for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
 		*slash = '\0';
-		if (strstr(root_buf, "/src/layer") || strstr(root_buf, "\\src\\layer")) {
+		if (strstr(root_buf, "/src/daemon") || strstr(root_buf, "\\src\\daemon")) {
 			slash = root_buf;
 			for (char *p = root_buf; *p; p++) if (*p == '/' || *p == '\\') slash = p;
 			*slash = '\0';

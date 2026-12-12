@@ -33,50 +33,50 @@ TARGETS_probe := coopmat_probe shaders
 # terminal). The terminal gets a line a check and the end of a failing one's output; the whole
 # logs and the times are in work/test-logs and work/test-times.json.
 test: all
-	python3 src/tools/run_tests.py $(TEST_ARGS)
+	python3 tests/run_tests.py $(TEST_ARGS)
 
 # The second memory mode changes only what opens the device: XMX_STAGING=1 make test-gpu runs
 # those checks, and leaves out the ones the mode cannot reach.
 test-gpu: all
-	python3 src/tools/run_tests.py --only gpu $(TEST_ARGS)
+	python3 tests/run_tests.py --only gpu $(TEST_ARGS)
 
 # Small GPU image checks can be run independently of the full matrix suite.
 test-image: all
-	python3 src/gpu/test_image_preprocess.py
-	python3 src/gpu/test_image_compose.py
-	python3 src/gpu/test_image_stats.py
-	python3 src/gpu/test_image_history.py
-	python3 src/gpu/test_image_pipeline.py --full-model
+	python3 tests/engine/test_image_preprocess.py
+	python3 tests/engine/test_image_compose.py
+	python3 tests/engine/test_image_stats.py
+	python3 tests/engine/test_image_history.py
+	python3 tests/engine/test_image_pipeline.py --full-model
 
 # Recorder, metadata and lifecycle contracts without a Vulkan device.
 test-image-host:
-	python3 src/gpu/test_image_preprocess.py --cpu-only
-	python3 src/gpu/test_image_compose.py --host-only
-	python3 src/gpu/test_image_stats.py --host-only
-	python3 src/gpu/test_image_history.py --host-only
-	python3 src/gpu/test_image_pipeline.py --host-only
+	python3 tests/engine/test_image_preprocess.py --cpu-only
+	python3 tests/engine/test_image_compose.py --host-only
+	python3 tests/engine/test_image_stats.py --host-only
+	python3 tests/engine/test_image_history.py --host-only
+	python3 tests/engine/test_image_pipeline.py --host-only
 
 # Focused checks for the FFN schedule, including a complete frame with both variants.
 # Repeat with XMX_STAGING=1 to cover device buffers without host mappings.
 test-ffn: all
-	python3 src/gpu/test_ffn_batch.py --gpu
-	python3 src/gpu/test_frame_execution.py
+	python3 tests/engine/test_ffn_batch.py --gpu
+	python3 tests/engine/test_frame_execution.py
 
 # The 32-bit layer through the loader, as a 32-bit game under Proton finds it.
 test-proton: all
-	python3 src/layer/test_launcher.py
+	python3 tests/layer/test_launcher.py
 	python3 src/layer/prepare_layer.py work/layer-check
 	VK_LAYER_PATH=$(CURDIR)/work/layer-check ENABLE_NR_LAYER=1 work/test_layer_loader
 	VK_LAYER_PATH=$(CURDIR)/work/layer-check ENABLE_NR_LAYER=1 work/test_layer_loader32
 
 bench: all
-	python3 src/bench/half_probe.py
-	python3 src/bench/split_cost.py
+	python3 tools/bench/half_probe.py
+	python3 tools/bench/split_cost.py
 
 # Everything the tracked tree must not contain, and — slower — everything the history
 # must not either. `make test` runs the first; run the second before publishing.
 publish-check:
-	python3 src/tools/publish_check.py --history
+	python3 tests/checks/publish_check.py --history
 
 .PHONY: all layer layer32 probe test test-gpu test-image test-image-host test-ffn test-proton \
         bench publish-check
