@@ -107,9 +107,13 @@ struct device_data {
 	uint64_t nr_frames;
 	uint64_t nr_network_us;
 	uint64_t nr_network_frames;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 	struct nr_gpu_bridge *gpu;
+#ifdef _WIN32
 	HANDLE gpu_peer;
+#else
+	int gpu_peer;   /* the daemon's pidfd, -1 for none: whether it is still there */
+#endif
 	int gpu_enabled, gpu_blocked, gpu_attached, gpu_exposed, gpu_announced;
 	unsigned long gpu_retry_frame;
 	/* Why the GPU path stands aside for good on this device, written into the daemon's
@@ -209,7 +213,7 @@ struct swapchain_data {
 	/* NR's answer copied into image i on the GPU path signals `nr_copied[i]`, and the panel's
 	 * composite or the present of that image waits on it instead of the CPU waiting for the copy
 	 * (`process_frame_gpu`, 2026-11-26): one per image for `menu_done`'s reason. Made on first use,
-	 * destroyed with the swapchain (`nr_copied_gone`); never made off Windows, which has no GPU path. */
+	 * destroyed with the swapchain (`nr_copied_gone`); made where the GPU path runs (NR_GPU_PATH). */
 	VkSemaphore nr_copied[MAX_IMAGES];
 };
 

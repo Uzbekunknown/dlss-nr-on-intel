@@ -116,6 +116,9 @@ CHECKS = [
     exe("work/test_daemon_c", "cpu"),
     py("src/layer/test_daemon_c.py", kind="heavy"),
     py("src/layer/test_gpu_transport.py", kind="cpu"),
+    # The GPU transport's export and import between two processes, Linux's descriptors; Windows' runs
+    # in CTest's opt-in GPU smoke (gpu_win32_interop).
+    py("src/layer/test_gpu_interop.py", kind="gpu", system="posix"),
     exe("work/test_surface_policy", "cpu"),
     # Built only with the layer's own build (CMake's NR_BUILD_LAYER), which MSVC's leaves out.
     exe("work/test_transfer_resources", "cpu", system="posix"),

@@ -489,7 +489,7 @@ class ReleaseTests(unittest.TestCase):
             "    Path(os.environ['NR_TEST_REPORT'] + '.weights').write_text(json.dumps(args))\n"
             "    sys.exit(0)\n"
             "if args and args[0].endswith('nr_daemon.py'):\n"
-            "    keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD')\n"
+            "    keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD', 'NR_GPU_TRANSPORT')\n"
             "    Path(os.environ['NR_TEST_REPORT'] + '.daemon').write_text(json.dumps(\n"
             "        {'argv': args, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
             "    time.sleep(60); sys.exit(0)\n"
@@ -521,7 +521,7 @@ class ReleaseTests(unittest.TestCase):
             "    good = '8192' if probe == 'pass' else '17'\n"
             "    print('matrix shape: float16 8x16x16 into float32 exact on ' + good + ' of 8192 values')\n"
             "    sys.exit(0 if probe == 'pass' else 1)\n"
-            "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD')\n"
+            "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD', 'NR_GPU_TRANSPORT')\n"
             "open(report + '.daemon', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
             "time.sleep(60)\n")
@@ -651,7 +651,8 @@ class ReleaseTests(unittest.TestCase):
             "        and not os.path.exists(os.environ['NR_TEST_REPORT'] + '.daemon'):\n"
             "    time.sleep(0.05)\n"
             "keys = ('VK_LAYER_PATH', 'VK_INSTANCE_LAYERS', 'ENABLE_NR_LAYER', 'NR_LAYER_LIVE',\n"
-            "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT', 'LD_PRELOAD')\n"
+            "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT', 'LD_PRELOAD',\n"
+            "        'NR_GPU_TRANSPORT')\n"
             "open(os.environ['NR_TEST_REPORT'] + '.game', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv[1:], **{k: os.environ.get(k) for k in keys}}))\n"
             "sys.exit(7)\n")
@@ -682,6 +683,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(game["VK_LAYER_PATH"].split(":")[0], str(target / "work/layer"))
         self.assertIn("VK_LAYER_dlssnr_intel", game["VK_INSTANCE_LAYERS"].split(":"))
         self.assertEqual((game["ENABLE_NR_LAYER"], game["NR_LAYER_LIVE"]), ("1", "1"))
+        self.assertEqual(game["NR_GPU_TRANSPORT"], "1")
         self.assertEqual(game["NR_LAYER_SOCKET"], str(self.base / "nr.sock"))
         self.assertEqual(game["NR_SETTINGS"], str(target / "work/nr_settings.json"))
         self.assertTrue((self.base / "trigger").exists(), "NR is on from the first frame")
@@ -698,6 +700,7 @@ class ReleaseTests(unittest.TestCase):
         # The env file's network.
         self.assertEqual(argv[argv.index("--preset") + 1], "B")
         self.assertEqual(daemon["NR_LAYER_LOG"], str(target / "work/nr_daemon.log"))
+        self.assertEqual(daemon["NR_GPU_TRANSPORT"], "1")
         # Steam's overlay is the game's, not the daemon's, and no program on the way to the
         # daemon loads it either: each would write an ld.so error into the daemon's log.
         self.assertIsNone(daemon["LD_PRELOAD"])
@@ -733,6 +736,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(daemon["argv"][0], str(target / "src/layer/nr_daemon.py"))
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_respects_gpu_transport_off_from_env_or_config(self):
+        target = self.set_up_release_for_nr_run()
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_GPU_TRANSPORT": "0"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual((game["NR_GPU_TRANSPORT"], daemon["NR_GPU_TRANSPORT"]), ("0", "0"))
+        (self.base / "report.daemon").unlink()
+        (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_GPU_TRANSPORT=0\n")
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual((game["NR_GPU_TRANSPORT"], daemon["NR_GPU_TRANSPORT"]), ("0", "0"))
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
     def test_nr_run_takes_the_python_daemon_where_the_c_one_is_not_there(self):
         target = self.set_up_release_for_nr_run()
         (target / "work/nr_daemon").unlink()
@@ -741,6 +760,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("not there", got.stderr)
         daemon = json.loads((self.base / "report.daemon").read_text())
         self.assertEqual(daemon["argv"][0], str(target / "src/layer/nr_daemon.py"))
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_respects_gpu_transport_off_from_env_or_config(self):
+        target = self.set_up_release_for_nr_run()
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_GPU_TRANSPORT": "0"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual((game["NR_GPU_TRANSPORT"], daemon["NR_GPU_TRANSPORT"]), ("0", "0"))
+        (self.base / "report.daemon").unlink()
+        (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_GPU_TRANSPORT=0\n")
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual((game["NR_GPU_TRANSPORT"], daemon["NR_GPU_TRANSPORT"]), ("0", "0"))
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
     def test_nr_run_leaves_a_running_daemon_alone_and_can_start_with_nr_off(self):

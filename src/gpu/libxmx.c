@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#ifndef _WIN32
+#include <unistd.h>   /* close: an import's file descriptor that did not import */
+#endif
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
@@ -1409,6 +1412,27 @@ int xmx_init(const char *spv_path)
 			g.timeline=have12.timelineSemaphore==VK_TRUE;
 			v12.timelineSemaphore=g.timeline?VK_TRUE:VK_FALSE;
 		}
+	}
+#else
+	{
+		/* A Vulkan client's buffers and semaphores come over the daemon's socket as file
+		 * descriptors (nr_gpu_bridge.h, SCM_RIGHTS), which import as OPAQUE_FD. */
+		uint32_t count=0; int memory=0,semaphore=0;
+		vkEnumerateDeviceExtensionProperties(g.pd,NULL,&count,NULL);
+		VkExtensionProperties *have=calloc(count?count:1,sizeof *have);
+		if(have && vkEnumerateDeviceExtensionProperties(g.pd,NULL,&count,have)>=0)
+			for(uint32_t i=0;i<count;i++) {
+				memory |= !strcmp(have[i].extensionName,VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+				semaphore |= !strcmp(have[i].extensionName,VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+			}
+		free(have);
+		g.external=memory;
+		g.external_semaphore=memory && semaphore;
+		if(g.external) {
+			ext[next++]=VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+			if(semaphore) ext[next++]=VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+		}
+		g.timeline=0;
 	}
 #endif
 	if (priority.globalPriority) ext[next++] = priority_extension;
@@ -3212,10 +3236,15 @@ int xmx_device_luid(void *output)
 	return 0;
 }
 
-#ifdef _WIN32
 #define MAX_EXTERNAL_SEMAPHORES 32
 static VkSemaphore external_semaphores[MAX_EXTERNAL_SEMAPHORES];
 static unsigned char external_timeline[MAX_EXTERNAL_SEMAPHORES];   /* a D3D12 fence's, waited at a value */
+
+#ifdef _WIN32
+static VkSemaphore fence_of(int id)
+{
+	return id>=0 && id<MAX_EXTERNAL_SEMAPHORES && external_timeline[id] ? external_semaphores[id] : VK_NULL_HANDLE;
+}
 
 static HANDLE duplicate_gpu_handle(unsigned pid, unsigned long long value)
 {
@@ -3335,10 +3364,92 @@ static int import_semaphore(unsigned pid, unsigned long long handle, int timelin
 	external_timeline[id]=(unsigned char)timeline;
 	return id;
 }
-
-static VkSemaphore fence_of(int id)
+#else
+/* A dedicated buffer over a Vulkan client's memory, by the file descriptor of its OPAQUE_FD export
+ * that came over the daemon's socket, with the exporter's memory type and allocation size, as the
+ * Win32 import takes them. The descriptor is libxmx's from the call on: the memory keeps it once
+ * imported, and it is closed here otherwise, so no path leaks it. */
+static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long allocation_size,
+	unsigned memory_type)
 {
-	return id>=0 && id<MAX_EXTERNAL_SEMAPHORES && external_timeline[id] ? external_semaphores[id] : VK_NULL_HANDLE;
+	if(fd<0) FAIL("no file descriptor for GPU memory",0);
+	if(!g.rready || !g.external || g.recording) { close(fd); FAIL("GPU import is unavailable while recording",0); }
+	if(!bytes || bytes>allocation_size || allocation_size>(1ull<<30)) { close(fd); FAIL("invalid GPU import size",0); }
+	VkPhysicalDeviceMemoryProperties mp;
+	vkGetPhysicalDeviceMemoryProperties(g.pd,&mp);
+	if(memory_type>=mp.memoryTypeCount ||
+	   !(mp.memoryTypes[memory_type].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+		close(fd); FAIL("GPU import is not device-local memory",0);
+	}
+	int id=-1;
+	for(int i=0;i<MAX_RBUF;i++) if(!rbufs[i].live){id=i;break;}
+	if(id<0) { close(fd); FAIL("out of GPU import buffer slots",0); }
+	struct rbuf *rb=&rbufs[id];
+	VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+		.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
+	VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.pNext=&external,.size=bytes,
+		.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|
+		       VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT};
+	VkResult r=vkCreateBuffer(g.dev,&bi,NULL,&rb->b);
+	const char *failure="create imported GPU buffer";
+	if(r) goto import_failed;
+	VkMemoryRequirements mr;
+	vkGetBufferMemoryRequirements(g.dev,rb->b,&mr);
+	if(mr.size>allocation_size || !(mr.memoryTypeBits&(1u<<memory_type))) {
+		failure="incompatible exported GPU allocation";r=VK_ERROR_INVALID_EXTERNAL_HANDLE;goto import_failed;
+	}
+	VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.buffer=rb->b};
+	VkImportMemoryFdInfoKHR imported={.sType=VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+		.pNext=&dedicated,.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,.fd=fd};
+	VkMemoryAllocateFlagsInfo flags={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+		.pNext=&imported,.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+	VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&flags,
+		.allocationSize=allocation_size,.memoryTypeIndex=memory_type};
+	failure="import file-descriptor GPU memory";
+	if((r=vkAllocateMemory(g.dev,&ai,NULL,&rb->m))) goto import_failed;
+	fd=-1;   /* the memory's now */
+	failure="bind imported GPU memory";
+	if((r=vkBindBufferMemory(g.dev,rb->b,rb->m,0))) goto import_failed;
+	VkBufferDeviceAddressInfo address={.sType=VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,.buffer=rb->b};
+	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
+	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
+	rb->size=bytes;rb->mapped=0;rb->live=1;
+	return id;
+import_failed:
+	if(fd>=0) close(fd);
+	if(rb->b) vkDestroyBuffer(g.dev,rb->b,NULL);
+	if(rb->m) vkFreeMemory(g.dev,rb->m,NULL);
+	*rb=(struct rbuf){0};
+	FAIL(failure,r);
+}
+
+/* A binary semaphore a Vulkan client exported as OPAQUE_FD, by the descriptor that came over the
+ * socket, which is libxmx's from the call on as above. */
+static int import_semaphore_fd(int fd)
+{
+	if(fd<0) FAIL("no file descriptor for a GPU semaphore",0);
+	if(!g.rready || !g.external_semaphore || g.recording) { close(fd); FAIL("GPU semaphore import unavailable",0); }
+	int id=-1;
+	for(int i=0;i<MAX_EXTERNAL_SEMAPHORES;i++) if(!external_semaphores[i]){id=i;break;}
+	if(id<0) { close(fd); FAIL("out of imported GPU semaphore slots",0); }
+	VkSemaphoreCreateInfo si={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+	VkResult r=vkCreateSemaphore(g.dev,&si,NULL,&external_semaphores[id]);
+	PFN_vkImportSemaphoreFdKHR import_sem=(PFN_vkImportSemaphoreFdKHR)
+		vkGetDeviceProcAddr(g.dev,"vkImportSemaphoreFdKHR");
+	if(!r && import_sem) {
+		VkImportSemaphoreFdInfoKHR info={.sType=VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR,
+			.semaphore=external_semaphores[id],.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+			.fd=fd};
+		r=import_sem(g.dev,&info);
+		if(!r) fd=-1;   /* the semaphore's now */
+	} else if(!r) r=VK_ERROR_EXTENSION_NOT_PRESENT;
+	if(fd>=0) close(fd);
+	if(r) {
+		if(external_semaphores[id]) vkDestroySemaphore(g.dev,external_semaphores[id],NULL);
+		external_semaphores[id]=VK_NULL_HANDLE;FAIL("import file-descriptor GPU semaphore",r);
+	}
+	external_timeline[id]=0;
+	return id;
 }
 #endif
 
@@ -3350,6 +3461,30 @@ int xmx_buf_import_win32(unsigned pid, unsigned long long handle,
 #else
 	(void)pid;(void)handle;(void)bytes;(void)allocation_size;(void)memory_type;
 	FAIL("Win32 GPU memory import is unavailable",0);
+#endif
+}
+
+/* Linux's import of a Vulkan client's dedicated allocation, by the file descriptor of its OPAQUE_FD
+ * export (nr_gpu_bridge.h), which came over the daemon's socket: libxmx's from the call on, kept by
+ * the import or closed. */
+int xmx_buf_import_fd(int fd, unsigned long long bytes, unsigned long long allocation_size,
+	unsigned memory_type)
+{
+#ifdef _WIN32
+	(void)fd;(void)bytes;(void)allocation_size;(void)memory_type;
+	FAIL("file-descriptor GPU memory import is Linux's",0);
+#else
+	return import_buffer_fd(fd,bytes,allocation_size,memory_type);
+#endif
+}
+
+/* ... and of its binary semaphore, the same way. */
+int xmx_sem_import_fd(int fd)
+{
+#ifdef _WIN32
+	(void)fd;FAIL("file-descriptor GPU semaphore import is Linux's",0);
+#else
+	return import_semaphore_fd(fd);
 #endif
 }
 
@@ -3386,16 +3521,12 @@ int xmx_sem_import_d3d12(unsigned pid, unsigned long long handle)
 
 int xmx_sem_destroy(int id)
 {
-#ifdef _WIN32
 	if(id<0 || id>=MAX_EXTERNAL_SEMAPHORES) return 0;
 	if(g.recording || g.lost) FAIL("cannot destroy external semaphore with pending/lost device",0);
 	if(external_semaphores[id]) vkDestroySemaphore(g.dev,external_semaphores[id],NULL);
 	external_semaphores[id]=VK_NULL_HANDLE;
 	external_timeline[id]=0;
 	return 0;
-#else
-	(void)id;return 0;
-#endif
 }
 
 /* Wait on the host until an imported D3D12 fence reaches `value`: 0 once it has, 1 if
@@ -3443,7 +3574,6 @@ int xmx_sem_value(int fence, unsigned long long *value)
 static int external_ownership(int a,int b,int semaphore,int release,uint64_t value,
 	uint64_t stamp_offset,const void *stamp,unsigned stamp_bytes)
 {
-#ifdef _WIN32
 	if(g.recording || g.lost || !g.external || !addr_of(a) || !addr_of(b) || a==b ||
 	   semaphore < -1 || semaphore>=MAX_EXTERNAL_SEMAPHORES ||
 	   (semaphore >= 0 && !external_semaphores[semaphore]))
@@ -3491,10 +3621,6 @@ static int external_ownership(int a,int b,int semaphore,int release,uint64_t val
 	if(r) { g.lost=1; FAIL("external ownership wait failed; resources pinned",r); }
 	g.external_pending=0;
 	return 0;
-#else
-	(void)a;(void)b;(void)semaphore;(void)release;(void)value;(void)stamp_offset;(void)stamp;(void)stamp_bytes;
-	FAIL("Win32 external ownership unavailable",0);
-#endif
 }
 
 int xmx_external_acquire(int a,int b,int ready) { return external_ownership(a,b,ready,0,0,0,NULL,0); }
@@ -3616,7 +3742,6 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 	VkSemaphore semaphores[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	int timeline[2] = { 0, 0 };
 	uint64_t values[2] = { wait_value, signal_value };
-#ifdef _WIN32
 	int ids[2] = { wait, signal };
 	for (int i = 0; i < 2; i++) {
 		if (ids[i] < -1 || ids[i] >= MAX_EXTERNAL_SEMAPHORES || (ids[i] >= 0 && !external_semaphores[ids[i]])) {
@@ -3625,9 +3750,6 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 		}
 		if (ids[i] >= 0) { semaphores[i] = external_semaphores[ids[i]]; timeline[i] = external_timeline[ids[i]]; }
 	}
-#else
-	if (wait >= 0 || signal >= 0) { batch_clear(); FAIL("external semaphores are unavailable", 0); }
-#endif
 	for (int i = 0; i < 2; i++)
 		if (semaphores[i] ? (timeline[i] ? !values[i] : values[i] != 0) : values[i] != 0) {
 			batch_clear();
@@ -3661,7 +3783,6 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 static int record_external(VkCommandBuffer cb, int a, int b, int release, unsigned long long stamp_offset,
 			   const void *stamp, unsigned stamp_bytes)
 {
-#ifdef _WIN32
 	if (g.lost || !g.external || !addr_of(a) || !addr_of(b) || a == b)
 		FAIL("invalid recorded external ownership", 0);
 	if (stamp && (!release || !stamp_bytes || stamp_bytes > 64 || stamp_bytes % 4 || stamp_offset % 4 ||
@@ -3682,10 +3803,6 @@ static int record_external(VkCommandBuffer cb, int a, int b, int release, unsign
 		release ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 		0, 0, NULL, 2, barriers, 0, NULL);
 	return 0;
-#else
-	(void)cb; (void)a; (void)b; (void)release; (void)stamp_offset; (void)stamp; (void)stamp_bytes;
-	FAIL("Win32 external ownership unavailable", 0);
-#endif
 }
 
 /* The same into the recording in hand: an acquire first in a frame's first submission, a release

@@ -51,6 +51,15 @@ GAME_RESETS = os.environ.get("NR_DX12_CUT_TEST", "0") != "1"
 SERVE_IN_C = os.environ.get("NR_SERVE_C", "1") != "0"
 SERVE_TRACE = os.environ.get("NR_SERVE_C_TRACE") == "1"   # a line each time the steady frames end
 WINDOWS = os.name == "nt"   # the named pipe xmx_serve takes is Windows' own
+PEER = struct.Struct("3i")   # struct ucred: pid, uid, gid
+
+
+def _linux():
+    """Linux (since 2026-12-12): a Vulkan client's exports come as file descriptors with its HELLO,
+    over the daemon's socket (nr_gpu_rpc.h, SCM_RIGHTS), and the client is who the kernel says it
+    is. Windows duplicates handles out of the client. A function, read at each call, so that a test
+    can hold either system's logic."""
+    return os.name != "nt" and sys.platform.startswith("linux")
 
 
 def _settled_stamps(live):
@@ -77,6 +86,14 @@ def _stdout_handle():
 
 
 def peer_pid(connection):
+    if _linux():
+        import socket
+        if not hasattr(connection, "getsockopt"):
+            raise ValueError("GPU requests require an authenticated local socket")
+        pid, uid, _ = PEER.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER.size))
+        if uid != os.getuid():
+            raise ValueError("GPU request from another user")
+        return pid
     if os.name != "nt" or not getattr(connection, "_handle", None):
         raise ValueError("GPU requests require an authenticated Windows named pipe")
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -93,8 +110,15 @@ class _ProcessLifetime:
     """Retain the authenticated HELLO process identity even after PID reuse."""
 
     def __init__(self, pid):
+        # How it was opened decides how it is read and closed, whatever asks later.
+        self.pidfd = _linux()
+        if self.pidfd:
+            # A pidfd follows the process itself, not its number, as Windows' handle does.
+            self.kernel = None
+            self.handle = os.pidfd_open(pid)
+            return
         if os.name != "nt":
-            raise ValueError("GPU process lifetimes require Windows")
+            raise ValueError("GPU process lifetimes require Windows or Linux")
         kernel = self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
         kernel.OpenProcess.restype = ctypes.c_void_p
@@ -107,6 +131,9 @@ class _ProcessLifetime:
             raise OSError(ctypes.get_last_error(), "OpenProcess for authenticated GPU client")
 
     def exited(self):
+        if self.pidfd:
+            import select
+            return bool(select.select([self.handle], [], [], 0)[0])
         result = self.kernel.WaitForSingleObject(self.handle, 0)
         if result == 0:  # WAIT_OBJECT_0
             return True
@@ -115,10 +142,35 @@ class _ProcessLifetime:
         raise OSError(ctypes.get_last_error(), "WaitForSingleObject for GPU client")
 
     def close(self):
+        if self.pidfd:
+            if self.handle is not None:
+                os.close(self.handle)
+                self.handle = None
+            return
         if self.handle:
             if not self.kernel.CloseHandle(self.handle):
                 raise OSError(ctypes.get_last_error(), "CloseHandle for GPU client")
             self.handle = None
+
+
+def receive_packet(connection, count=None):
+    """Linux: the packet, and the descriptors that came with it (HELLO's exports). The client sent
+    its header on its own, so the daemon's read of the header left them for this one."""
+    import socket
+    count = PACKET.size if count is None else count
+    raw, fds = bytearray(), []
+    try:
+        while len(raw) < count:
+            piece, more, _, _ = socket.recv_fds(connection, count - len(raw), 4)
+            fds += more
+            if not piece:
+                raise EOFError("GPU control request truncated")
+            raw += piece
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return bytes(raw), fds
 
 
 def unpack_packet(raw, width, height, fmt):
@@ -304,8 +356,10 @@ class _Context:
         self.motion = False
         self.usable = False
 
-    def open(self):
+    def open(self, fds=None):
         p = self.packet
+        if _linux():
+            return self._open_fds(p, fds)
         if p["version"] == D3D12:
             # One fence both ways, kept as `ready`; the stamp goes after the answer, and the
             # offsets, when the client sends them, after the frame.
@@ -329,6 +383,38 @@ class _Context:
             self.done = self.lib.xmx_sem_import_win32(p["pid"], p["done_sem"])
             if self.done < 0:
                 raise X.failure(self.lib, "GPU done semaphore import")
+        self.usable = True
+
+    def _open_fds(self, p, fds):
+        """Linux: the exports by the descriptors HELLO brought, in the packet's order: the input's
+        memory, the output's, then the ready and done semaphores (protocol 1). Each import takes
+        its descriptor, kept or closed; those no import reached are closed here."""
+        taken = list(fds or [])
+        if fds is not None:
+            fds.clear()
+        try:
+            if p["version"] == D3D12:
+                raise ValueError("a D3D12 client is Windows' own")
+            want = 4 if p["version"] == 1 else 2
+            if len(taken) != want:
+                raise ValueError(f"HELLO brought {len(taken)} descriptors where {want} were due")
+            fd, taken[0] = taken[0], -1
+            self.input = X.Buffer.import_fd(fd, p["bytes"], p["input_alloc"], p["input_memory_type"])
+            fd, taken[1] = taken[1], -1
+            self.output = X.Buffer.import_fd(fd, p["bytes"], p["output_alloc"], p["output_memory_type"])
+            if p["version"] == 1:
+                fd, taken[2] = taken[2], -1
+                self.ready = self.lib.xmx_sem_import_fd(fd)
+                if self.ready < 0:
+                    raise X.failure(self.lib, "GPU ready semaphore import")
+                fd, taken[3] = taken[3], -1
+                self.done = self.lib.xmx_sem_import_fd(fd)
+                if self.done < 0:
+                    raise X.failure(self.lib, "GPU done semaphore import")
+        finally:
+            for fd in taken:
+                if fd >= 0:
+                    os.close(fd)
         self.usable = True
 
     def close(self):
@@ -423,14 +509,33 @@ class GPUSharedTransport:
 
     def handle(self, connection, width, height, fmt, read, live, *, diagnostic=False):
         self.armed = None
-        raw = read(connection, PACKET.size)
+        if not _linux():
+            return self._handle(connection, width, height, fmt, read(connection, PACKET.size), None,
+                                live, diagnostic)
+        raw, fds = receive_packet(connection)
+        try:
+            return self._handle(connection, width, height, fmt, raw, fds, live, diagnostic)
+        finally:
+            for fd in fds:   # what no import took
+                os.close(fd)
+
+    def _handle(self, connection, width, height, fmt, raw, fds, live, diagnostic):
         p = unpack_packet(raw, width, height, fmt)
         if p["version"] == D3D12 and shrunk(p):
             live = _AtScaleOne(live)
-        key = (p["pid"], p["session"])
-        if peer_pid(connection) != p["pid"]:
+        # The client is the process the pipe or the socket names. On Linux that is the kernel's own
+        # number for it, which a client in another PID namespace would not know as its own.
+        client = peer_pid(connection)
+        if not _linux() and client != p["pid"]:
             self._reply(connection, p, 1)
             raise ValueError("GPU packet process does not match named-pipe client")
+        if not client:
+            self._reply(connection, p, 1)
+            raise ValueError("GPU request without its client's credentials")
+        if _linux() and p["action"] != HELLO and fds:
+            self._reply(connection, p, 2)
+            raise ValueError("only a HELLO brings descriptors")
+        key = (client, p["session"])
         if not self.enabled:
             return self._decline(connection, p, "experimental GPU image/transport is disabled")
         try:
@@ -492,9 +597,9 @@ class GPUSharedTransport:
                 if len(self.contexts) >= 2:
                     return self._decline(connection, p, "GPU imported session capacity reached")
                 try:
-                    process = _ProcessLifetime(p["pid"])
+                    process = _ProcessLifetime(client)
                     context = self.contexts[key] = _Context(self.lib, {**p}, process)
-                    context.open()
+                    context.open(fds)
                 except X.DeviceLost:
                     self._failure_reply(connection, p)
                     raise

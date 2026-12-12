@@ -114,6 +114,13 @@ class Library:
         self.next_sem += 1
         return self.next_sem
 
+    def xmx_sem_import_fd(self, fd):
+        # As libxmx's: the descriptor is the import's from the call on.
+        self.events.append(("import_sem_fd", fd))
+        os.close(fd)
+        self.next_sem += 1
+        return self.next_sem
+
     def xmx_sem_destroy(self, ident):
         self.events.append(("destroy_sem", ident))
         return self.close_error
@@ -234,6 +241,9 @@ class TransportCase(unittest.TestCase):
         self.lib = Library(self.events)
         self.images = Images(self.events)
         self.patches = [
+            # Windows' logic, handles duplicated out of the client, on any system; Linux's
+            # descriptors have their own cases (LinuxDescriptorTests).
+            patch.object(T, "_linux", return_value=False),
             patch.object(T, "peer_pid", return_value=42),
             patch.object(T, "GPUImagePipeline", return_value=self.images),
             patch.object(T.X.Buffer, "import_win32", side_effect=self.import_buffer),
@@ -947,6 +957,104 @@ class D3D12ProtocolTests(TransportCase):
         self.assertFalse(self.transport.contexts)
 
 
+def is_open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
+
+
+class LinuxDescriptorTests(TransportCase):
+    """Linux's HELLO brings the exports as descriptors (nr_gpu_rpc.h, SCM_RIGHTS), in the packet's
+    order, and the client is the process the kernel names for the socket."""
+
+    def setUp(self):
+        super().setUp()
+        self.fd_imports, self.received = [], []
+        for change in (patch.object(T, "_linux", return_value=True),
+                       patch.object(T, "receive_packet", side_effect=self.receive),
+                       patch.object(T.X.Buffer, "import_fd", side_effect=self.import_fd)):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def descriptors(self, count):
+        fds = []
+        for _ in range((count + 1) // 2):
+            fds += os.pipe()
+        for fd in fds[count:]:
+            os.close(fd)
+        fds = fds[:count]
+        self.addCleanup(lambda: [os.close(fd) for fd in fds if is_open(fd)])
+        return fds
+
+    def receive(self, connection):
+        return connection.raw, list(self.received.pop(0))
+
+    def import_fd(self, fd, *arguments):
+        self.fd_imports.append((fd, *arguments))
+        os.close(fd)
+        if getattr(self, "fail_import", 0) == len(self.fd_imports):
+            raise RuntimeError("controlled import failure")
+        return self.import_buffer(fd, *arguments)
+
+    def request_with(self, p, fds):
+        self.received.append(fds)
+        return self.request(p)
+
+    def test_hello_imports_its_descriptors_in_the_packets_order(self):
+        p = packet()
+        fds = self.descriptors(4)
+        connection, _ = self.request_with(p, fds)
+        self.assertEqual(connection.replies[-1][:2], (0, os.getpid()))
+        self.assertEqual(self.fd_imports, [(fds[0], p["bytes"], p["input_alloc"], 1),
+                                          (fds[1], p["bytes"], p["output_alloc"], 2)])
+        self.assertEqual([e for e in self.events if e[0] == "import_sem_fd"],
+                         [("import_sem_fd", fds[2]), ("import_sem_fd", fds[3])])
+        self.assertFalse(any(is_open(fd) for fd in fds))
+        self.assertEqual(self.processes[0].pid, 42)
+
+    def test_the_client_is_the_process_the_kernel_names(self):
+        # A client in another PID namespace knows itself by another number: the kernel's is kept.
+        with patch.object(T, "peer_pid", return_value=777):
+            connection, _ = self.request_with(packet(), self.descriptors(4))
+            self.assertEqual(connection.replies[-1][0], 0)
+            self.assertEqual(self.processes[0].pid, 777)
+            self.assertIn((777, packet()["session"]), self.transport.contexts)
+            connection, _ = self.request_with(packet(T.FRAME), [])
+            self.assertEqual(connection.replies[-1][0], 0)
+
+    def test_a_hello_short_of_descriptors_is_declined_and_they_are_closed(self):
+        fds = self.descriptors(2)
+        connection, _ = self.request_with(packet(), fds)
+        self.assertEqual(connection.replies[-1][0], 1)
+        self.assertFalse(self.fd_imports)
+        self.assertFalse(any(is_open(fd) for fd in fds))
+        self.assertFalse(self.transport.contexts)
+
+    def test_a_failed_import_closes_the_descriptors_no_import_reached(self):
+        self.fail_import = 2
+        fds = self.descriptors(4)
+        connection, _ = self.request_with(packet(), fds)
+        self.assertEqual(connection.replies[-1][0], 1)
+        self.assertEqual([fd for fd, *_ in self.fd_imports], fds[:2])
+        self.assertFalse(any(is_open(fd) for fd in fds))
+        self.assertFalse(self.transport.contexts)
+
+    def test_only_a_hello_brings_descriptors(self):
+        self.request_with(packet(), self.descriptors(4))
+        fds = self.descriptors(1)
+        with self.assertRaisesRegex(ValueError, "only a HELLO"):
+            self.request_with(packet(T.FRAME), fds)
+        self.assertFalse(is_open(fds[0]))
+
+    def test_a_d3d12_client_is_windows_own(self):
+        fds = self.descriptors(3)
+        connection, _ = self.request_with(d3d12_packet(), fds)
+        self.assertEqual(connection.replies[-1][0], 1)
+        self.assertFalse(any(is_open(fd) for fd in fds))
+
+
 class Call:
     def __init__(self, result):
         self.result = result
@@ -1002,6 +1110,25 @@ class ProcessLifetimeTests(unittest.TestCase):
         kernel.CloseHandle.result = 1
         process.close()
         self.assertIsNone(process.handle)
+
+    @unittest.skipUnless(T._linux(), "uses Linux's pidfd")
+    def test_real_child_exit_is_detected_through_its_pidfd(self):
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        process = None
+        try:
+            process = T._ProcessLifetime(child.pid)
+            self.assertFalse(process.exited())
+            child.communicate(b"x", timeout=10)
+            self.assertTrue(process.exited())
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=10)
+            if process is not None:
+                process.close()
+                process.close()
+                self.assertIsNone(process.handle)
 
     @unittest.skipUnless(os.name == "nt", "uses Win32 process lifetime handles")
     def test_real_owned_cpu_child_exit_is_detected_through_retained_handle(self):

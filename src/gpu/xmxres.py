@@ -91,6 +91,9 @@ def _load():
             ("xmx_buf_import_win32", [ctypes.c_uint, ctypes.c_ulonglong,
                                      ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_uint]),
             ("xmx_sem_import_win32", [ctypes.c_uint, ctypes.c_ulonglong]),
+            # Linux: a Vulkan client's exports by their file descriptors, libxmx's from the call on.
+            ("xmx_buf_import_fd", [ctypes.c_int, ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_uint]),
+            ("xmx_sem_import_fd", [ctypes.c_int]),
             ("xmx_sem_destroy", [ctypes.c_int]),
             ("xmx_external_acquire", [ctypes.c_int] * 3),
             ("xmx_external_release", [ctypes.c_int] * 3),
@@ -331,6 +334,17 @@ class Buffer:
         obj.id=obj._lib.xmx_buf_import_win32(int(pid),int(handle),int(nbytes),
                                             int(allocation_size),int(memory_type))
         if obj.id<0: raise failure(obj._lib,"xmx_buf_import_win32")
+        return obj
+
+    @classmethod
+    def import_fd(cls, fd, nbytes, allocation_size, memory_type):
+        """Linux: import a same-device dedicated allocation by the file descriptor of its OPAQUE_FD
+        export. The descriptor is libxmx's from this call on: kept by the import, or closed."""
+        obj=cls.__new__(cls)
+        obj._lib=_load()
+        obj.nbytes,obj.kind,obj.e4m3,obj.by_column=int(nbytes),DEVICE,False,False
+        obj.id=obj._lib.xmx_buf_import_fd(int(fd),int(nbytes),int(allocation_size),int(memory_type))
+        if obj.id<0: raise failure(obj._lib,"xmx_buf_import_fd")
         return obj
 
     @classmethod

@@ -419,6 +419,10 @@ struct nr_ipc_conn {
 	HANDLE pipe;
 #else
 	int fd;
+	/* A GPU HELLO's exports, which came with its packet (nr_gpu_rpc.h, SCM_RIGHTS): taken by the
+	 * imports (-1 then), and those left are closed after the request (ipc_conn_close_fds). */
+	int fds[4];
+	unsigned nfds;
 #endif
 	int valid;
 	uint8_t pre_read[144];
@@ -526,9 +530,60 @@ static int ipc_conn_peer_pid(const struct nr_ipc_conn *c, uint32_t *out_pid)
 #endif
 }
 
+#ifndef _WIN32
+static void ipc_conn_close_fds(struct nr_ipc_conn *c)
+{
+	for (unsigned i = 0; i < c->nfds && i < 4; ++i)
+		if (c->fds[i] >= 0) close(c->fds[i]);
+	c->nfds = 0;
+}
+
+/* `want` bytes of a GPU control packet, and the descriptors that came with them: its client sent
+ * its header on its own, so the header's read left them for this one. More than four are closed. */
+static int ipc_conn_recv_fds(struct nr_ipc_conn *c, void *dst, size_t want, size_t *out_got)
+{
+	if (out_got) *out_got = 0;
+	if (!c || !c->valid) return -1;
+	uint8_t *out = (uint8_t *)dst;
+	size_t got = 0;
+	while (got < want) {
+		union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int) * 8)]; } control;
+		struct iovec piece = { out + got, want - got };
+		struct msghdr message;
+		memset(&message, 0, sizeof message);
+		message.msg_iov = &piece;
+		message.msg_iovlen = 1;
+		message.msg_control = control.space;
+		message.msg_controllen = sizeof control.space;
+		ssize_t nread = recvmsg(c->fd, &message, MSG_CMSG_CLOEXEC);
+		if (nread < 0 && errno == EINTR) continue;
+		for (struct cmsghdr *m = nread >= 0 ? CMSG_FIRSTHDR(&message) : NULL; m; m = CMSG_NXTHDR(&message, m)) {
+			if (m->cmsg_level != SOL_SOCKET || m->cmsg_type != SCM_RIGHTS) continue;
+			size_t count = (m->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+			for (size_t i = 0; i < count; ++i) {
+				int fd;
+				memcpy(&fd, CMSG_DATA(m) + i * sizeof(int), sizeof fd);
+				if (c->nfds < 4) c->fds[c->nfds++] = fd;
+				else close(fd);
+			}
+		}
+		if (nread <= 0) {
+			if (out_got) *out_got = got;
+			return -1;
+		}
+		got += (size_t)nread;
+	}
+	if (out_got) *out_got = got;
+	return 0;
+}
+#endif
+
 static void ipc_conn_close(struct nr_ipc_conn *c)
 {
 	if (!c || !c->valid) return;
+#ifndef _WIN32
+	ipc_conn_close_fds(c);
+#endif
 #ifdef _WIN32
 	if (c->pipe != INVALID_HANDLE_VALUE && c->pipe != NULL) {
 		CloseHandle(c->pipe);
@@ -1143,6 +1198,7 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 			return xmx_device_lost() ? -1 : 1;
 		}
 	} else {
+#ifdef _WIN32
 		ctx.input_buf = xmx_buf_import_win32(pkt->pid, pkt->input_memory, pkt->bytes,
 						     pkt->input_alloc, pkt->input_memory_type);
 		ctx.output_buf = xmx_buf_import_win32(pkt->pid, pkt->output_memory, pkt->bytes,
@@ -1151,6 +1207,31 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 			ctx.ready_sem = xmx_sem_import_win32(pkt->pid, pkt->ready_sem);
 			ctx.done_sem = xmx_sem_import_win32(pkt->pid, pkt->done_sem);
 		}
+#else
+		/* The descriptors HELLO brought, in the packet's order: the input's memory, the output's,
+		 * then the ready and done semaphores (protocol 1). Each import takes its own, kept or
+		 * closed; the request's end closes any left. */
+		unsigned want = pkt->version == NR_GPU_VERSION ? 4u : 2u;
+		if (conn->nfds != want) {
+			snprintf(err, err_cap, "GPU HELLO brought %u descriptors where %u were due", conn->nfds, want);
+			(void)reply_packet(conn, pkt->session, NR_GPU_UNSUPPORTED, 0u);
+			return 1;
+		}
+		int fd = conn->fds[0];
+		conn->fds[0] = -1;
+		ctx.input_buf = xmx_buf_import_fd(fd, pkt->bytes, pkt->input_alloc, pkt->input_memory_type);
+		fd = conn->fds[1];
+		conn->fds[1] = -1;
+		ctx.output_buf = xmx_buf_import_fd(fd, pkt->bytes, pkt->output_alloc, pkt->output_memory_type);
+		if (pkt->version == NR_GPU_VERSION) {
+			fd = conn->fds[2];
+			conn->fds[2] = -1;
+			ctx.ready_sem = xmx_sem_import_fd(fd);
+			fd = conn->fds[3];
+			conn->fds[3] = -1;
+			ctx.done_sem = xmx_sem_import_fd(fd);
+		}
+#endif
 		if (ctx.input_buf < 0 || ctx.output_buf < 0 ||
 		    (pkt->version == NR_GPU_VERSION && (ctx.ready_sem < 0 || ctx.done_sem < 0))) {
 			snprintf(err, err_cap, "Vulkan external import failed: %s", xmx_error());
@@ -1467,10 +1548,24 @@ static int handle_gpu_packet_bytes(struct daemon_state *ds, struct nr_ipc_conn *
 		return 1; /* malformed control packet */
 
 	uint32_t peer = 0;
+#ifdef _WIN32
 	if (ipc_conn_peer_pid(conn, &peer) != 0 || peer != pkt.pid) {
 		snprintf(err, err_cap, "GPU control peer pid mismatch (wire=%u os=%u)", pkt.pid, peer);
 		return 1;
 	}
+#else
+	/* The client is the process the kernel names for the socket: its number here, which a client
+	 * in another PID namespace would not know as its own. The session goes by that one. */
+	if (ipc_conn_peer_pid(conn, &peer) != 0 || !peer) {
+		snprintf(err, err_cap, "GPU control request without its client's credentials");
+		return 1;
+	}
+	pkt.pid = peer;
+	if (pkt.action != NR_GPU_HELLO && conn->nfds) {
+		snprintf(err, err_cap, "only a GPU HELLO brings descriptors");
+		return 1;
+	}
+#endif
 
 	if (pkt.action == NR_GPU_HELLO) {
 		return handle_gpu_hello(ds, conn, &pkt, err, err_cap);
@@ -1933,7 +2028,15 @@ static int process_connection(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	if (hdr.magic == NR_GPU_MAGIC) {
 		uint8_t req[144];
 		memcpy(req, &hdr, sizeof(hdr));
-		if (ipc_conn_recv_exact(conn, req + sizeof(hdr), sizeof(struct nr_gpu_packet), &got) != 0) {
+#ifdef _WIN32
+		int read_failed = ipc_conn_recv_exact(conn, req + sizeof(hdr), sizeof(struct nr_gpu_packet), &got);
+#else
+		int read_failed = ipc_conn_recv_fds(conn, req + sizeof(hdr), sizeof(struct nr_gpu_packet), &got);
+#endif
+		if (read_failed != 0) {
+#ifndef _WIN32
+			ipc_conn_close_fds(conn);
+#endif
 			if (!ds->cfg.quiet) {
 				printf("frame rejected/failed; game keeps original: truncated GPU control packet\n");
 				fflush(stdout);
@@ -1941,6 +2044,9 @@ static int process_connection(struct daemon_state *ds, struct nr_ipc_conn *conn,
 			return 0;
 		}
 		rc = handle_gpu_packet_bytes(ds, conn, req, srv, out_handed, err, sizeof(err));
+#ifndef _WIN32
+		ipc_conn_close_fds(conn);
+#endif
 	} else {
 		rc = handle_legacy_frame(ds, conn, &hdr, err, sizeof(err));
 	}

@@ -12,9 +12,12 @@
 #
 # The daemon is the one in C (work/nr_daemon). NR_DAEMON_NATIVE=0 starts the Python one on the
 # Python nr-setup prepared instead, and nr-setup writes that where the one in C does not run; the
-# two answer with the same bytes. NR is on from the first frame unless NR_START=off. nr-toggle
-# turns it on and off (bind it to a key in the desktop's settings), and nr-panel sets render scale,
-# intensity and the rest while the game runs.
+# two answer with the same bytes. A game's frames and NR's answers stay on the GPU, in buffers the
+# layer shares with the daemon (the GPU transport); NR_GPU_TRANSPORT=0 sends them through the host
+# instead, and a game the transport cannot serve (one on Vulkan 1.0, an HDR swapchain) takes that
+# path on its own. NR is on from the first frame unless NR_START=off. nr-toggle turns it on and off
+# (bind it to a key in the desktop's settings), and nr-panel sets render scale, intensity and the
+# rest while the game runs.
 set -u
 
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -36,7 +39,7 @@ fi
 if [ -f "$config" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
-      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE)
+      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE|NR_GPU_TRANSPORT)
         if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$config")
@@ -59,6 +62,8 @@ export NR_LAYER_LOG="${NR_LAYER_LOG:-$root/work/nr_daemon.log}"
 export NR_LAYER_SOCKET="${NR_LAYER_SOCKET:-/tmp/nr_layer.sock}"
 export NR_LAYER_TRIGGER="${NR_LAYER_TRIGGER:-/tmp/nr_trigger}"
 export NR_LAYER_LIVE="${NR_LAYER_LIVE:-1}"
+# The layer in the game and the daemon started here both read it.
+export NR_GPU_TRANSPORT="${NR_GPU_TRANSPORT:-1}"
 export ENABLE_NR_LAYER=1
 export VK_LAYER_PATH="$root/work/layer${VK_LAYER_PATH:+:$VK_LAYER_PATH}"
 case ":${VK_INSTANCE_LAYERS:-}:" in

@@ -1092,8 +1092,9 @@ def process_connection(connection, backend, args):
         args.live.refresh()
         transport = getattr(args, "gpu_transport", None)
         if transport is None:
-            enabled = (os.environ.get("NR_GPU_IMAGE") == "1" and
-                       os.environ.get("NR_GPU_TRANSPORT") == "1")
+            # The frames run on the GPU image path, so the transport goes where that does: asked
+            # for with NR_GPU_IMAGE=1 on Windows, on by default on Linux's Mesa (gpu_image_wanted).
+            enabled = (os.environ.get("NR_GPU_TRANSPORT") == "1" and gpu_image_wanted(backend))
             transport = args.gpu_transport = nr_gpu_transport.GPUSharedTransport(
                 backend, enabled=enabled)
         if getattr(args, "image_transport", None) != "gpu-shared":

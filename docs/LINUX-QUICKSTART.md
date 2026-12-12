@@ -52,7 +52,9 @@ games reach NR through Proton's DXVK, DirectX 12 games through VKD3D-Proton, Vul
 directly; OpenGL games do not. In Lutris, Heroic or a script, put `nr-run` in front of the game's
 command the same way.
 
-NR is on from the first frame (`NR_START=off nr-run %command%` starts with it off).
+NR is on from the first frame (`NR_START=off nr-run %command%` starts with it off). Frames stay
+on the GPU in shared buffers between the layer and the daemon (`NR_GPU_TRANSPORT=0` falls back to
+host copies; Vulkan 1.0 games and HDR swapchains fall back on their own).
 
 - **`nr-toggle`** turns it on and off. Bind it to a key in the desktop's settings (on KDE:
   System Settings > Shortcuts > Add New > Command), so it works while the game has the screen.

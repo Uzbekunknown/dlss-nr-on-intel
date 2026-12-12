@@ -1,10 +1,10 @@
 #ifndef NR_GPU_RPC_H
 #define NR_GPU_RPC_H
-/* Small control exchanges for the Win32 GPU transport, for a Vulkan client (the
- * bridge) or a D3D12 one. This never sends pixels and never uses the CPU frame
- * transport's connection state. Every exchange has one deadline, including pipe
- * connection. Cancelled OVERLAPPED storage remains alive until Windows confirms
- * completion. */
+/* Small control exchanges for the GPU transport, for a Vulkan client (the bridge) or a D3D12
+ * one. This never sends pixels and never uses the CPU frame transport's connection state. Every
+ * exchange has one deadline, including the connection. On Windows a named pipe, whose cancelled
+ * OVERLAPPED storage remains alive until Windows confirms completion; on Linux the daemon's
+ * socket, with HELLO's descriptors beside its packet (SCM_RIGHTS), below. */
 #ifdef _WIN32
 #include <stdint.h>
 #include <stdlib.h>
@@ -202,5 +202,193 @@ static int nr_gpu_rpc(const char *socket_path, const struct nr_gpu_packet *packe
 {
     return nr_gpu_rpc_peer(socket_path, packet, reply, NULL);
 }
-#endif /* _WIN32 */
+#elif defined(__linux__)
+/* poll, clock_gettime, SO_PEERCRED: the includer asks for them before its first system header. */
+#if !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE)
+#error "nr_gpu_rpc.h on Linux needs _GNU_SOURCE or _DEFAULT_SOURCE defined before any system header"
+#endif
+#include <errno.h>
+#include <poll.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include "nr_gpu_wire.h"
+
+#define NR_GPU_RPC_TIMEOUT_MS 10000u
+#define NR_GPU_RPC_MAX_FDS 4u
+
+static inline uint64_t nr_gpu_rpc_now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+/* Until `fd` is ready for `events` or the deadline passes (errno ETIMEDOUT). */
+static inline int nr_gpu_rpc_ready(int fd, short events, uint64_t deadline)
+{
+    for (;;) {
+        uint64_t now = nr_gpu_rpc_now_ms();
+        if (now >= deadline) { errno = ETIMEDOUT; return 0; }
+        struct pollfd p = {fd, events, 0};
+        int r = poll(&p, 1, (int)(deadline - now));
+        if (r > 0) {
+            if (p.revents & (POLLERR | POLLNVAL)) { errno = EPIPE; return 0; }
+            return 1;
+        }
+        if (r == 0) { errno = ETIMEDOUT; return 0; }
+        if (errno != EINTR) return 0;
+    }
+}
+
+/* All of `bytes`, the first piece carrying `fds` (count of them) where there are any. MSG_NOSIGNAL:
+ * a daemon gone mid-exchange must not take the game with SIGPIPE. */
+static inline int nr_gpu_rpc_send(int s, const unsigned char *bytes, size_t length, const int *fds,
+                           unsigned count, uint64_t deadline)
+{
+    size_t sent = 0;
+    while (sent < length) {
+        if (!nr_gpu_rpc_ready(s, POLLOUT, deadline)) return 0;
+        ssize_t n;
+        if (count && !sent) {
+            union { struct cmsghdr header; char space[CMSG_SPACE(sizeof(int) * NR_GPU_RPC_MAX_FDS)]; } control;
+            memset(&control, 0, sizeof control);
+            struct iovec piece = {(void *)bytes, length};
+            struct msghdr message = {0};
+            message.msg_iov = &piece;
+            message.msg_iovlen = 1;
+            message.msg_control = control.space;
+            message.msg_controllen = CMSG_SPACE(sizeof(int) * count);
+            struct cmsghdr *rights = CMSG_FIRSTHDR(&message);
+            rights->cmsg_level = SOL_SOCKET;
+            rights->cmsg_type = SCM_RIGHTS;
+            rights->cmsg_len = CMSG_LEN(sizeof(int) * count);
+            memcpy(CMSG_DATA(rights), fds, sizeof(int) * count);
+            n = sendmsg(s, &message, MSG_NOSIGNAL);
+        } else {
+            n = send(s, bytes + sent, length - sent, MSG_NOSIGNAL);
+        }
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return 0;
+        }
+        if (n == 0) { errno = EPIPE; return 0; }
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static inline int nr_gpu_rpc_receive(int s, unsigned char *bytes, size_t length, uint64_t deadline)
+{
+    size_t got = 0;
+    while (got < length) {
+        if (!nr_gpu_rpc_ready(s, POLLIN, deadline)) return 0;
+        ssize_t n = recv(s, bytes + got, length - got, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            return 0;
+        }
+        if (n == 0) { errno = EPIPE; return 0; }
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+/* As Windows' exchange: 1 for a complete, session-matching reply (UNSUPPORTED and FAILURE too; the
+ * caller checks reply.status), 0 for a transport failure, with errno. `fds` (count of them) go with
+ * the packet: HELLO's exports (nr_gpu_bridge_fds), which the daemon receives as its own copies; the
+ * client keeps its. The header goes first on its own, so that the daemon reads it before it knows
+ * a packet with descriptors follows. `peer_pid` is the daemon's process as the kernel names it here
+ * (SO_PEERCRED), 0 where its PID namespace hides it: a HELLO's SUCCESS must then name that process,
+ * as on Windows, unless it is hidden, when the socket's owner is all there is to go on. */
+static inline int nr_gpu_rpc_peer_fds(const char *socket_path, const struct nr_gpu_packet *packet,
+                               const int *fds, unsigned count, struct nr_gpu_reply *reply,
+                               uint32_t *peer_pid)
+{
+    if (reply) memset(reply, 0, sizeof *reply);
+    if (peer_pid) *peer_pid = 0;
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    if (!socket_path || socket_path[0] != '/' || strlen(socket_path) >= sizeof address.sun_path
+        || !packet || !reply || !packet->session || count > NR_GPU_RPC_MAX_FDS || (count && !fds)
+        || (packet->version != NR_GPU_VERSION && packet->version != NR_GPU_FENCED_VERSION)
+        || packet->action > NR_GPU_RELEASE) {
+        errno = EINVAL; return 0;
+    }
+    memcpy(address.sun_path, socket_path, strlen(socket_path) + 1);
+    uint64_t deadline = nr_gpu_rpc_now_ms() + NR_GPU_RPC_TIMEOUT_MS;
+    int s = -1;
+    for (;;) {
+        s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (s < 0) return 0;
+        if (connect(s, (const struct sockaddr *)&address, sizeof address) == 0) break;
+        int error = errno;
+        if (error == EINPROGRESS || error == EAGAIN) {
+            /* A full backlog: wait for the connection to finish, then read its result. */
+            int pending = 0;
+            socklen_t size = sizeof pending;
+            if (nr_gpu_rpc_ready(s, POLLOUT, deadline)
+                && !getsockopt(s, SOL_SOCKET, SO_ERROR, &pending, &size) && !pending) break;
+            error = errno ? errno : pending;
+        }
+        close(s);
+        s = -1;
+        if (error != ENOENT && error != ECONNREFUSED && error != EAGAIN && error != EINPROGRESS
+            && error != EINTR) {
+            errno = error; return 0;
+        }
+        uint64_t now = nr_gpu_rpc_now_ms();
+        if (now >= deadline) { errno = ETIMEDOUT; return 0; }
+        struct timespec pause = {0, 10000000};
+        nanosleep(&pause, NULL);
+    }
+    /* struct ucred's layout, which glibc declares only under _GNU_SOURCE. */
+    struct { pid_t pid; uid_t uid; gid_t gid; } credentials;
+    socklen_t size = sizeof credentials;
+    uint32_t server_pid = 0;
+    if (!getsockopt(s, SOL_SOCKET, SO_PEERCRED, &credentials, &size) && size == sizeof credentials) {
+        if (credentials.uid != getuid()) { close(s); errno = EACCES; return 0; }
+        server_pid = credentials.pid > 0 ? (uint32_t)credentials.pid : 0u;
+    }
+    if (peer_pid) *peer_pid = server_pid;
+    struct nr_gpu_header header = {NR_GPU_MAGIC, packet->width, packet->height, packet->format};
+    struct nr_gpu_reply received;
+    if (!nr_gpu_rpc_send(s, (const unsigned char *)&header, sizeof header, NULL, 0, deadline)
+        || !nr_gpu_rpc_send(s, (const unsigned char *)packet, sizeof *packet, fds, count, deadline)
+        || !nr_gpu_rpc_receive(s, (unsigned char *)&received, sizeof received, deadline)) {
+        int error = errno;
+        close(s);
+        errno = error;
+        return 0;
+    }
+    close(s);
+    uint64_t echoed = ((uint64_t)received.session_high << 32) | received.session_low;
+    if (echoed != packet->session || received.status > NR_GPU_FAILURE
+        || (packet->action == NR_GPU_HELLO && received.status == NR_GPU_SUCCESS
+            && server_pid && received.detail != server_pid)) {
+        errno = EPROTO; return 0;
+    }
+    *reply = received;
+    return 1;
+}
+
+static inline int nr_gpu_rpc_peer(const char *socket_path, const struct nr_gpu_packet *packet,
+                           struct nr_gpu_reply *reply, uint32_t *peer_pid)
+{
+    return nr_gpu_rpc_peer_fds(socket_path, packet, NULL, 0, reply, peer_pid);
+}
+
+static inline int nr_gpu_rpc(const char *socket_path, const struct nr_gpu_packet *packet,
+                      struct nr_gpu_reply *reply)
+{
+    return nr_gpu_rpc_peer_fds(socket_path, packet, NULL, 0, reply, NULL);
+}
+
+/* Windows' retired pipe records; a socket leaves nothing behind. */
+static inline void nr_gpu_rpc_reap(void) {}
+#endif /* _WIN32 / __linux__ */
 #endif /* NR_GPU_RPC_H */

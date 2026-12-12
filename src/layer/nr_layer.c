@@ -151,6 +151,10 @@
 #include <dlfcn.h>   /* dladdr: the layer's own path */
 #include <spawn.h>
 #include <fcntl.h>
+#include <poll.h>          /* the GPU path: whether the daemon's pidfd says it ended */
+#include <sys/syscall.h>   /* ... and pidfd_open, by its number, for the glibc the layer keeps to */
+#include <time.h>
+#include <unistd.h>
 #endif
 
 /* A line appended whole to the daemon's log, which the daemon has open for appending and
@@ -1042,7 +1046,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 	PFN_vkCreateDevice create = (PFN_vkCreateDevice)next_instance(layer_instance, "vkCreateDevice");
 	if (!create) return VK_ERROR_INITIALIZATION_FAILED;
 	const VkDeviceCreateInfo *chosen = info;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 	struct nr_gpu_device_patch patch;
 	memset(&patch, 0, sizeof patch);
 	char gpu_note[200] = "";
@@ -1065,7 +1069,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 	VkLayerDeviceLink *saved_link = link->u.pLayerInfo;
 #endif
 	VkResult r = create(physical, chosen, allocator, device);
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 	if (r != VK_SUCCESS && patch.enabled) {
 		snprintf(gpu_note, sizeof gpu_note, "patched device creation failed (%d)", r);
 		fprintf(stderr, "[nr_layer] GPU transport fallback: %s\n", gpu_note);
@@ -1088,9 +1092,14 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 		data->physical = physical;
 		data->get_device_proc = next_device;
 		data->set_loader_data = set_loader_data;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 		data->gpu_enabled = gpu_enabled;
 		memcpy(data->gpu_note, gpu_note, sizeof data->gpu_note);
+#ifndef _WIN32
+		data->gpu_peer = -1;
+#endif
+#endif
+#ifdef _WIN32
 		data->menu_device_reason = menu_device_reason(info, gpu_enabled);
 #endif
 		data->present = (PFN_vkQueuePresentKHR)next_device(*device, "vkQueuePresentKHR");
@@ -1297,7 +1306,7 @@ static void release_transfer_resources(struct device_data *data)
     data->transfer_stage_capacity = 0;
 }
 
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 /* The GPU path's lines: on stderr, and the first few of a device in the daemon's log. A
  * format refused is tried again every 300 frames, and the log need not say so each time. */
 static void gpu_say(struct device_data *data, const char *fmt, ...)
@@ -1336,8 +1345,16 @@ static int release_gpu_bridge(struct device_data *data)
         nr_gpu_bridge_packet(data->gpu, NR_GPU_RELEASE, &packet);
         safe = nr_gpu_rpc(socket_path, &packet, &reply) && reply.status == NR_GPU_SUCCESS;
     }
+#ifdef _WIN32
     if (!safe && data->gpu_peer)
         safe = WaitForSingleObject(data->gpu_peer, 0) == WAIT_OBJECT_0;
+#else
+    if (!safe && data->gpu_peer >= 0) {
+        /* A pidfd reads as ready once its process has ended. */
+        struct pollfd ended = {data->gpu_peer, POLLIN, 0};
+        safe = poll(&ended, 1, 0) > 0 && (ended.revents & POLLIN);
+    }
+#endif
     if (!safe) {
         data->gpu_blocked = 1;
         gpu_say(data, "[nr_layer] GPU transport fallback: export retained until daemon releases it or exits\n");
@@ -1350,8 +1367,13 @@ static int release_gpu_bridge(struct device_data *data)
     }
     free(data->gpu);
     data->gpu = NULL;
+#ifdef _WIN32
     if (data->gpu_peer) CloseHandle(data->gpu_peer);
     data->gpu_peer = NULL;
+#else
+    if (data->gpu_peer >= 0) close(data->gpu_peer);
+    data->gpu_peer = -1;
+#endif
     data->gpu_attached = data->gpu_exposed = 0;
     return 1;
 }
@@ -1388,11 +1410,19 @@ static int process_frame_gpu(struct device_data *data, struct swapchain_data *ch
 #undef NR_GPU_INSTANCE
         bridge->set_loader_data = data->set_loader_data;
         struct nr_gpu_packet hello;
+#ifdef _WIN32
         static volatile LONG64 sessions;
         LARGE_INTEGER ticks;
         QueryPerformanceCounter(&ticks);
         uint64_t session = (uint64_t)ticks.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 32)
                            ^ (uint64_t)InterlockedIncrement64(&sessions);
+#else
+        static uint64_t sessions;
+        struct timespec ticks;
+        clock_gettime(CLOCK_MONOTONIC, &ticks);
+        uint64_t session = ((uint64_t)ticks.tv_sec * UINT64_C(1000000000) + (uint64_t)ticks.tv_nsec)
+                           ^ ((uint64_t)getpid() << 32) ^ __atomic_add_fetch(&sessions, 1, __ATOMIC_RELAXED);
+#endif
         if (!session) session = 1;
         if (result == VK_SUCCESS)
             result = nr_gpu_bridge_configure(bridge, chain->extent.width, chain->extent.height,
@@ -1409,9 +1439,19 @@ static int process_frame_gpu(struct device_data *data, struct swapchain_data *ch
         data->gpu = bridge;
         data->gpu_exposed = 1;
         struct nr_gpu_reply reply;
+#ifdef _WIN32
         DWORD peer_pid = 0;
         int answered = nr_gpu_rpc_peer(socket_path, &hello, &reply, &peer_pid);
         if (peer_pid) data->gpu_peer = OpenProcess(SYNCHRONIZE, FALSE, peer_pid);
+#else
+        /* The exports go with HELLO, as the daemon's own copies; the bridge keeps its. */
+        uint32_t peer_pid = 0;
+        int fds[4];
+        unsigned exported = nr_gpu_bridge_fds(bridge, fds);
+        int answered = exported && nr_gpu_rpc_peer_fds(socket_path, &hello, fds, exported, &reply,
+                                                       &peer_pid);
+        if (peer_pid) data->gpu_peer = (int)syscall(SYS_pidfd_open, (pid_t)peer_pid, 0);
+#endif
         if (!answered || reply.status != NR_GPU_SUCCESS) {
             if (answered && reply.status == NR_GPU_UNSUPPORTED) data->gpu_exposed = 0;
             gpu_say(data, "[nr_layer] GPU transport fallback: daemon negotiation %s (%u)\n",
@@ -1520,7 +1560,7 @@ static int drain_private_submissions(struct device_data *data, const char *teard
 		pending_fences[pending_count++] = data->transfer_fence;
 	if (data->stalled_fence && data->stalled_fence != data->transfer_fence)
 		pending_fences[pending_count++] = data->stalled_fence;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 	if (data->gpu) {
 		if (data->gpu->capture_pending) pending_fences[pending_count++] = data->gpu->capture_fence;
 		if (data->gpu->output_pending) pending_fences[pending_count++] = data->gpu->output_fence;
@@ -1533,7 +1573,7 @@ static int drain_private_submissions(struct device_data *data, const char *teard
 			VK_TRUE, UINT64_C(10000000000)) : VK_ERROR_INITIALIZATION_FAILED;
 		if (drained != VK_SUCCESS && drained != VK_ERROR_DEVICE_LOST) {
 			data->device_error = VK_ERROR_DEVICE_LOST;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 			data->gpu_blocked = 1;
 #endif
 			fprintf(stderr, "[nr_layer] %s teardown retained: %u private submissions remain unresolved (%d)\n",
@@ -1541,7 +1581,7 @@ static int drain_private_submissions(struct device_data *data, const char *teard
 			return 0;
 		}
 		if (drained == VK_ERROR_DEVICE_LOST) data->device_error = drained;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 		if (data->gpu) {
 			data->gpu->capture_pending = data->gpu->output_pending = 0;
 			if (drained == VK_ERROR_DEVICE_LOST) data->gpu->error = drained;
@@ -1554,7 +1594,7 @@ static int drain_private_submissions(struct device_data *data, const char *teard
 static int release_device(struct device_data *data)
 {
 	if (!drain_private_submissions(data, "device")) return 0;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 	if (!release_gpu_bridge(data) && data->gpu) {
 		/* At device teardown all local submissions are now finished (or the
 		 * driver confirmed loss). Peer imports own independent backing refs;
@@ -1563,8 +1603,13 @@ static int release_device(struct device_data *data)
 		nr_gpu_bridge_close(data->gpu, NULL);
 		free(data->gpu);
 		data->gpu = NULL;
+#ifdef _WIN32
 		if (data->gpu_peer) CloseHandle(data->gpu_peer);
 		data->gpu_peer = NULL;
+#else
+		if (data->gpu_peer >= 0) close(data->gpu_peer);
+		data->gpu_peer = -1;
+#endif
 		data->gpu_attached = data->gpu_exposed = 0;
 	}
 	nr_gpu_rpc_reap();
@@ -1668,7 +1713,7 @@ VKAPI_ATTR void VKAPI_CALL nr_DestroySwapchainKHR(VkDevice device, VkSwapchainKH
         return;
     }
     if (data && data->result_chain == swapchain) {
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
         release_gpu_bridge(data);
 #endif
         data->result_chain = VK_NULL_HANDLE;
@@ -2245,7 +2290,7 @@ static VkResult present_locked(VkQueue queue,
 	if (owner) {
 		data = find_device(owner->device);
 		if (data && data->queue_family != owner->family) {
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 			release_gpu_bridge(data);
 #endif
 			data->queue_family = owner->family;
@@ -2275,7 +2320,7 @@ static VkResult present_locked(VkQueue queue,
 	struct nr_surface_choice primary = nr_surface_choose(records, MAX_SWAPCHAINS,
 		data->frame_counter, 120, data->primary, preferred_handle);
 	if (primary.changed) {
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 		release_gpu_bridge(data);
 		data->gpu_retry_frame = 0;
 #endif
@@ -2324,7 +2369,7 @@ static VkResult present_locked(VkQueue queue,
 		if (!on) {
 			data->holding = 0;
 			drop_inflight(data);
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 			if (!data->gpu_blocked) release_gpu_bridge(data);
 #endif
 		}
@@ -2344,7 +2389,7 @@ static VkResult present_locked(VkQueue queue,
 					  * chain->extent.height * 4;
 			if (data->frame_counter % (unsigned long)live_every == 0) {
 				int done;
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 				int gpu = process_frame_gpu(data, chain, queue, index);
 				if (gpu) {
 					data->holding = 0;
@@ -2364,7 +2409,7 @@ static VkResult present_locked(VkQueue queue,
 					int returned = transfer(data, chain, queue, index, 1) == 0;
 					nr_timing_finish(&data->timing, returned);
 					if (returned) data->nr_frames++;   /* the answer is in the image */
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 					log_gpu_note(data);
 #endif
 				} else {

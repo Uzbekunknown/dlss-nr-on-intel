@@ -593,6 +593,12 @@ if(WIN32)
       target_link_libraries(${test} PRIVATE nr_vulkan_headers user32)
     endforeach()
   endif()
+else()
+  # The same export and import between two processes on one device on Linux, by file descriptors
+  # over a socket (2026-12-12): src/layer/test_gpu_interop.py runs it.
+  nr_fixture(test_gpu_interop src/layer/test_gpu_interop.c)
+  target_link_libraries(test_gpu_interop PRIVATE nr_vulkan)
+  add_dependencies(test_gpu_interop xmx shaders)
 endif()
 
 # ---- the checks ----
@@ -726,6 +732,14 @@ nr_test(layer_daemon_c "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/layer/
 set_tests_properties(layer_daemon_c PROPERTIES
   REQUIRED_FILES "$<TARGET_FILE:nr_daemon>;$<TARGET_FILE:test_daemon_c>"
   DEPENDS layer_daemon_c_host)
+if(NOT WIN32)
+  # The GPU transport between two processes by file descriptors, and both daemons' answers through
+  # it the same bytes as through their sockets (2026-12-12). Windows' runs as gpu_win32_interop.
+  nr_test(gpu_fd_interop "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/layer/test_gpu_interop.py"
+    --executable "$<TARGET_FILE:test_gpu_interop>")
+  set_tests_properties(gpu_fd_interop PROPERTIES LABELS "gpu"
+    REQUIRED_FILES "$<TARGET_FILE:test_gpu_interop>;$<TARGET_FILE:nr_daemon>;$<TARGET_FILE:xmx>")
+endif()
 foreach(name image_preprocess image_compose image_stats image_history)
   nr_test(gpu_${name} "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/src/gpu/test_${name}.py")
   set_tests_properties(gpu_${name} PROPERTIES LABELS "gpu;image")

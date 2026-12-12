@@ -96,6 +96,12 @@ int main(int argc, char **argv)
 {
 	unsigned rounds = argc > 1 ? (unsigned)atoi(argv[1]) : 2;
 	unsigned stall = env_count("NR_TEST_STALL", STALL_DEFAULT);
+	/* `NR_TEST_PRESENT_EXTENT=WxH`: frames the GPU image path takes, for a smoke run against a
+	 * real daemon; 64x32 otherwise, the stand-in's. */
+	unsigned width = WIDTH, height = HEIGHT;
+	const char *extent = getenv("NR_TEST_PRESENT_EXTENT");
+	if (extent && sscanf(extent, "%ux%u", &width, &height) != 2) width = WIDTH, height = HEIGHT;
+	if (width < 16 || height < 16 || width > 4096 || height > 4096) width = WIDTH, height = HEIGHT;
 	const char *layers[] = { "VK_LAYER_dlssnr_intel" };
 	const char *instance_ext[] = { VK_KHR_SURFACE_EXTENSION_NAME,
 				       VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
@@ -214,7 +220,7 @@ int main(int argc, char **argv)
 		.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface,
 		.minImageCount = images_wanted, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM,
 		.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-		.imageExtent = { WIDTH, HEIGHT }, .imageArrayLayers = 1,
+		.imageExtent = { width, height }, .imageArrayLayers = 1,
 		.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
 			    | (getenv("NR_TEST_TRANSFER_USAGE")
 			       ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT

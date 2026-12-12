@@ -1,22 +1,61 @@
 #ifndef NR_GPU_BRIDGE_H
 #define NR_GPU_BRIDGE_H
-/* Experimental same-device Win32 Vulkan transport. No pixel mappings, no
- * device-wide waits, and no mutation of an application's pNext chain. Include
- * after windows.h/vulkan.h with VK_USE_PLATFORM_WIN32_KHR enabled. */
-#ifdef _WIN32
+/* Same-device Vulkan transport. No pixel mappings, no device-wide waits, and no mutation of an
+ * application's pNext chain. The game's frame and NR's answer stay in two buffers this layer exports
+ * and the daemon imports, two semaphores between them: opaque Win32 handles on Windows, which the
+ * daemon duplicates out of this process, and opaque file descriptors on Linux (since 2026-12-12),
+ * which go to the daemon with HELLO over its socket (nr_gpu_rpc.h, SCM_RIGHTS). Include after
+ * vulkan.h, with VK_USE_PLATFORM_WIN32_KHR on Windows. */
+#if defined(_WIN32) || defined(__linux__)
+/* The systems the GPU path runs on; nr_layer.c builds its part of it where this is defined. */
+#define NR_GPU_PATH 1
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "nr_gpu_wire.h"
 
 #define NR_GPU_BUFFER_USAGE (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT \
                              | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+#ifdef _WIN32
+typedef HANDLE nr_gpu_handle;
+#define NR_GPU_NO_HANDLE NULL
 #define NR_GPU_MEMORY_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
 #define NR_GPU_SEMAPHORE_TYPE VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT
+#define NR_GPU_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
+#define NR_GPU_SEMAPHORE_EXTENSION VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME
+#define NR_GPU_SELF_PID() ((uint32_t)GetCurrentProcessId())
+static inline void nr_gpu_handle_close(nr_gpu_handle *h)
+{
+    if (*h && *h != INVALID_HANDLE_VALUE) CloseHandle(*h);
+    *h = NULL;
+}
+/* The packet names a handle by its value in this process, which the daemon duplicates. */
+#define NR_GPU_HANDLE_WIRE(h) ((uint64_t)(uintptr_t)(h))
+#else
+typedef int nr_gpu_handle;
+#define NR_GPU_NO_HANDLE (-1)
+#define NR_GPU_MEMORY_TYPE VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+#define NR_GPU_SEMAPHORE_TYPE VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT
+#define NR_GPU_MEMORY_EXTENSION VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME
+#define NR_GPU_SEMAPHORE_EXTENSION VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME
+#define NR_GPU_SELF_PID() ((uint32_t)getpid())
+static inline void nr_gpu_handle_close(nr_gpu_handle *h)
+{
+    if (*h >= 0) close(*h);
+    *h = -1;
+}
+/* The packet names a descriptor by its number here plus one, so that none is 0; the descriptors
+ * themselves go with HELLO (nr_gpu_bridge_fds), and a HELLO again names the same ones. */
+#define NR_GPU_HANDLE_WIRE(h) ((h) >= 0 ? (uint64_t)(h) + 1u : 0u)
+#endif
 #define NR_GPU_WAIT_NS UINT64_C(10000000000)
 typedef char nr_gpu_uuid_is_vulkans[(VK_UUID_SIZE == NR_GPU_UUID_BYTES) ? 1 : -1];
 
@@ -45,7 +84,7 @@ static int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevi
                               PFN_vkGetPhysicalDeviceFeatures2 features,
                               PFN_vkGetPhysicalDeviceProperties properties)
 {
-    static const char *required[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+    static const char *required[] = {NR_GPU_MEMORY_EXTENSION,
                                     VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME};
     memset(patch, 0, sizeof *patch);
     if (!original) { patch->reason = "missing device create info"; return 0; }
@@ -105,11 +144,11 @@ static int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevi
         int found = 0;
         for (uint32_t i = 0; i < count; ++i)
             if (!strcmp(required[r], available[i].extensionName)) { found = 1; break; }
-        if (!found) { free(available); patch->reason = "required external Win32/BDA extension unavailable"; return 0; }
+        if (!found) { free(available); patch->reason = "required external memory/BDA extension unavailable"; return 0; }
     }
     int semaphore_extension = 0;
     for (uint32_t i = 0; i < count; ++i)
-        if (!strcmp(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, available[i].extensionName))
+        if (!strcmp(NR_GPU_SEMAPHORE_EXTENSION, available[i].extensionName))
             semaphore_extension = 1;
     free(available);
     if (original->enabledExtensionCount > UINT32_MAX - 3u) {
@@ -121,9 +160,9 @@ static int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevi
     if (count) memcpy(patch->extensions, original->ppEnabledExtensionNames, (size_t)count * sizeof *patch->extensions);
     for (size_t r = 0; r < sizeof required / sizeof required[0]; ++r)
         if (!nr_gpu_extension_present(required[r], count, patch->extensions)) patch->extensions[count++] = required[r];
-    if (semaphore_extension && !nr_gpu_extension_present(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+    if (semaphore_extension && !nr_gpu_extension_present(NR_GPU_SEMAPHORE_EXTENSION,
                                                         count, patch->extensions))
-        patch->extensions[count++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+        patch->extensions[count++] = NR_GPU_SEMAPHORE_EXTENSION;
     patch->info.ppEnabledExtensionNames = patch->extensions;
     patch->info.enabledExtensionCount = count;
     if (!app_bda) {
@@ -155,7 +194,7 @@ struct nr_gpu_bridge {
     VkDeviceMemory input_memory, output_memory;
     VkDeviceSize input_alloc, output_alloc, bytes;
     uint32_t input_memory_type, output_memory_type;
-    HANDLE input_handle, output_handle, ready_handle, done_handle;
+    nr_gpu_handle input_handle, output_handle, ready_handle, done_handle;
     VkSemaphore ready, done;
     VkCommandPool pool;
     VkCommandBuffer capture_command, output_command;
@@ -173,10 +212,18 @@ struct nr_gpu_bridge {
     PFN_vkAllocateMemory AllocateMemory;
     PFN_vkFreeMemory FreeMemory;
     PFN_vkBindBufferMemory BindBufferMemory;
+#ifdef _WIN32
     PFN_vkGetMemoryWin32HandleKHR GetMemoryWin32Handle;
+#else
+    PFN_vkGetMemoryFdKHR GetMemoryFd;
+#endif
     PFN_vkCreateSemaphore CreateSemaphore;
     PFN_vkDestroySemaphore DestroySemaphore;
+#ifdef _WIN32
     PFN_vkGetSemaphoreWin32HandleKHR GetSemaphoreWin32Handle;
+#else
+    PFN_vkGetSemaphoreFdKHR GetSemaphoreFd;
+#endif
     PFN_vkCreateCommandPool CreateCommandPool;
     PFN_vkDestroyCommandPool DestroyCommandPool;
     PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
@@ -216,6 +263,7 @@ static VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkP
                                   PFN_vkGetPhysicalDeviceQueueFamilyProperties queue_properties)
 {
     memset(b, 0, sizeof *b);
+    b->input_handle = b->output_handle = b->ready_handle = b->done_handle = NR_GPU_NO_HANDLE;
     b->device = device; b->physical = physical; b->family = family;
     if (!device || !physical || !get || !properties || !buffer_properties
         || !memory_properties || !queue_properties) {
@@ -273,10 +321,19 @@ static VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkP
     NR_GPU_LOAD(GetBufferMemoryRequirements, GetBufferMemoryRequirements);
     NR_GPU_LOAD(AllocateMemory, AllocateMemory); NR_GPU_LOAD(FreeMemory, FreeMemory);
     NR_GPU_LOAD(BindBufferMemory, BindBufferMemory);
+#ifdef _WIN32
     NR_GPU_LOAD(GetMemoryWin32Handle, GetMemoryWin32HandleKHR);
+#else
+    NR_GPU_LOAD(GetMemoryFd, GetMemoryFdKHR);
+#endif
     NR_GPU_LOAD(CreateSemaphore, CreateSemaphore); NR_GPU_LOAD(DestroySemaphore, DestroySemaphore);
+#ifdef _WIN32
     b->GetSemaphoreWin32Handle = (PFN_vkGetSemaphoreWin32HandleKHR)get(device, "vkGetSemaphoreWin32HandleKHR");
     if (!b->GetSemaphoreWin32Handle) b->fenced = 1;
+#else
+    b->GetSemaphoreFd = (PFN_vkGetSemaphoreFdKHR)get(device, "vkGetSemaphoreFdKHR");
+    if (!b->GetSemaphoreFd) b->fenced = 1;
+#endif
     NR_GPU_LOAD(CreateCommandPool, CreateCommandPool); NR_GPU_LOAD(DestroyCommandPool, DestroyCommandPool);
     NR_GPU_LOAD(AllocateCommandBuffers, AllocateCommandBuffers); NR_GPU_LOAD(ResetCommandBuffer, ResetCommandBuffer);
     NR_GPU_LOAD(BeginCommandBuffer, BeginCommandBuffer); NR_GPU_LOAD(EndCommandBuffer, EndCommandBuffer);
@@ -292,12 +349,12 @@ static VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkP
 static void nr_gpu_bridge_packet(const struct nr_gpu_bridge *b, uint32_t action, struct nr_gpu_packet *p)
 {
     memset(p, 0, sizeof *p);
-    p->action = action; p->pid = GetCurrentProcessId(); p->width = b->width; p->height = b->height;
+    p->action = action; p->pid = NR_GPU_SELF_PID(); p->width = b->width; p->height = b->height;
     p->format = (uint32_t)b->format; p->version = b->fenced ? NR_GPU_FENCED_VERSION : NR_GPU_VERSION;
     p->input_memory_type = b->input_memory_type; p->output_memory_type = b->output_memory_type;
     p->session = b->session; p->input_alloc = b->input_alloc; p->output_alloc = b->output_alloc; p->bytes = b->bytes;
-    p->input_memory = (uint64_t)(uintptr_t)b->input_handle; p->output_memory = (uint64_t)(uintptr_t)b->output_handle;
-    p->ready_sem = (uint64_t)(uintptr_t)b->ready_handle; p->done_sem = (uint64_t)(uintptr_t)b->done_handle;
+    p->input_memory = NR_GPU_HANDLE_WIRE(b->input_handle); p->output_memory = NR_GPU_HANDLE_WIRE(b->output_handle);
+    p->ready_sem = NR_GPU_HANDLE_WIRE(b->ready_handle); p->done_sem = NR_GPU_HANDLE_WIRE(b->done_handle);
     memcpy(p->device_uuid, b->device_uuid, VK_UUID_SIZE); memcpy(p->driver_uuid, b->driver_uuid, VK_UUID_SIZE);
 }
 
@@ -331,15 +388,15 @@ static VkResult nr_gpu_bridge_close(struct nr_gpu_bridge *b, struct nr_gpu_packe
     if (b->output) b->DestroyBuffer(b->device, b->output, NULL);
     if (b->input_memory) b->FreeMemory(b->device, b->input_memory, NULL);
     if (b->output_memory) b->FreeMemory(b->device, b->output_memory, NULL);
-    if (b->input_handle) CloseHandle(b->input_handle);
-    if (b->output_handle) CloseHandle(b->output_handle);
-    if (b->ready_handle) CloseHandle(b->ready_handle);
-    if (b->done_handle) CloseHandle(b->done_handle);
+    nr_gpu_handle_close(&b->input_handle);
+    nr_gpu_handle_close(&b->output_handle);
+    nr_gpu_handle_close(&b->ready_handle);
+    nr_gpu_handle_close(&b->done_handle);
     b->capture_fence = b->output_fence = VK_NULL_HANDLE;
     b->pool = VK_NULL_HANDLE; b->capture_command = b->output_command = VK_NULL_HANDLE;
     b->input = b->output = VK_NULL_HANDLE; b->input_memory = b->output_memory = VK_NULL_HANDLE;
     b->ready = b->done = VK_NULL_HANDLE;
-    b->input_handle = b->output_handle = b->ready_handle = b->done_handle = NULL;
+    b->input_handle = b->output_handle = b->ready_handle = b->done_handle = NR_GPU_NO_HANDLE;
     b->resources = b->captured = b->input_external = b->output_external = b->waits_consumed = 0;
     b->bound_queue = VK_NULL_HANDLE;
     b->session = b->bytes = b->input_alloc = b->output_alloc = 0;
@@ -349,7 +406,7 @@ static VkResult nr_gpu_bridge_close(struct nr_gpu_bridge *b, struct nr_gpu_packe
 
 static VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBuffer *buffer,
                                            VkDeviceMemory *memory, VkDeviceSize *allocation,
-                                           uint32_t *memory_type, HANDLE *handle)
+                                           uint32_t *memory_type, nr_gpu_handle *handle)
 {
     VkExternalMemoryBufferCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = NR_GPU_MEMORY_TYPE};
@@ -380,26 +437,44 @@ static VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBuffer *b
     *allocation = req.size; *memory_type = type;
     r = b->BindBufferMemory(b->device, *buffer, *memory, 0);
     if (r != VK_SUCCESS) return r;
+#ifdef _WIN32
     VkMemoryGetWin32HandleInfoKHR hi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
         .memory = *memory, .handleType = NR_GPU_MEMORY_TYPE};
     r = b->GetMemoryWin32Handle(b->device, &hi, handle);
     if (*handle == INVALID_HANDLE_VALUE) *handle = NULL;
     if (r == VK_SUCCESS && !*handle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#else
+    VkMemoryGetFdInfoKHR hi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+        .memory = *memory, .handleType = NR_GPU_MEMORY_TYPE};
+    int fd = -1;
+    r = b->GetMemoryFd(b->device, &hi, &fd);
+    *handle = r == VK_SUCCESS ? fd : -1;
+    if (r == VK_SUCCESS && fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#endif
     return r;
 }
 
-static VkResult nr_gpu_bridge_export_semaphore(struct nr_gpu_bridge *b, VkSemaphore *semaphore, HANDLE *handle)
+static VkResult nr_gpu_bridge_export_semaphore(struct nr_gpu_bridge *b, VkSemaphore *semaphore, nr_gpu_handle *handle)
 {
     VkExportSemaphoreCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
         .handleTypes = NR_GPU_SEMAPHORE_TYPE};
     VkSemaphoreCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &external};
     VkResult r = b->CreateSemaphore(b->device, &info, NULL, semaphore);
     if (r != VK_SUCCESS) return r;
+#ifdef _WIN32
     VkSemaphoreGetWin32HandleInfoKHR hi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR,
         .semaphore = *semaphore, .handleType = NR_GPU_SEMAPHORE_TYPE};
     r = b->GetSemaphoreWin32Handle(b->device, &hi, handle);
     if (*handle == INVALID_HANDLE_VALUE) *handle = NULL;
     if (r == VK_SUCCESS && !*handle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#else
+    VkSemaphoreGetFdInfoKHR hi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+        .semaphore = *semaphore, .handleType = NR_GPU_SEMAPHORE_TYPE};
+    int fd = -1;
+    r = b->GetSemaphoreFd(b->device, &hi, &fd);
+    *handle = r == VK_SUCCESS ? fd : -1;
+    if (r == VK_SUCCESS && fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+#endif
     return r;
 }
 
@@ -429,12 +504,11 @@ static VkResult nr_gpu_bridge_configure(struct nr_gpu_bridge *b, uint32_t width,
             /* Export was observed returning SUCCESS+NULL despite advertised
              * support. Do not submit or import a missing external payload.
              * Private fences + control replies order external ownership instead. */
-            if (b->ready_handle && b->ready_handle != INVALID_HANDLE_VALUE) CloseHandle(b->ready_handle);
-            if (b->done_handle && b->done_handle != INVALID_HANDLE_VALUE) CloseHandle(b->done_handle);
+            nr_gpu_handle_close(&b->ready_handle);
+            nr_gpu_handle_close(&b->done_handle);
             if (b->ready) b->DestroySemaphore(b->device, b->ready, NULL);
             if (b->done) b->DestroySemaphore(b->device, b->done, NULL);
             b->ready = b->done = VK_NULL_HANDLE;
-            b->ready_handle = b->done_handle = NULL;
             b->fenced = 1;
             r = VK_SUCCESS;
         }
@@ -626,5 +700,24 @@ static VkResult nr_gpu_bridge_copy_output(struct nr_gpu_bridge *b, VkImage image
 {
     return nr_gpu_bridge_copy_output_signal(b, image, queue, VK_NULL_HANDLE);
 }
-#endif /* _WIN32 */
+
+#ifndef _WIN32
+/* HELLO's descriptors, in the order the packet names them: the input's memory, the output's, then
+ * the ready and done semaphores where the bridge has them (none with private fences). The bridge
+ * keeps its own, for the session, as Windows keeps its handles: a HELLO again sends them again. */
+static unsigned nr_gpu_bridge_fds(const struct nr_gpu_bridge *b, int fds[4])
+{
+    unsigned count = 0;
+    if (b->input_handle < 0 || b->output_handle < 0) return 0;
+    fds[count++] = b->input_handle;
+    fds[count++] = b->output_handle;
+    if (!b->fenced) {
+        if (b->ready_handle < 0 || b->done_handle < 0) return 0;
+        fds[count++] = b->ready_handle;
+        fds[count++] = b->done_handle;
+    }
+    return count;
+}
+#endif
+#endif /* _WIN32 || __linux__ */
 #endif /* NR_GPU_BRIDGE_H */

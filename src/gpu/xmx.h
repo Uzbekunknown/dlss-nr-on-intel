@@ -267,6 +267,11 @@ int xmx_buf_import_win32(unsigned pid, unsigned long long handle,
 			 unsigned memory_type);
 int xmx_buf_import_d3d12(unsigned pid, unsigned long long handle, unsigned long long bytes);
 int xmx_sem_import_win32(unsigned pid, unsigned long long handle);
+/* Linux: a Vulkan client's OPAQUE_FD exports, by the descriptors that came over the daemon's socket;
+ * each descriptor is libxmx's from the call on, kept by the import or closed. */
+int xmx_buf_import_fd(int fd, unsigned long long bytes, unsigned long long allocation_size,
+		      unsigned memory_type);
+int xmx_sem_import_fd(int fd);
 int xmx_sem_import_d3d12(unsigned pid, unsigned long long handle);
 int xmx_sem_destroy(int id);
 int xmx_sem_wait(int fence, unsigned long long value, unsigned long long timeout_ns);
