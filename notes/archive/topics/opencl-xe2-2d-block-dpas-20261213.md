@@ -180,6 +180,9 @@ NR_GPU_TRANSPORT=1 NR_LAYER_GPU_ASYNC=1 XMX_OPENCL=1 XMX_QUEUE_FAMILY=compute nr
     - `net_ms`: **`p50 = 9.0 ms`** (`min 8.0 ms`, `mean 12.0 ms`, `p95 18.0 ms`) — **`1.56x` faster** than the `14.0 ms` Sync Vulkan median recorded previously in the same title and menu/character-select scenes.
     - Daemon end-to-end: **`total p50 = 20.0 ms`** (`prep=7.36 ms` waiting on the game's `rcs` capture semaphore, `compose=0.55 ms`, steady throughput `~48.9 NR/s`, ratio `1.36` presents per NR update).
     - Layer present-thread cost (`nr_layer_timing`, 271 windows): **`request p50 = 0.102 ms`** (`min 0.044 ms`, `p95 0.240 ms`).
+- **Live Steam session — Cyberpunk 2077 (64-bit DX12 via VKD3D-Proton, `1920x1080`, `VKD3D_CONFIG=nodxr`, Preset B, `render_scale=0.4` -> `768x448` field):**
+  - Sync host path (`XMX_OPENCL=1`, 14,876 + 7,116 frames): **`net_ms p50 = 16.0–17.0 ms`**, **`total p50 = 22.0 ms`** — **`1.53–1.62x` faster** than the prior `26 ms` (`31–32 ms` total) Vulkan median in the same title.
+  - Async `gpu-shared` path (`NR_LAYER_GPU_ASYNC=1 XMX_OPENCL=1 XMX_QUEUE_FAMILY=compute`, after fixing Mesa ANV `force_vk_vendor=-1` and `vkd3d` compressed `mt[0]` export in `nr_gpu_bridge.h`): **9,116 / 9,116 presents** (`undelivered=0`, 0 fallbacks, 0 errors), layer **`request p50 = 0.057 ms`** (`p95 = 0.110 ms`), in-world daemon `total p50 = 129 ms` (`prep = 65.0 ms` `rcs`-queue wait + `net = 61.0 ms` under 100% iGPU contention).
 - **Full `render_scale` sweep up to `1.0` (`work/nr_daemon` + `work/libnr_layer.so`, GPU-shared, Arc 140V, light `stall=0`):**
 
 | Preset / Resolution | `render_scale` | Network Field | Sync Vulkan (`net` / `tot` / FPS) | Sync `XMX_OPENCL=1` (`net` / `tot` / FPS) | Speedup (`net` / FPS) |

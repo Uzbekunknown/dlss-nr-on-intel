@@ -1062,10 +1062,11 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 	struct nr_gpu_device_patch patch;
 	memset(&patch, 0, sizeof patch);
 	char gpu_note[200] = "";
-	if (layer_api_version >= VK_API_VERSION_1_1 && nr_gpu_patch_device(&patch, physical, info,
+	if (layer_api_version >= VK_API_VERSION_1_1 && nr_gpu_patch_device2(&patch, physical, info,
 		(PFN_vkEnumerateDeviceExtensionProperties)next_instance(layer_instance, "vkEnumerateDeviceExtensionProperties"),
 		(PFN_vkGetPhysicalDeviceFeatures2)next_instance(layer_instance, "vkGetPhysicalDeviceFeatures2"),
-		(PFN_vkGetPhysicalDeviceProperties)next_instance(layer_instance, "vkGetPhysicalDeviceProperties")))
+		(PFN_vkGetPhysicalDeviceProperties)next_instance(layer_instance, "vkGetPhysicalDeviceProperties"),
+		(PFN_vkGetPhysicalDeviceProperties2)next_instance(layer_instance, "vkGetPhysicalDeviceProperties2")))
 		chosen = &patch.info;
 	else if (getenv("NR_GPU_TRANSPORT") && !strcmp(getenv("NR_GPU_TRANSPORT"), "1")) {
 		if (layer_api_version < VK_API_VERSION_1_1)

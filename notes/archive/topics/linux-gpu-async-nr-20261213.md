@@ -52,6 +52,12 @@ Measured via `tests/layer/test_gpu_async.py` (headless swapchain with realistic 
   - **10,836 game presents** (`delivered=10,836`, `undelivered=0`, 0 fallbacks, 0 errors), **`[nr_layer] gpu-async ready: 1280x720 flow=1 cadence=1`**.
   - Present-thread cost (`nr_layer_timing`, 271 windows): **`request p50 = 0.102 ms`**, **`p95 = 0.240 ms`**.
   - **7,992 neural frames completed asynchronously** (`net p50 = 9.0 ms`, `daemon total p50 = 20.0 ms`, `compose = 0.55 ms`, `1.36` presents per NR update, `~48.9 NR/s` daemon throughput).
+- **Cyberpunk 2077** (64-bit DX12 via VKD3D-Proton, `1920x1080`, `VKD3D_CONFIG=nodxr`, Preset B, `render_scale=0.4`):
+  - Uncovered and fixed two real-world Mesa ANV `00-anv-defaults.conf` interactions in `src/ipc/nr_gpu_bridge.h`:
+    1. `force_vk_vendor=-1` (`0xffffffff`) on Cyberpunk 2077 (and Witcher 3, RDR2, Spider-Man, Silent Hill 2, etc.) -> accept `VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA` / `VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS` alongside `0x8086`.
+    2. `anv_fake_image_compression_control_xe2_plus=false` for `engine_name_match="vkd3d|DXVK"` made compressed `mt[0]` usable in the game (`bits=0x7`) while non-vkd3d `nr_daemon` rejected `mt[0]` (`bits=0x6`, `VK_ERROR_INVALID_EXTERNAL_HANDLE`) -> prefer uncompressed `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (`mt[1]`, heap `>= 512 MiB`) on Linux export.
+  - With both fixes: **9,116 / 9,116 presents** in `mode=async, transport=gpu` (`0` fallbacks, `0` errors), layer **`request p50 = 0.057 ms`** (`p95 = 0.110 ms`) vs **`24.7–42.1 ms`** in sync host sessions (markedly smoother frame pacing).
+  - Under 100% 1080p iGPU saturation in-world, daemon cycle was **`129 ms` p50** (`prep = 65.0 ms` waiting on Cyberpunk's deep 2–3-frame `rcs` render queue + `net = 61.0 ms` sharing Xe2 cores/LPDDR5X + `compose = 1.15 ms`, ~7.8 NR updates/s), causing noticeable NR lag on fast first-person camera turns (next target: launch daemon from most recently completed `cur_buf` slot to eliminate the 65 ms `rcs` wait and widen optical-flow / global camera-pan search beyond `±32 px`).
 
 ---
 

@@ -74,15 +74,27 @@ static inline int nr_gpu_extension_present(const char *name, uint32_t count, con
     return 0;
 }
 
+/* Mesa ANV sets `force_vk_vendor = -1` (0xffffffff) via 00-anv-defaults.conf for many AAA
+ * games (Cyberpunk 2077, Witcher 3, RDR2, Spider-Man, Silent Hill 2, etc.) to work around
+ * XeSS vendor-ID quirks, while keeping VkPhysicalDeviceDriverProperties.driverID and
+ * device/driver UUIDs intact. Accept either Intel vendorID or an Intel driverID. */
+static inline int nr_gpu_is_intel(uint32_t vendor_id, VkDriverId driver_id)
+{
+    return vendor_id == 0x8086u
+        || driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
+        || driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+}
+
 /* The caller uses patch.info for creation only when this returns 1, and frees
  * patch after vkCreateDevice returns. A patched creation may be retried with the
  * untouched original on failure. Existing disabled BDA features are intentional
  * app choices: do not replace or edit them. */
-static inline int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevice physical,
-                              const VkDeviceCreateInfo *original,
-                              PFN_vkEnumerateDeviceExtensionProperties enumerate,
-                              PFN_vkGetPhysicalDeviceFeatures2 features,
-                              PFN_vkGetPhysicalDeviceProperties properties)
+static inline int nr_gpu_patch_device2(struct nr_gpu_device_patch *patch, VkPhysicalDevice physical,
+                               const VkDeviceCreateInfo *original,
+                               PFN_vkEnumerateDeviceExtensionProperties enumerate,
+                               PFN_vkGetPhysicalDeviceFeatures2 features,
+                               PFN_vkGetPhysicalDeviceProperties properties,
+                               PFN_vkGetPhysicalDeviceProperties2 properties2)
 {
     static const char *required[] = {NR_GPU_MEMORY_EXTENSION,
                                     VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME};
@@ -91,12 +103,30 @@ static inline int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysi
     patch->info = *original;
     const char *opt = getenv("NR_GPU_TRANSPORT");
     if (!opt || strcmp(opt, "1")) { patch->reason = "GPU transport is opt-in"; return 0; }
-    if (!physical || !enumerate || !features || !properties) {
+    if (!physical || !enumerate || !features || (!properties && !properties2)) {
         patch->reason = "physical-device query entry points unavailable"; return 0;
     }
-    VkPhysicalDeviceProperties props;
-    properties(physical, &props);
-    if (props.vendorID != 0x8086u) { patch->reason = "GPU transport requires Intel on both sides"; return 0; }
+    uint32_t vendor_id = 0;
+    VkDriverId driver_id = (VkDriverId)0;
+    if (properties2) {
+        VkPhysicalDeviceDriverProperties drv = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+        };
+        VkPhysicalDeviceProperties2 props2 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &drv
+        };
+        properties2(physical, &props2);
+        vendor_id = props2.properties.vendorID;
+        driver_id = drv.driverID;
+    } else {
+        VkPhysicalDeviceProperties props;
+        properties(physical, &props);
+        vendor_id = props.vendorID;
+    }
+    if (!nr_gpu_is_intel(vendor_id, driver_id)) {
+        patch->reason = "GPU transport requires Intel on both sides"; return 0;
+    }
     if (original->enabledExtensionCount && !original->ppEnabledExtensionNames) {
         patch->reason = "invalid app extension array"; return 0;
     }
@@ -174,6 +204,15 @@ static inline int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysi
     patch->enabled = 1;
     patch->reason = NULL;
     return 1;
+}
+
+static inline int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevice physical,
+                              const VkDeviceCreateInfo *original,
+                              PFN_vkEnumerateDeviceExtensionProperties enumerate,
+                              PFN_vkGetPhysicalDeviceFeatures2 features,
+                              PFN_vkGetPhysicalDeviceProperties properties)
+{
+    return nr_gpu_patch_device2(patch, physical, original, enumerate, features, properties, NULL);
 }
 
 static inline void nr_gpu_patch_free(struct nr_gpu_device_patch *patch)
@@ -270,10 +309,19 @@ static inline VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice devi
         b->reason = "GPU bridge query entry points unavailable";
         return b->error = VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+    VkPhysicalDeviceDriverProperties drv = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES
+    };
+    VkPhysicalDeviceIDProperties id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+        .pNext = &drv
+    };
+    VkPhysicalDeviceProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &id
+    };
     properties(physical, &props);
-    if (props.properties.vendorID != 0x8086u) {
+    if (!nr_gpu_is_intel(props.properties.vendorID, drv.driverID)) {
         b->reason = "GPU bridge requires Intel"; return b->error = VK_ERROR_FEATURE_NOT_PRESENT;
     }
     memcpy(b->device_uuid, id.deviceUUID, VK_UUID_SIZE);
@@ -417,11 +465,35 @@ static inline VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBu
     VkMemoryRequirements req;
     b->GetBufferMemoryRequirements(b->device, *buffer, &req);
     uint32_t type = UINT32_MAX;
+#ifndef _WIN32
+    /* On Mesa ANV (Xe2), 00-anv-defaults.conf disables fake image compression control for
+     * vkd3d/DXVK, making compressed DEVICE_LOCAL-only mt[0] usable in the game while non-vkd3d
+     * importers (nr_daemon) reject mt[0] in mr.memoryTypeBits. Prefer uncompressed
+     * DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (non-cached, large heap) when available so
+     * exporter and importer always agree on memoryTypeBits. */
     for (uint32_t i = 0; i < b->memory_properties.memoryTypeCount; ++i) {
         VkMemoryPropertyFlags flags = b->memory_properties.memoryTypes[i].propertyFlags;
-        if ((req.memoryTypeBits & (1u << i)) && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-            && !(flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))) {
+        uint32_t heap = b->memory_properties.memoryTypes[i].heapIndex;
+        VkDeviceSize heap_sz = (heap < b->memory_properties.memoryHeapCount)
+            ? b->memory_properties.memoryHeaps[heap].size : 0;
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((req.memoryTypeBits & (1u << i)) && (flags & want) == want
+            && !(flags & (VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+                          | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT
+                          | VK_MEMORY_PROPERTY_PROTECTED_BIT))
+            && heap_sz >= (512ull << 20)) {
             type = i; break;
+        }
+    }
+#endif
+    if (type == UINT32_MAX) {
+        for (uint32_t i = 0; i < b->memory_properties.memoryTypeCount; ++i) {
+            VkMemoryPropertyFlags flags = b->memory_properties.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                && !(flags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT))) {
+                type = i; break;
+            }
         }
     }
     if (type == UINT32_MAX || req.size < b->bytes) return VK_ERROR_FEATURE_NOT_PRESENT;

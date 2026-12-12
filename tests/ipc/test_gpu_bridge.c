@@ -15,6 +15,7 @@ static BOOL test_close_handle(HANDLE handle);
 #define H(type, value) ((type)(uintptr_t)(value))
 static uintptr_t serial = 100;
 static uint32_t vendor = 0x8086, queue_flags = VK_QUEUE_TRANSFER_BIT;
+static VkDriverId driver_id = (VkDriverId)0;
 static int supports_bda = 1, exportable = 1;
 static int sem_exportable = 1, device_uuid_valid = 1, driver_uuid_valid = 1;
 static unsigned sem_null_export, sem_export_attempts;
@@ -87,9 +88,17 @@ static VKAPI_ATTR void VKAPI_CALL m_features(VkPhysicalDevice p, VkPhysicalDevic
 }
 static VKAPI_ATTR void VKAPI_CALL m_props2(VkPhysicalDevice p, VkPhysicalDeviceProperties2 *out)
 {
-    m_props(p, &out->properties); VkPhysicalDeviceIDProperties *id = out->pNext;
-    memset(id->deviceUUID, device_uuid_valid ? 12 : 0, VK_UUID_SIZE);
-    memset(id->driverUUID, driver_uuid_valid ? 34 : 0, VK_UUID_SIZE);
+    m_props(p, &out->properties);
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)out->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+            VkPhysicalDeviceIDProperties *id = (VkPhysicalDeviceIDProperties *)s;
+            memset(id->deviceUUID, device_uuid_valid ? 12 : 0, VK_UUID_SIZE);
+            memset(id->driverUUID, driver_uuid_valid ? 34 : 0, VK_UUID_SIZE);
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
+            VkPhysicalDeviceDriverProperties *drv = (VkPhysicalDeviceDriverProperties *)s;
+            drv->driverID = driver_id;
+        }
+    }
 }
 static VKAPI_ATTR void VKAPI_CALL m_buffer_props(VkPhysicalDevice p, const VkPhysicalDeviceExternalBufferInfo *info,
                                                 VkExternalBufferProperties *out)
@@ -303,9 +312,13 @@ static void patch_checks(void)
     CHECK(strstr(patch.reason, "disabled"));
     supports_bda = 0; app.pNext = NULL;
     CHECK(!nr_gpu_patch_device(&patch, H(VkPhysicalDevice, 1), &app, m_enum, m_features, m_props));
-    supports_bda = 1; vendor = 0x10de;
-    CHECK(!nr_gpu_patch_device(&patch, H(VkPhysicalDevice, 1), &app, m_enum, m_features, m_props));
-    vendor = 0x8086;
+    supports_bda = 1; vendor = 0x10de; driver_id = (VkDriverId)0;
+    CHECK(!nr_gpu_patch_device2(&patch, H(VkPhysicalDevice, 1), &app, m_enum, m_features, m_props, m_props2));
+    /* Mesa ANV force_vk_vendor=-1 spoofs vendorID to 0xffffffff while keeping Intel driverID. */
+    vendor = 0xffffffffu; driver_id = VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+    CHECK(nr_gpu_patch_device2(&patch, H(VkPhysicalDevice, 1), &app, m_enum, m_features, m_props, m_props2));
+    nr_gpu_patch_free(&patch);
+    vendor = 0x8086; driver_id = (VkDriverId)0;
     const char *already[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
         VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME};
     app.enabledExtensionCount = 4; app.ppEnabledExtensionNames = already;
