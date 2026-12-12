@@ -27,18 +27,18 @@ Current status, metrics, traps, and open work live in `STATE.md`. User docs live
 - **Performance & verification:** The fused graph is arithmetic-bound, not memory-bound. Because the graph is chaotic (~100 E4M3 publishes), judge numeric changes on composed images and controls, not elementwise diffs.
 - **Critical build flags:**
   - `nr_image.c` requires `-ffp-contract=off -fno-fast-math -fno-trapping-math -fno-math-errno` (gcc) and `/fp:precise` + `NR_F16C` + OpenMP (MSVC); CPU floor must stay fixed (`-march=x86-64-v3`, never `-march=native`).
-  - `menu.comp` (`menu.spv`, `menu_rgb10a2.spv`) MUST compile at `--target-env vulkan1.0` so Vulkan 1.0–1.2 games stay valid.
+  - `menu.comp` (`menu.spv`, `menu_rgb10a2.spv`) and `layer_async.comp` (`layer_async.spv`) MUST compile at `--target-env vulkan1.0` so Vulkan 1.0–1.2 games stay valid.
   - Never delete `work/mlx-dlss` or `work/mlxw` during clean builds — clean only `work/cmake*`.
 
 ## Settled Dead-Ends (Measured & Rejected — Do Not Re-Propose)
 
 Before proposing an optimization or backend change, check `notes/INDEX.md` and `notes/archive/improve/`. These ideas are already measured and closed:
 
-- **OpenCL backend:** Slower than Vulkan on the same DPAS shape (3533 vs 3828 GFLOP/s) and adds a second backend (`notes/archive/phases/phase33-opencl-measured.md`).
+- **Scalar-load OpenCL (128-GRF):** Slower than Vulkan on the same DPAS shape (`notes/archive/phases/phase33-opencl-measured.md`). *(Superseded for Xe2 by the opt-in 2D-Block-IO + SG16 DPAS OpenCL backend `XMX_OPENCL=1`, `notes/archive/topics/opencl-xe2-2d-block-dpas-20261213.md`.)*
 - **Intel NPU:** Lower peak than the Xe2 iGPU (48 vs 67 TOPS), shares the same memory pool, and adds another runtime (`notes/archive/phases/phase14-npu-and-rounding.md`).
 - **INT8 / integer weights:** Cooperative matrix `sint8×sint8→sint32` forces integer activations and zeroes 21.5% of `l1` values (`notes/archive/phases/phase23-integer-weights.md`); bottleneck-only INT8 saves only ~5% graph time at ~10% visual loss (`notes/archive/improve/improve-int8-bottleneck.md`).
 - **FP16 accumulate (`-DACC16`):** ~1% in a full frame (in-frame kernels do not spill) and no closer to NVIDIA's output (`notes/archive/phases/phase4-accumulation-choice.md`, `notes/archive/phases/phase38-there-was-no-bug.md`, `notes/archive/phases/phase75-inside-the-network.md`). Keep FP32 accumulate.
-- **Large GRF (256 registers) & register tiling:** Slower with these kernels even with a custom Mesa Xe2 patch (`notes/archive/phases/phase26-the-register-ceiling.md`, `notes/archive/improve/improve-large-grf.md`).
+- **Large GRF (256 registers) on Vulkan/Mesa coopmat:** Slower with Vulkan cooperative-matrix kernels even with a custom Mesa Xe2 patch (`notes/archive/phases/phase26-the-register-ceiling.md`, `notes/archive/improve/improve-large-grf.md`). *(Under Intel NEO OpenCL 2D-Block-IO + DPAS, `XMX_OPENCL=1` uses per-kernel `256-GRF` / `auto-large-GRF`.)*
 - **Operand staging, storage width, SLM bank padding, E-core offloading:** All measured and rejected — bank padding was 1.11× (not 32×), E-cores were −7% (`notes/archive/phases/phase22-staging-and-storage.md`, `notes/archive/phases/phase45-frame-profile.md`, `notes/archive/phases/phase46-cpu-share.md`, `notes/archive/improve/improve-shared-memory.md`).
 - **E4M3 activation reads / half-skip / half FMA / half E4M3 on Mesa:** Gain nothing or regress (Mesa half FMA rounds twice; keep float32 E4M3 magic-constant rounding in `publish.glsl`).
 - **Optical flow:** Does not help live-mode temporal history (`notes/archive/phases/phase54-flicker-fix.md`).
@@ -46,7 +46,7 @@ Before proposing an optimization or backend change, check `notes/INDEX.md` and `
 
 ## Repository Layout
 
-- `src/engine/` — Vulkan XMX compute runtime (`libxmx.c`, `nr_*_c.{c,h}`, Python bindings) & `shaders/` (`*.comp`, `*.glsl`)
+- `src/engine/` — Vulkan XMX compute runtime (`libxmx.c`, `nr_*_c.{c,h}`, opt-in Linux Xe2 OpenCL backend `nr_opencl_xe2.{c,h}` + `opencl/xe2_kernels.cl`, Python bindings) & `shaders/` (`*.comp`, `*.glsl`)
 - `src/ipc/` — Wire protocol, Unix socket / Win32 pipe, and cross-process GPU shared transport
 - `src/daemon/` — Native C daemon (`nr_daemon.c`, `nr_daemon_core.c`) + Python fallback (`nr_daemon.py`), knobs & paths
 - `src/layer/` — Vulkan implicit layer (`nr_layer.c`), `vulkan-1.dll` proxy, and manifest generator
@@ -57,7 +57,7 @@ Before proposing an optimization or backend change, check `notes/INDEX.md` and `
 - `tests/` — Test runner (`run_tests.py`), repo checkers (`checks/`), and domain test suites mirroring `src/`
 - `packaging/` — Platform launchers & installers (`linux/`, `windows/`) and release assembly (`release/`)
 - `tools/` — Developer microbenchmarks (`bench/`), hardware probes (`probe/`), and RE tools (`re/`)
-- `cmake/` — CMake helpers (`helpers.cmake`, `shaders.cmake`, `msvc_exports.cmake`)
+- `cmake/` — CMake helpers (`helpers.cmake`, `shaders.cmake`, `msvc_exports.cmake`, `embed_text.cmake`)
 - `docs/` — User & developer guides (`archive/` holds historical bring-up logs)
 - `notes/` — Research index (`INDEX.md`), `MODEL-SPEC.txt`, `measurements/`, `reference/`, `archive/`
 

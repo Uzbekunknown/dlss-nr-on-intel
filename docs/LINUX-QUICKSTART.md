@@ -76,6 +76,24 @@ NR's network runs every frame, so its time sets the frame rate. On the Arc 140V 
 The release starts at render scale 0.4. A lower scale is faster and draws a different picture,
 not only a coarser one; a smaller game window is the other lever.
 
+### Optional performance modes (Xe2 / Linux)
+
+Two opt-in environment variables can be placed in front of `nr-run` (or written into
+`work/nr-linux.env`):
+
+- **`XMX_OPENCL=1`** (Intel Xe2 with Intel NEO OpenCL runtime): runs the neural network through
+  OpenCL 2D-Block-IO + XMX DPAS with zero-copy DMA-BUF sharing and bit-exact output (`1.5–1.9x`
+  faster network inference; automatically falls back to Vulkan if unavailable).
+- **`NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute`**: decouples neural inference from the game's
+  `vkQueuePresentKHR` so the game runs near native frame rate while the daemon refreshes the NR
+  residual asynchronously on the compute queue (`~0.1 ms` present-thread overhead).
+
+Combined example in Steam Launch Options:
+
+```
+XMX_OPENCL=1 NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute "/path/to/nr-run" %command%
+```
+
 ## When something is wrong
 
 - **The game runs, the picture never changes:** read `work/nr_daemon.log`. No frame lines there

@@ -24,6 +24,7 @@
 #endif
 #endif
 #include <vulkan/vulkan.h>
+#include "nr_opencl_xe2.h"
 
 /* A lost device is recorded as well as described: it is the one failure after which nothing
  * on this device can succeed again, so a caller has to be able to tell it from the rest
@@ -108,6 +109,11 @@ static struct {
 	PFN_vkGetPipelineExecutableInternalRepresentationsKHR stats_ir;
 	const char *ir_dir;       /* XMX_PIPELINE_IR: a folder for the compiled code, with the stats */
 	struct buf stage;
+	int cl_active;
+	int rec_cl;
+#ifndef _WIN32
+	PFN_vkGetMemoryFdKHR get_mem_fd;
+#endif
 } g;
 
 #define MAX_SPECIALIZED 512
@@ -123,7 +129,8 @@ static unsigned specialized_count;
 static struct { VkPipeline pipeline; char *path; } image_pipelines[MAX_IMAGE_PIPELINES];
 
 #define MAX_GRAPHS 128
-static struct { VkCommandBuffer commands; int passes; unsigned stamps; unsigned char *kinds; }
+static struct { VkCommandBuffer commands; int passes; unsigned stamps; unsigned char *kinds;
+		int cl_id_plus1; }
 	graphs[MAX_GRAPHS];
 
 /* A pass's kind is `family * 32 + subkind`, so a unary or row pass is attributed to the
@@ -147,8 +154,81 @@ static unsigned prof_each_n;
 struct rbuf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress addr;
 		 VkDeviceSize size; int live, mapped;
 		 int e4m3;   /* E4M3 bytes, a GEMM's B only (xmx_buf_mark_e4m3) */
-		 int by_column;   /* N x K, a GEMM's B only (xmx_buf_mark_by_column) */ };
+		 int by_column;   /* N x K, a GEMM's B only (xmx_buf_mark_by_column) */
+		 int cl_buf_plus1;   /* 0 = none, id+1 = OpenCL buffer id */
+		 int cl_exportable;  /* 1 = Vulkan memory exported via OPAQUE_FD */
+		 int cl_shadow;      /* 1 = OpenCL shadow synced to mapped HOST_CACHED p */
+		 int cl_vnni_ready;  /* 1 = E4M3 bytes repacked to Pre-VNNI */ };
 static struct rbuf rbufs[MAX_RBUF];
+
+static void cl_sync_shadows(void)
+{
+	for (int i = 0; i < MAX_RBUF; i++) {
+		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].mapped && rbufs[i].cl_buf_plus1 > 0)
+			nr_cl_buf_download(rbufs[i].cl_buf_plus1 - 1, rbufs[i].p, 0, (uint64_t)rbufs[i].size);
+	}
+}
+
+static int cl_buf_of(int id)
+{
+	if (id < 0) return -1;
+	if (id >= MAX_RBUF || !rbufs[id].live) return -1;
+	if (rbufs[id].cl_buf_plus1 > 0) return rbufs[id].cl_buf_plus1 - 1;
+#ifndef _WIN32
+	if (rbufs[id].cl_exportable && g.get_mem_fd) {
+		VkMemoryGetFdInfoKHR gfi = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+			.memory = rbufs[id].m,
+			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		};
+		int fd = -1;
+		if (g.get_mem_fd(g.dev, &gfi, &fd) != VK_SUCCESS || fd < 0) return -1;
+		int cid = nr_cl_buf_import_fd(fd, (uint64_t)rbufs[id].size);
+		close(fd);
+		if (cid < 0) return -1;
+		rbufs[id].cl_buf_plus1 = cid + 1;
+		return cid;
+	}
+	/* Non-exportable HOST_CACHED readback buffer (kind == 1): keep CPU-cached in Vulkan
+	 * and use a dedicated OpenCL shadow synced into rb->p after OpenCL execution. */
+	if (g.cl_active && rbufs[id].mapped) {
+		int cid = nr_cl_buf_create((uint64_t)rbufs[id].size);
+		if (cid < 0) return -1;
+		rbufs[id].cl_buf_plus1 = cid + 1;
+		rbufs[id].cl_shadow = 1;
+		return cid;
+	}
+#endif
+	return -1;
+}
+
+static int cl_weight_of(int id, unsigned K, unsigned N, int *is_e4m3)
+{
+	int cid = cl_buf_of(id);
+	if (cid < 0) return -1;
+	*is_e4m3 = rbufs[id].e4m3;
+	if (rbufs[id].e4m3 && !rbufs[id].cl_vnni_ready) {
+		if (nr_cl_repack_e4m3_to_vnni(cid, K, N) != 0) return -1;
+		rbufs[id].cl_vnni_ready = 1;
+	}
+	return cid;
+}
+
+static int ensure_cl_rec(void)
+{
+	if (g.rec_cl == 1) return 0;
+	if (g.rec_cl == 0) FAIL("cannot mix OpenCL and Vulkan ops in one recording", 0);
+	g.rec_cl = 1;
+	return nr_cl_rec_begin();
+}
+
+static int ensure_vk_rec(void)
+{
+	if (g.rec_cl == 0) return 0;
+	if (g.rec_cl == 1) FAIL("cannot mix Vulkan and OpenCL ops in one recording", 0);
+	g.rec_cl = 0;
+	return 0;
+}
 
 struct push {
 	uint64_t a, b, c, d;
@@ -1711,6 +1791,20 @@ int xmx_res_init(const char *gemm_spv, const char *unary_spv, const char *row_sp
 	if ((r = vkCreateFence(g.dev, &fi, NULL, &g.rfence))) FAIL("resident fence", r);
 	if ((r = vkCreateFence(g.dev, &fi, NULL, &g.tfence))) FAIL("transfer fence", r);
 	g.unmapped = want_unmapped();
+#ifndef _WIN32
+	if (unary_spv && !strstr(unary_spv, "half_probe") && g.external && nr_cl_init() > 0) {
+		g.get_mem_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(g.dev, "vkGetMemoryFdKHR");
+		if (g.get_mem_fd) {
+			g.cl_active = 1;
+			g.weights_by_column = 0;
+			g.fused_by_column = 0;
+			g.e4m3_weights = 1;
+			g.staged_window_packed = 1;
+			g.ffn_in_regs = 1;
+			g.ffn_direct_epi = 1;
+		}
+	}
+#endif
 	g.rready = 1;
 	return 0;
 }
@@ -1730,10 +1824,30 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 		if (!rbufs[i].live) { id = i; break; }
 	if (id < 0) FAIL("out of buffer slots", 0);
 	struct rbuf *rb = &rbufs[id];
+	*rb = (struct rbuf){ 0 };
+	if (g.cl_active && kind == 0) {
+		uint64_t sz = bytes ? bytes : 64ull;
+		int cid = nr_cl_buf_create(sz);
+		if (cid < 0) FAIL(nr_cl_error(), -1);
+		rb->cl_buf_plus1 = cid + 1;
+		rb->size = sz;
+		rb->live = 1;
+		return id;
+	}
 	VkBufferCreateInfo bi = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes ? bytes : 4,
 				  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 					   | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 					   | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+#ifndef _WIN32
+	VkExternalMemoryBufferCreateInfo emb = {
+		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	/* Export DEVICE (kind==3) and HOST_WRITE (kind==2) buffers for zero-copy DMA-BUF
+	 * import; keep HOST_READ (kind==1) non-exportable so Intel ANV preserves HOST_CACHED. */
+	int want_export = g.cl_active && g.external && g.get_mem_fd != NULL && kind != 1;
+	if (want_export) bi.pNext = &emb;
+#endif
 	VkResult r = vkCreateBuffer(g.dev, &bi, NULL, &rb->b);
 	if (r) FAIL("vkCreateBuffer (resident)", r);
 	VkMemoryRequirements mr;
@@ -1748,6 +1862,18 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 	if (mt == UINT32_MAX) goto failed_kind;
 	VkMemoryAllocateFlagsInfo fl = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
 					 .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+#ifndef _WIN32
+	VkExportMemoryAllocateInfo exp_ai = {
+		.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+	};
+	VkMemoryDedicatedAllocateInfo ded_ai = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+		.pNext = &exp_ai,
+		.buffer = rb->b,
+	};
+	if (want_export) fl.pNext = &ded_ai;
+#endif
 	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
 				    .allocationSize = mr.size, .memoryTypeIndex = mt };
 	failure = "vkAllocateMemory (resident)";
@@ -1759,6 +1885,9 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 		if ((r = vkMapMemory(g.dev, rb->m, 0, VK_WHOLE_SIZE, 0, &rb->p))) goto failed_kind;
 	}
 	rb->mapped = !unmapped;
+#ifndef _WIN32
+	if (want_export) rb->cl_exportable = 1;
+#endif
 	VkBufferDeviceAddressInfo ai2 = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = rb->b };
 	rb->addr = vkGetBufferDeviceAddress(g.dev, &ai2);
 	rb->size = bi.size;
@@ -1871,6 +2000,16 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live) FAIL("buffer is not live", 0);
 	if (offset + bytes > rbufs[id].size) FAIL("transfer runs past the buffer", 0);
 	if (!bytes) return 0;
+	if (!rbufs[id].b && rbufs[id].cl_buf_plus1 > 0) {
+		int cid = rbufs[id].cl_buf_plus1 - 1;
+		if (to_device) {
+			rbufs[id].cl_vnni_ready = 0;
+			if (nr_cl_buf_upload(cid, src, offset, bytes) != 0) FAIL(nr_cl_error(), -1);
+		} else {
+			if (nr_cl_buf_download(cid, dst, offset, bytes) != 0) FAIL(nr_cl_error(), -1);
+		}
+		return 0;
+	}
 	if (rbufs[id].mapped) {
 		unsigned char *p = (unsigned char *)rbufs[id].p + offset;
 		if (to_device) memcpy(p, src, (size_t)bytes);
@@ -1898,6 +2037,12 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 int xmx_buf_zero(int id)
 {
 	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live) FAIL("buffer is not live", 0);
+	if (!rbufs[id].b && rbufs[id].cl_buf_plus1 > 0) {
+		rbufs[id].cl_vnni_ready = 0;
+		if (nr_cl_buf_zero(rbufs[id].cl_buf_plus1 - 1, rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		return 0;
+	}
 	if (rbufs[id].mapped) {
 		memset(rbufs[id].p, 0, (size_t)rbufs[id].size);
 		return 0;
@@ -1957,9 +2102,10 @@ int xmx_buf_destroy(int id)
 	if (g.external_pending || g.resident_pending || g.transfer_pending)
 		FAIL("GPU submission still pending; buffer retained", -1);
 	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live) return 0;
-	if (rbufs[id].mapped) vkUnmapMemory(g.dev, rbufs[id].m);
-	vkDestroyBuffer(g.dev, rbufs[id].b, NULL);
-	vkFreeMemory(g.dev, rbufs[id].m, NULL);
+	if (rbufs[id].cl_buf_plus1 > 0) nr_cl_buf_destroy(rbufs[id].cl_buf_plus1 - 1);
+	if (rbufs[id].mapped && rbufs[id].m) vkUnmapMemory(g.dev, rbufs[id].m);
+	if (rbufs[id].b) vkDestroyBuffer(g.dev, rbufs[id].b, NULL);
+	if (rbufs[id].m) vkFreeMemory(g.dev, rbufs[id].m, NULL);
 	rbufs[id] = (struct rbuf){ 0 };
 	return 0;
 }
@@ -2014,6 +2160,7 @@ int xmx_begin(void)
 	VkResult r = vkBeginCommandBuffer(g.rcb, &bi);
 	if (r) FAIL("begin resident recording", r);
 	g.recording = 1;
+	g.rec_cl = g.cl_active ? -1 : 0;
 	g.recorded = 0;
 	g.syncing = 1;
 	g.prof_n = 0;
@@ -2031,6 +2178,8 @@ int xmx_abort(void)
 	/* Parts cut for one submission (`xmx_batch_cut`) and never submitted go with the recording. */
 	batch_clear();
 	if (!g.recording) return 0;
+	if (g.rec_cl == 1) nr_cl_rec_abort();
+	g.rec_cl = 0;
 	VkResult r = vkResetCommandBuffer(g.rcb, 0);
 	if (r) FAIL("abort resident recording", r);
 	g.recording = 0;
@@ -2080,6 +2229,7 @@ int xmx_rec_image_pipeline(int id, const void *push, unsigned bytes,
 			   unsigned gx, unsigned gy, unsigned gz)
 {
 	if (!g.recording) FAIL("image pass is not recording", 0);
+	if (ensure_vk_rec()) return -1;
 	if (id < 0 || id >= MAX_IMAGE_PIPELINES || !image_pipelines[id].pipeline)
 		FAIL("image pipeline is not live", 0);
 	if (!push || !bytes || bytes > sizeof(struct push) || (bytes & 3) || !gx || !gy || !gz)
@@ -2104,8 +2254,21 @@ int xmx_rec_copy(int source, int target, unsigned long long bytes,
 		 unsigned long long source_offset, unsigned long long target_offset)
 {
 	if (!g.recording) FAIL("not recording", 0);
-	if (!addr_any(source) || !addr_any(target)) FAIL("copy buffer is not live", 0);
+	if (source < 0 || source >= MAX_RBUF || !rbufs[source].live ||
+	    target < 0 || target >= MAX_RBUF || !rbufs[target].live)
+		FAIL("copy buffer is not live", 0);
 	struct rbuf *a = &rbufs[source], *b = &rbufs[target];
+	if (g.cl_active && (g.rec_cl == 1 || !a->b || !b->b)) {
+		if (ensure_cl_rec()) return -1;
+		int cs = cl_buf_of(source), ct = cl_buf_of(target);
+		if (cs < 0 || ct < 0) FAIL("OpenCL copy buffer unavailable", -1);
+		if (nr_cl_rec_copy(cs, ct, source_offset, target_offset, bytes) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
+	if (ensure_vk_rec()) return -1;
+	if (!addr_any(source) || !addr_any(target)) FAIL("copy buffer is not live", 0);
 	if (!bytes || ((bytes | source_offset | target_offset) & 3) ||
 	    source_offset > a->size || bytes > a->size - source_offset ||
 	    target_offset > b->size || bytes > b->size - target_offset)
@@ -2343,6 +2506,18 @@ int xmx_rec_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K, unsign
 		 unsigned lda, unsigned ldb, unsigned ldc,
 		 unsigned oa, unsigned ob, unsigned oc)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int e4 = 0;
+		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
+		if (ca < 0 || cb < 0 || cc < 0) FAIL("OpenCL GEMM buffer unavailable", -1);
+		if (nr_cl_rec_gemm(ca, cb, cc, e4, M, N, K, batch, sa, sb, sc, bt,
+				   lda, ldb, ldc, oa, ob, oc) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	return record_gemm(a, b, c, M, N, K, batch, sa, sb, sc, bt,
 			   lda, ldb, ldc, oa, ob, oc, -1, -1, NULL, NULL, -1, NULL, -1);
 }
@@ -2356,6 +2531,19 @@ int xmx_rec_gemm_residual(int a, int b, int c, int skip, int cosine,
 			  unsigned M, unsigned N, unsigned K, unsigned flags)
 {
 	if (skip < 0 || cosine < 0) FAIL("invalid residual buffer", 0);
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int e4 = 0;
+		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
+		int csk = cl_buf_of(skip), cco = cl_buf_of(cosine);
+		if (ca < 0 || cb < 0 || cc < 0 || csk < 0 || cco < 0)
+			FAIL("OpenCL residual GEMM buffer unavailable", -1);
+		if (nr_cl_rec_gemm_residual(ca, cb, cc, csk, cco, e4, M, N, K, flags) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	return record_gemm(a, b, c, M, N, K, 1, M * K, K * N, M * N,
 			   flags | 0x20000u, 0, 0, 0, 0, 0, 0, skip, cosine, NULL, NULL, -1, NULL, -1);
 }
@@ -2370,6 +2558,20 @@ int xmx_rec_gemm_window_residual(int a, int b, int c, int skip, int cosine,
 {
 	if (skip < 0 || cosine < 0 || !height || !width || !across)
 		FAIL("invalid window residual", 0);
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int e4 = 0;
+		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
+		int csk = cl_buf_of(skip), cco = cl_buf_of(cosine);
+		if (ca < 0 || cb < 0 || cc < 0 || csk < 0 || cco < 0)
+			FAIL("OpenCL window residual GEMM buffer unavailable", -1);
+		if (nr_cl_rec_gemm_window_residual(ca, cb, cc, csk, cco, e4, M, N, K, flags,
+						   height, width, across, pad) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	uint32_t window[] = { height, width, across, pad };
 	return record_gemm(a, b, c, M, N, K, 1, M * K, K * N, M * N,
 			   flags | 0xa0000u, 0, 0, 0, 0, 0, 0, skip, cosine, window, NULL, -1, NULL, -1);
@@ -2414,6 +2616,19 @@ static int record_gemm_qkv(int a, int weight, int q, int k, int v, int scale,
 int xmx_rec_gemm_qkv(int a, int weight, int q, int k, int v, int scale,
 		     unsigned M, unsigned channels, unsigned heads, unsigned tokens, unsigned vit)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int e4 = 0;
+		int ca = cl_buf_of(a), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
+		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cs = cl_buf_of(scale);
+		if (ca < 0 || cw < 0 || cq < 0 || ck < 0 || cv < 0 || cs < 0)
+			FAIL("OpenCL QKV buffer unavailable", -1);
+		if (nr_cl_rec_gemm_qkv(ca, cw, cq, ck, cv, cs, e4, M, channels, heads, tokens, vit) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	return record_gemm_qkv(a, weight, q, k, v, scale, M, channels, heads, tokens, NULL,
 			       vit ? 0x2000u : 0u);
 }
@@ -2429,6 +2644,20 @@ int xmx_rec_gemm_qkv_window(int image, int weight, int q, int k, int v, int scal
 {
 	if (!width || !height || !across || tokens != 64u || image_mode > 3u)
 		FAIL("invalid window-gathered QKV projection", 0);
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int e4 = 0;
+		int ci = cl_buf_of(image), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
+		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cs = cl_buf_of(scale);
+		if (ci < 0 || cw < 0 || cq < 0 || ck < 0 || cv < 0 || cs < 0)
+			FAIL("OpenCL window QKV buffer unavailable", -1);
+		if (nr_cl_rec_gemm_qkv_window(ci, cw, cq, ck, cv, cs, e4, M, channels, heads,
+					      width, height, across, pad, image_mode) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	uint32_t window_a[] = { width, height, across, pad };
 	return record_gemm_qkv(image, weight, q, k, v, scale, M, channels, heads, tokens,
 			       window_a, 0x400000u | ((image_mode & 1u) ? 0x8000u : 0u)
@@ -2440,6 +2669,15 @@ int xmx_rec_gemm_qkv_window(int image, int weight, int q, int k, int v, int scal
 int xmx_rec_gemm_dual(int a, int b, int c, int half_copy, unsigned M, unsigned N, unsigned K)
 {
 	if (half_copy < 0) FAIL("invalid GEMM half copy", 0);
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("not recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int ca = cl_buf_of(a), cb = cl_buf_of(b), cc = cl_buf_of(c), ch = cl_buf_of(half_copy);
+		if (ca < 0 || cb < 0 || cc < 0 || ch < 0) FAIL("OpenCL dual GEMM buffer unavailable", -1);
+		if (nr_cl_rec_gemm_dual(ca, cb, cc, ch, M, N, K) != 0) FAIL(nr_cl_error(), -1);
+		g.recorded += 2;
+		return 0;
+	}
 	return record_gemm(a, b, c, M, N, K, 1, M * K, K * N, M * N,
 			   0x200000u, 0, 0, 0, 0, 0, 0, -1, -1, NULL, NULL, half_copy, NULL, -1);
 }
@@ -2449,6 +2687,17 @@ static int record_unary(unsigned kind, int a, int b, int c, int d, int second,
 			unsigned sa, unsigned sb, unsigned sc, unsigned k)
 {
 	if (!g.recording) FAIL("not recording", 0);
+	if (g.cl_active && g.rec_cl != 0) {
+		if (ensure_cl_rec()) return -1;
+		int ca = cl_buf_of(a), cb = cl_buf_of(b), cc = cl_buf_of(c), cd = cl_buf_of(d);
+		int cs = second >= 0 ? cl_buf_of(second) : -1;
+		if (ca < 0 || cc < 0 || (second >= 0 && cs < 0))
+			FAIL("OpenCL unary buffer unavailable", -1);
+		if (nr_cl_rec_unary(kind, ca, cb, cc, cd, cs, n, channels, p0, batch, sa, sb, sc, k) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	struct push p = { .a = addr_of(a), .b = addr_of(b), .c = addr_of(c), .d = addr_of(d),
 			  .m = n, .n = channels, .flags = kind, .p0 = p0,
 			  .batch = batch, .sa = sa, .sb = sb, .sc = sc, .k = k };
@@ -2544,6 +2793,19 @@ int xmx_window_init(const char *path, unsigned merged)
 int xmx_rec_window_attention(int q, int k, int v, int bias, int out,
 			     unsigned batches, unsigned heads, unsigned merged)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (merged > 1 || !g.recording) FAIL("window attention not ready for recording", 0);
+		if (!batches || !heads || batches % heads) FAIL("invalid attention batch/head count", 0);
+		if (ensure_cl_rec()) return -1;
+		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), co = cl_buf_of(out);
+		int cb = bias >= 0 ? cl_buf_of(bias) : -1;
+		if (cq < 0 || ck < 0 || cv < 0 || co < 0 || (bias >= 0 && cb < 0))
+			FAIL("OpenCL window attention buffer unavailable", -1);
+		if (nr_cl_rec_window_attention(cq, ck, cv, cb, co, batches, heads, merged) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (merged > 1 || !g.recording || !g.rwindow[merged])
 		FAIL("window attention not ready for recording", 0);
 	if (!batches || !heads || batches % heads) FAIL("invalid attention batch/head count", 0);
@@ -2757,6 +3019,21 @@ int xmx_rec_window_block(int image, int qkv, int projection, int target, int bia
 			 int cosine, int scale, int pooled, unsigned windows, unsigned height,
 			 unsigned width, unsigned across, unsigned pad, unsigned flags)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("window block not ready for recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int ci = cl_buf_of(image), cq = cl_buf_of(qkv), cp = cl_buf_of(projection);
+		int ct = cl_buf_of(target), cb = cl_buf_of(bias), cc = cl_buf_of(cosine);
+		int cs = cl_buf_of(scale), cpl = pooled >= 0 ? cl_buf_of(pooled) : -1;
+		if (ci < 0 || cq < 0 || cp < 0 || ct < 0 || cb < 0 || cc < 0 || cs < 0 ||
+		    ((flags & 0x1800000u) && cpl < 0))
+			FAIL("OpenCL window block buffer unavailable", -1);
+		if (nr_cl_rec_window_block(ci, cq, cp, ct, cb, cc, cs, cpl,
+					   windows, height, width, across, pad, flags) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (!g.recording || !g.rblock) FAIL("window block not ready for recording", 0);
 	if (!windows || !height || !width || !across || windows % across)
 		FAIL("invalid window block geometry", 0);
@@ -2826,6 +3103,7 @@ int xmx_window_block_wide_init(const char *path64, const char *path128)
 
 int xmx_window_block_wide_ok(void)
 {
+	if (g.cl_active) return 0;
 	return (g.window_in_regs > 0 && g.rblock_wide[0] && g.rblock_wide[1]) ? 1 : 0;
 }
 
@@ -2884,6 +3162,17 @@ int xmx_global_attention_init(const char *path)
 int xmx_rec_global_attention(int q, int k, int v, int merged, unsigned rows,
 			     unsigned tokens, unsigned heads)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("global attention not ready for recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cm = cl_buf_of(merged);
+		if (cq < 0 || ck < 0 || cv < 0 || cm < 0)
+			FAIL("OpenCL global attention buffer unavailable", -1);
+		if (nr_cl_rec_global_attention(cq, ck, cv, cm, rows, tokens, heads) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (!g.recording || !g.rglobal) FAIL("global attention not ready for recording", 0);
 	if (!rows || rows % 16u || !tokens || tokens > rows || !heads
 	    || (rows + 63u) / 64u != (tokens + 63u) / 64u)
@@ -2903,6 +3192,7 @@ int xmx_rec_global_attention(int q, int k, int v, int merged, unsigned rows,
 int xmx_ffn_init(const char *path)
 {
 	if (!g.rready) FAIL("resident runtime not initialised", 0);
+	if (g.cl_active) { g.ffn_in_regs = 1; g.ffn_direct_epi = 1; return 0; }
 	if (g.rffn) return 0;
 	int explicit_in_regs = g.ffn_in_regs;
 	if (ensure_window_layout_probed(path, explicit_in_regs,
@@ -2922,6 +3212,18 @@ int xmx_ffn_init(const char *path)
 int xmx_rec_ffn(int a, int expand, int projection, int out, int skip, int cosine,
 		unsigned M, unsigned cin, unsigned hidden, unsigned groups, unsigned flags)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int ca = cl_buf_of(a), ce = cl_buf_of(expand), cp = cl_buf_of(projection), co = cl_buf_of(out);
+		int csk = skip >= 0 ? cl_buf_of(skip) : -1, cco = cosine >= 0 ? cl_buf_of(cosine) : -1;
+		if (ca < 0 || ce < 0 || cp < 0 || co < 0 || (skip >= 0 && (csk < 0 || cco < 0)))
+			FAIL("OpenCL fused FFN buffer unavailable", -1);
+		if (nr_cl_rec_ffn(ca, ce, cp, co, csk, cco, M, cin, hidden, groups, flags) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (!g.recording || !g.rffn) FAIL("fused feed-forward not ready for recording", 0);
 	if (!cin || cin % 16u || !hidden || hidden % 32u || !M || M % 16u || !groups)
 		FAIL("fused feed-forward needs channels a multiple of 16, hidden of 32, 16-row blocks", 0);
@@ -2978,6 +3280,18 @@ int xmx_rec_ffn_merge(int source, int skip, int sincos, int expand, int projecti
 		      int cosine, unsigned height, unsigned width, unsigned source_width,
 		      unsigned flags)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int cs = cl_buf_of(source), csk = cl_buf_of(skip), csc = cl_buf_of(sincos);
+		int ce = cl_buf_of(expand), cp = cl_buf_of(projection), co = cl_buf_of(out), cco = cl_buf_of(cosine);
+		if (cs < 0 || csk < 0 || csc < 0 || ce < 0 || cp < 0 || co < 0 || cco < 0)
+			FAIL("OpenCL merged FFN buffer unavailable", -1);
+		if (nr_cl_rec_ffn_merge(cs, csk, csc, ce, cp, co, cco, height, width, source_width, flags) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (!g.recording || !g.rffn) FAIL("fused feed-forward not ready for recording", 0);
 	unsigned M = height * width;
 	if (!M || M % 16u || height % 2u || width % 2u || source_width < width / 2u)
@@ -3016,6 +3330,18 @@ int xmx_rec_ffn_merge(int source, int skip, int sincos, int expand, int projecti
 int xmx_rec_ffn_stem(int features, int adapter, int expand, int projection, int out,
 		     int cosine, unsigned M, unsigned flags)
 {
+	if (g.cl_active && g.rec_cl != 0) {
+		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
+		if (ensure_cl_rec()) return -1;
+		int cf = cl_buf_of(features), cad = cl_buf_of(adapter), ce = cl_buf_of(expand);
+		int cp = cl_buf_of(projection), co = cl_buf_of(out), cco = cl_buf_of(cosine);
+		if (cf < 0 || cad < 0 || ce < 0 || cp < 0 || co < 0 || cco < 0)
+			FAIL("OpenCL stem FFN buffer unavailable", -1);
+		if (nr_cl_rec_ffn_stem(cf, cad, ce, cp, co, cco, M, flags) != 0)
+			FAIL(nr_cl_error(), -1);
+		g.recorded++;
+		return 0;
+	}
 	if (!g.recording || !g.rffn) FAIL("fused feed-forward not ready for recording", 0);
 	if (!M || M % 16u) FAIL("the stem feed-forward needs 16-row blocks", 0);
 	if (flags & ~0x1f00u)
@@ -3051,6 +3377,7 @@ int xmx_rec_history(int history, int motion, int out, unsigned pixels, unsigned 
 		    unsigned height, unsigned width, unsigned absolute)
 {
 	if (!g.recording) FAIL("not recording", 0);
+	if (ensure_vk_rec()) return -1;
 	struct push p = { .a = addr_of(history), .b = addr_of(motion), .c = addr_of(out),
 			  .m = pixels, .n = channels, .k = height, .batch = width,
 			  .flags = absolute };
@@ -3110,6 +3437,15 @@ int xmx_submit(void)
 {
 	if (!g.recording) FAIL("not recording", 0);
 	g.recording = 0;
+	if (g.rec_cl == 1) {
+		g.rec_cl = 0;
+		vkResetCommandBuffer(g.rcb, 0);
+		int passes = 0;
+		if (nr_cl_submit(&passes) < 0) FAIL(nr_cl_error(), -1);
+		cl_sync_shadows();
+		return passes;
+	}
+	g.rec_cl = 0;
 	VkResult r = vkEndCommandBuffer(g.rcb);
 	if (r) FAIL("end resident recording", r);
 	int passes = submit_commands(g.rcb, g.recorded);
@@ -3123,8 +3459,24 @@ int xmx_graph_capture(void)
 {
 	if (!g.recording) FAIL("not recording", 0);
 	int id;
-	for (id = 0; id < MAX_GRAPHS && graphs[id].commands; id++);
+	for (id = 0; id < MAX_GRAPHS && (graphs[id].commands || graphs[id].cl_id_plus1); id++);
 	if (id == MAX_GRAPHS) FAIL("out of graph slots", 0);
+	if (g.rec_cl == 1) {
+		int passes = 0;
+		int cid = nr_cl_graph_capture(&passes);
+		g.recording = 0;
+		g.rec_cl = 0;
+		vkResetCommandBuffer(g.rcb, 0);
+		if (cid < 0) FAIL(nr_cl_error(), -1);
+		graphs[id].commands = VK_NULL_HANDLE;
+		graphs[id].cl_id_plus1 = cid + 1;
+		graphs[id].passes = passes;
+		graphs[id].stamps = 0;
+		free(graphs[id].kinds);
+		graphs[id].kinds = NULL;
+		return id;
+	}
+	g.rec_cl = 0;
 	VkCommandBuffer replacement;
 	VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
 		.commandPool = g.cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -3133,6 +3485,7 @@ int xmx_graph_capture(void)
 	r = vkEndCommandBuffer(g.rcb);
 	if (r) { vkFreeCommandBuffers(g.dev, g.cpool, 1, &replacement); FAIL("end graph recording", r); }
 	graphs[id].commands = g.rcb;
+	graphs[id].cl_id_plus1 = 0;
 	graphs[id].passes = g.recorded;
 	graphs[id].stamps = g.prof_n;
 	free(graphs[id].kinds);
@@ -3150,7 +3503,14 @@ int xmx_graph_capture(void)
 int xmx_graph_run(int id)
 {
 	if (g.recording) FAIL("cannot replay during recording", 0);
-	if (id < 0 || id >= MAX_GRAPHS || !graphs[id].commands) FAIL("graph is not live", 0);
+	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1))
+		FAIL("graph is not live", 0);
+	if (graphs[id].cl_id_plus1 > 0) {
+		int passes = nr_cl_graph_run(graphs[id].cl_id_plus1 - 1);
+		if (passes < 0) FAIL(nr_cl_error(), -1);
+		cl_sync_shadows();
+		return passes;
+	}
 	int passes = submit_commands(graphs[id].commands, graphs[id].passes);
 	if (passes >= 0 && graphs[id].kinds) collect(graphs[id].stamps, graphs[id].kinds);
 	return passes;
@@ -3676,7 +4036,7 @@ int xmx_sem_pass(int fence, unsigned long long wait, unsigned long long signal)
 #define MAX_BATCH 8
 #define BATCH_STAMPS 8
 static struct {
-	VkCommandBuffer cb[MAX_BATCH]; unsigned char owned[MAX_BATCH]; int n, passes;
+	VkCommandBuffer cb[MAX_BATCH]; int cl_id_plus1[MAX_BATCH]; unsigned char owned[MAX_BATCH]; int n, passes;
 	VkCommandBuffer spare[MAX_BATCH]; int spares;
 	VkQueryPool stamps; float period;
 } batch;
@@ -3712,10 +4072,12 @@ int xmx_batch_cut(void)
 		FAIL("end a part of one submission", r);
 	}
 	batch.cb[batch.n] = g.rcb;
+	batch.cl_id_plus1[batch.n] = 0;
 	batch.owned[batch.n++] = 1;
 	batch.passes += g.recorded;
 	g.rcb = next;
 	g.recording = 0;
+	g.rec_cl = 0;
 	return 0;
 }
 
@@ -3723,11 +4085,37 @@ int xmx_batch_cut(void)
 int xmx_batch_graph(int id)
 {
 	if (g.recording) FAIL("cut the recording before a graph joins it", 0);
-	if (id < 0 || id >= MAX_GRAPHS || !graphs[id].commands) FAIL("graph is not live", 0);
+	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1))
+		FAIL("graph is not live", 0);
 	if (batch.n >= MAX_BATCH) FAIL("too many parts for one submission", 0);
 	batch.cb[batch.n] = graphs[id].commands;
+	batch.cl_id_plus1[batch.n] = graphs[id].cl_id_plus1;
 	batch.owned[batch.n++] = 0;
 	batch.passes += graphs[id].passes;
+	return 0;
+}
+
+static int submit_vk_slice(const VkCommandBuffer *cbs, int count,
+			   VkSemaphore wait_sem, int wait_tl, uint64_t wait_val,
+			   VkSemaphore sig_sem, int sig_tl, uint64_t sig_val)
+{
+	VkTimelineSemaphoreSubmitInfo tv = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+		.waitSemaphoreValueCount = wait_sem ? 1 : 0, .pWaitSemaphoreValues = &wait_val,
+		.signalSemaphoreValueCount = sig_sem ? 1 : 0, .pSignalSemaphoreValues = &sig_val };
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.pNext = (wait_tl || sig_tl) ? &tv : NULL,
+		.waitSemaphoreCount = wait_sem ? 1 : 0, .pWaitSemaphores = wait_sem ? &wait_sem : NULL,
+		.pWaitDstStageMask = wait_sem ? &stage : NULL,
+		.commandBufferCount = (uint32_t)count, .pCommandBuffers = count ? cbs : NULL,
+		.signalSemaphoreCount = sig_sem ? 1 : 0, .pSignalSemaphores = sig_sem ? &sig_sem : NULL };
+	VkResult r = vkResetFences(g.dev, 1, &g.rfence);
+	if (r) { batch_clear(); FAIL("reset the fence of one submission", r); }
+	if ((r = vkQueueSubmit(g.q, 1, &si, g.rfence))) { batch_clear(); FAIL("one submission", r); }
+	g.resident_pending = 1;
+	r = vkWaitForFences(g.dev, 1, &g.rfence, VK_TRUE, wait_sem ? 10000000000ull : 60ull * 1000000000ull);
+	if (r) { g.lost = 1; batch.n = batch.passes = 0; FAIL("wait for one submission failed; resources pinned", r); }
+	g.resident_pending = 0;
 	return 0;
 }
 
@@ -3755,25 +4143,57 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 			batch_clear();
 			FAIL("a D3D12 fence takes a value, and nothing else does", 0);
 		}
-	VkTimelineSemaphoreSubmitInfo tv = { .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-		.waitSemaphoreValueCount = semaphores[0] ? 1 : 0, .pWaitSemaphoreValues = &values[0],
-		.signalSemaphoreValueCount = semaphores[1] ? 1 : 0, .pSignalSemaphoreValues = &values[1] };
-	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-	VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-		.pNext = timeline[0] || timeline[1] ? &tv : NULL,
-		.waitSemaphoreCount = semaphores[0] ? 1 : 0, .pWaitSemaphores = semaphores[0] ? &semaphores[0] : NULL,
-		.pWaitDstStageMask = semaphores[0] ? &stage : NULL,
-		.commandBufferCount = (uint32_t)batch.n, .pCommandBuffers = batch.cb,
-		.signalSemaphoreCount = semaphores[1] ? 1 : 0, .pSignalSemaphores = semaphores[1] ? &semaphores[1] : NULL };
-	VkResult r = vkResetFences(g.dev, 1, &g.rfence);
-	if (r) { batch_clear(); FAIL("reset the fence of one submission", r); }
-	if ((r = vkQueueSubmit(g.q, 1, &si, g.rfence))) { batch_clear(); FAIL("one submission", r); }
-	g.resident_pending = 1;
-	/* Behind a client's semaphore it waits as an external acquire did, 10 s; the rest as a graph's
-	 * replay did. After a timeout the parts may still be pending, so none goes back to the spares. */
-	r = vkWaitForFences(g.dev, 1, &g.rfence, VK_TRUE, semaphores[0] ? 10000000000ull : 60ull * 1000000000ull);
-	if (r) { g.lost = 1; batch.n = batch.passes = 0; FAIL("wait for one submission failed; resources pinned", r); }
-	g.resident_pending = 0;
+	int has_cl = 0;
+	for (int i = 0; i < batch.n; i++)
+		if (batch.cl_id_plus1[i] > 0) { has_cl = 1; break; }
+	if (!has_cl) {
+		if (submit_vk_slice(batch.cb, batch.n,
+				    semaphores[0], timeline[0], values[0],
+				    semaphores[1], timeline[1], values[1]))
+			return -1;
+		int passes = batch.passes;
+		batch_clear();
+		return passes;
+	}
+	/* Mixed Vulkan + OpenCL Xe2 batch (e.g. pre -> OpenCL net -> post -> handover):
+	 * flush Vulkan prefix, execute OpenCL graph on CCS zero-copy, submit Vulkan suffix. */
+	int wait_consumed = 0, sig_emitted = 0;
+	int i = 0;
+	while (i < batch.n) {
+		if (batch.cl_id_plus1[i] > 0) {
+			if (semaphores[0] && !wait_consumed) {
+				if (submit_vk_slice(NULL, 0, semaphores[0], timeline[0], values[0],
+						    VK_NULL_HANDLE, 0, 0))
+					return -1;
+				wait_consumed = 1;
+			}
+			if (nr_cl_graph_run(batch.cl_id_plus1[i] - 1) < 0) {
+				batch_clear();
+				FAIL(nr_cl_error(), -1);
+			}
+			cl_sync_shadows();
+			i++;
+		} else {
+			int start = i;
+			while (i < batch.n && !batch.cl_id_plus1[i]) i++;
+			int is_last = (i == batch.n);
+			VkSemaphore ws = (!wait_consumed) ? semaphores[0] : VK_NULL_HANDLE;
+			int wt = (!wait_consumed) ? timeline[0] : 0;
+			uint64_t wv = (!wait_consumed) ? values[0] : 0;
+			VkSemaphore ss = is_last ? semaphores[1] : VK_NULL_HANDLE;
+			int st = is_last ? timeline[1] : 0;
+			uint64_t sv = is_last ? values[1] : 0;
+			if (submit_vk_slice(&batch.cb[start], i - start, ws, wt, wv, ss, st, sv))
+				return -1;
+			if (ws) wait_consumed = 1;
+			if (ss) sig_emitted = 1;
+		}
+	}
+	if (semaphores[1] && !sig_emitted) {
+		if (submit_vk_slice(NULL, 0, VK_NULL_HANDLE, 0, 0,
+				    semaphores[1], timeline[1], values[1]))
+			return -1;
+	}
 	int passes = batch.passes;
 	batch_clear();
 	return passes;
@@ -3811,6 +4231,7 @@ int xmx_rec_external(int a, int b, int release, unsigned long long stamp_offset,
 		     unsigned stamp_bytes)
 {
 	if (!g.recording) FAIL("invalid recorded external ownership", 0);
+	if (ensure_vk_rec()) return -1;
 	return record_external(g.rcb, a, b, release, stamp_offset, stamp, stamp_bytes);
 }
 
@@ -3819,6 +4240,7 @@ int xmx_rec_external(int a, int b, int release, unsigned long long stamp_offset,
 int xmx_rec_timestamp(int slot)
 {
 	if (!g.recording) FAIL("timestamp outside a recording", 0);
+	if (ensure_vk_rec()) return -1;
 	if (slot < 0 || slot >= BATCH_STAMPS) FAIL("timestamp slot out of range", 0);
 	if (!batch.stamps) {
 		VkPhysicalDeviceProperties props;
@@ -3915,6 +4337,7 @@ static int batch_add(VkCommandBuffer cb, int passes)
 {
 	if (batch.n >= MAX_BATCH) { batch_clear(); FAIL("too many parts for one submission", 0); }
 	batch.cb[batch.n] = cb;
+	batch.cl_id_plus1[batch.n] = 0;
 	batch.owned[batch.n++] = 0;
 	batch.passes += passes;
 	return 0;
@@ -3922,8 +4345,16 @@ static int batch_add(VkCommandBuffer cb, int passes)
 
 static int batch_add_graph(int id)
 {
-	if (id < 0 || id >= MAX_GRAPHS || !graphs[id].commands) { batch_clear(); FAIL("a frame's graph is not live", 0); }
-	return batch_add(graphs[id].commands, graphs[id].passes);
+	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1)) {
+		batch_clear();
+		FAIL("a frame's graph is not live", 0);
+	}
+	if (batch.n >= MAX_BATCH) { batch_clear(); FAIL("too many parts for one submission", 0); }
+	batch.cb[batch.n] = graphs[id].commands;
+	batch.cl_id_plus1[batch.n] = graphs[id].cl_id_plus1;
+	batch.owned[batch.n++] = 0;
+	batch.passes += graphs[id].passes;
+	return 0;
 }
 
 static int frame_handover(int release, const struct xmx_frame_args *f)
@@ -4315,9 +4746,15 @@ int xmx_serve(struct xmx_serve_args *s)
 int xmx_graph_destroy(int id)
 {
 	if (g.resident_pending) FAIL("resident submit still pending; graph retained", -1);
-	if (id < 0 || id >= MAX_GRAPHS || !graphs[id].commands) return 0;
-	vkFreeCommandBuffers(g.dev, g.cpool, 1, &graphs[id].commands);
-	graphs[id].commands = VK_NULL_HANDLE;
+	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1)) return 0;
+	if (graphs[id].cl_id_plus1 > 0) {
+		nr_cl_graph_destroy(graphs[id].cl_id_plus1 - 1);
+		graphs[id].cl_id_plus1 = 0;
+	}
+	if (graphs[id].commands) {
+		vkFreeCommandBuffers(g.dev, g.cpool, 1, &graphs[id].commands);
+		graphs[id].commands = VK_NULL_HANDLE;
+	}
 	free(graphs[id].kinds);
 	graphs[id].kinds = NULL;
 	graphs[id].stamps = 0;

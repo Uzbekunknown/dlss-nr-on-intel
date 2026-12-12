@@ -1,11 +1,30 @@
 # Core Vulkan cooperative-matrix GPU inference engine (`libxmx` + C runtime library).
 
-add_library(xmx SHARED libxmx.c)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(NR_OPENCL_XE2_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_src.h")
+  add_custom_command(
+    OUTPUT "${NR_OPENCL_XE2_SRC_H}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-DIN=${CMAKE_CURRENT_SOURCE_DIR}/opencl/xe2_kernels.cl"
+      "-DOUT=${NR_OPENCL_XE2_SRC_H}"
+      "-DSYM=NR_OPENCL_XE2_SRC"
+      -P "${PROJECT_SOURCE_DIR}/cmake/embed_text.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/opencl/xe2_kernels.cl"
+            "${PROJECT_SOURCE_DIR}/cmake/embed_text.cmake"
+    COMMENT "Embedding opencl/xe2_kernels.cl")
+  add_library(xmx SHARED libxmx.c nr_opencl_xe2.c "${NR_OPENCL_XE2_SRC_H}")
+  target_include_directories(xmx PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+else()
+  add_library(xmx SHARED libxmx.c)
+endif()
 target_link_libraries(xmx PRIVATE nr_vulkan)
 if(MSVC)
   set_target_properties(xmx PROPERTIES C_STANDARD 11)   # _Static_assert
 else()
   target_compile_options(xmx PRIVATE -O2)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(xmx PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 endif()
 nr_python_library(xmx SOURCE src/engine/libxmx.c PREFIX xmx_)
 

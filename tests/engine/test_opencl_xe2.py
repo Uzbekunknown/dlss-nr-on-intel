@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""OpenCL Xe2 backend verification (`XMX_OPENCL=1`).
+
+Exercises the opt-in Intel Xe2 OpenCL 3.0 backend (`nr_opencl_xe2.{h,c}` +
+`opencl/xe2_kernels.cl`) integrated into `libxmx`:
+  - skips cleanly (exit 77) on non-Linux systems or GPUs without `libOpenCL.so.1`
+    and `cl_intel_subgroup_2d_block_io` + `cl_intel_subgroup_matrix_multiply_accumulate`
+    + `cl_khr_external_memory`;
+  - verifies exact bit-for-bit head parity (`max_err == 0.0`) between default Vulkan
+    and `XMX_OPENCL=1` on Preset B (`320x320` and `512x288`) via `work/test_net_c`;
+  - verifies end-to-end zero-copy Vulkan DMA-BUF <-> OpenCL execution inside live
+    `work/nr_daemon` + `work/libnr_layer.so` under `NR_LAYER_GPU_ASYNC=1` +
+    `XMX_OPENCL=1` + `XMX_QUEUE_FAMILY=compute` with Khronos Validation + Sync
+    Validation enabled when installed.
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+TEST_NET_C = ROOT / "work" / "test_net_c"
+DAEMON = ROOT / "work" / "nr_daemon"
+PRESENT = ROOT / "work" / "test_present"
+LAYER = ROOT / "work" / "layer-check"
+WEIGHTS_B = ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors"
+
+VALIDATION_DIRS = ("/usr/share/vulkan/explicit_layer.d",
+                   "/usr/local/share/vulkan/explicit_layer.d")
+VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
+SUMMARY_RE = re.compile(
+    r"\[nr_layer\] gpu-async summary: (\d+)x(\d+) flow=(\d+) cadence=(\d+) "
+    r"interval=(\d+)ms presents=(\d+) applied=(\d+) launches=(\d+) harvests=(\d+) "
+    r"avg_submit=([0-9.]+) ms avg_net=([0-9.]+) ms"
+)
+
+SKIP = 77
+FAILURES = []
+
+
+def check(name, ok, detail=""):
+    print(f"  [{'ok  ' if ok else 'FAIL'}] {name}{'  ' + detail if detail else ''}", flush=True)
+    if not ok:
+        FAILURES.append(name)
+
+
+def has_xe2_opencl():
+    if sys.platform != "linux":
+        return False, "Linux only"
+    try:
+        lib = ctypes.CDLL("libOpenCL.so.1")
+    except OSError:
+        return False, "libOpenCL.so.1 not installed"
+    lib.clGetPlatformIDs.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+    lib.clGetDeviceIDs.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_uint,
+                                   ctypes.c_void_p, ctypes.c_void_p]
+    lib.clGetDeviceInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+                                    ctypes.c_void_p, ctypes.c_void_p]
+    plats = (ctypes.c_void_p * 16)()
+    np_ = ctypes.c_uint(0)
+    if lib.clGetPlatformIDs(16, plats, ctypes.byref(np_)) != 0 or np_.value == 0:
+        return False, "no OpenCL platforms"
+    for i in range(np_.value):
+        devs = (ctypes.c_void_p * 16)()
+        nd = ctypes.c_uint(0)
+        if lib.clGetDeviceIDs(plats[i], 4, 16, devs, ctypes.byref(nd)) != 0:
+            continue
+        for j in range(nd.value):
+            sz = ctypes.c_size_t(0)
+            if lib.clGetDeviceInfo(devs[j], 0x1030, 0, None, ctypes.byref(sz)) != 0 or sz.value == 0:
+                continue
+            buf = ctypes.create_string_buffer(sz.value)
+            lib.clGetDeviceInfo(devs[j], 0x1030, sz, buf, None)
+            exts = buf.value.decode("utf-8", "replace")
+            if ("cl_intel_subgroup_2d_block_io" in exts and
+                    "cl_intel_subgroup_matrix_multiply_accumulate" in exts and
+                    "cl_khr_external_memory" in exts):
+                return True, ""
+    return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS + external memory"
+
+
+def run_net_c(height, width, seed, opencl):
+    sys.path.insert(0, str(ROOT / "src" / "ref"))
+    import nr_frame  # noqa: E402
+    rng = np.random.default_rng(seed)
+    color = rng.random((height, width, 3), dtype=np.float32)
+    features = nr_frame.make_features(color, **nr_frame.PROFILES["standard"]).astype(np.float16)
+    with tempfile.TemporaryDirectory() as td:
+        in_path = pathlib.Path(td) / "in.bin"
+        out_path = pathlib.Path(td) / "head.f32"
+        features.tofile(in_path)
+        env = dict(os.environ)
+        if opencl:
+            env["XMX_OPENCL"] = "1"
+        else:
+            env.pop("XMX_OPENCL", None)
+        proc = subprocess.run(
+            [str(TEST_NET_C), "--run-head", str(ROOT / "work"), str(WEIGHTS_B),
+             str(height), str(width), str(in_path), str(out_path)],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"test_net_c failed ({proc.returncode}): {proc.stderr}")
+        arr = np.fromfile(out_path, dtype=np.float32)
+        return arr, proc.stderr
+
+
+def validation_dir():
+    for d in VALIDATION_DIRS:
+        if pathlib.Path(d, "VkLayer_khronos_validation.json").exists():
+            return d
+    return None
+
+
+def validation_issues(text):
+    seen = {}
+    for line in (text or "").splitlines():
+        m = re.search(r"Validation (?:Error|Warning): \[ ([A-Za-z0-9_-]+) \]", line)
+        if m:
+            seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+    return seen
+
+
+def main():
+    ok, reason = has_xe2_opencl()
+    if not ok:
+        print(f"test_opencl_xe2: skip ({reason})")
+        return SKIP
+    for req in (TEST_NET_C, DAEMON, PRESENT, WEIGHTS_B):
+        if not req.is_file():
+            print(f"test_opencl_xe2: skip (missing {req.name})")
+            return SKIP
+
+    print("test_opencl_xe2: OpenCL Xe2 backend bit-exactness & live daemon checks")
+    for h, w in ((320, 320), (288, 512)):
+        vk_arr, _ = run_net_c(h, w, 101, opencl=False)
+        cl_arr, cl_err = run_net_c(h, w, 101, opencl=True)
+        active = "OpenCL Xe2 backend active" in cl_err
+        check(f"Preset B {w}x{h} activates OpenCL Xe2", active)
+        diff = np.abs(vk_arr - cl_arr)
+        max_err = float(diff.max()) if diff.size else -1.0
+        exact = 100.0 * float(np.mean(diff == 0)) if diff.size else 0.0
+        check(f"Preset B {w}x{h} bit-exact vs Vulkan",
+              vk_arr.shape == cl_arr.shape and max_err == 0.0,
+              f"max_err={max_err:.6f} exact={exact:.3f}%")
+
+    # Live daemon + layer check with XMX_OPENCL=1 + NR_LAYER_GPU_ASYNC=1 + XMX_QUEUE_FAMILY=compute
+    with tempfile.TemporaryDirectory() as td:
+        sock = str(pathlib.Path(td) / "nr.sock")
+        denv = dict(os.environ, XMX_OPENCL="1", XMX_QUEUE_FAMILY="compute")
+        d = subprocess.Popen(
+            [str(DAEMON), "--socket", sock, "--root", str(ROOT),
+             "--preset", "B", "--render-scale", "0.4", "--temporal", "0", "--quiet"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=denv,
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline and not os.path.exists(sock):
+                if d.poll() is not None:
+                    raise RuntimeError(f"nr_daemon exited early: {d.stderr.read()}")
+                time.sleep(0.05)
+            check("nr_daemon started with XMX_OPENCL=1", os.path.exists(sock))
+
+            env = dict(os.environ,
+                       VK_LAYER_PATH=str(LAYER),
+                       ENABLE_NR_LAYER="1",
+                       NR_LAYER_SOCKET=sock,
+                       NR_LAYER_LIVE="1",
+                       NR_GPU_TRANSPORT="1",
+                       NR_LAYER_GPU_ASYNC="1",
+                       NR_TEST_PRESENT_EXTENT="1280x720",
+                       NR_TEST_STALL="8000",
+                       NR_TEST_PRESENT_QUEUE="same")
+            vdir = validation_dir()
+            if vdir:
+                env["VK_LAYER_PATH"] = os.pathsep.join([env["VK_LAYER_PATH"], vdir])
+                env["VK_LOADER_LAYERS_ENABLE"] = VALIDATION_LAYER
+                env["VK_LAYER_VALIDATE_SYNC"] = "1"
+                env["NR_TEST_TRANSFER_USAGE"] = "1"
+
+            proc = subprocess.run([str(PRESENT), "20"], env=env,
+                                  capture_output=True, text=True, timeout=60)
+            m = SUMMARY_RE.search(proc.stderr or "")
+            check("live async+OpenCL present exits cleanly", proc.returncode == 0 and m is not None,
+                  f"rc={proc.returncode}")
+            if m:
+                applied, launches, harvests = int(m.group(7)), int(m.group(8)), int(m.group(9))
+                avg_sub, avg_net = float(m.group(10)), float(m.group(11))
+                check("live async+OpenCL launches, harvests, and applies",
+                      launches >= 2 and harvests >= 1 and applied >= 1 and avg_sub < 5.0,
+                      f"applied={applied} launches={launches} harvests={harvests} "
+                      f"avg_submit={avg_sub:.2f}ms avg_net={avg_net:.2f}ms")
+            if vdir:
+                issues = validation_issues(proc.stderr)
+                check("Khronos validation + sync validation (async+OpenCL): 0 issues",
+                      not issues, str(issues) if issues else "clean")
+        finally:
+            d.terminate()
+            try:
+                d.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                d.kill()
+
+    if FAILURES:
+        print(f"\n{len(FAILURES)} FAILED: " + ", ".join(FAILURES))
+        return 1
+    print("\nall OpenCL Xe2 checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

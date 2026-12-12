@@ -1134,7 +1134,7 @@ class Runtime:
         `xmx_rec_ffn` decides it: weights by column (constant 4), the hidden layer in registers
         (constant 9, after the fragment layout probe) and the direct epilogue (constant 11),
         which libxmx turns on for Intel's Windows driver alone."""
-        if not self.fused_by_column:
+        if not self.fused_by_column and self.lib.xmx_ffn_in_regs() <= 0:
             return False
         path = os.environ.get("XMX_FFN_SPV") or str(ROOT / "work" / "ffn_fused.spv")
         if self.lib.xmx_ffn_init(path.encode()) != 0:

@@ -1931,8 +1931,8 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 	if (body_bytes > ds->legacy_cap) {
 		if (ds->legacy_in_buf >= 0) xmx_buf_destroy(ds->legacy_in_buf);
 		if (ds->legacy_out_buf >= 0) xmx_buf_destroy(ds->legacy_out_buf);
-		ds->legacy_in_buf = xmx_buf_create(body_bytes);
-		ds->legacy_out_buf = xmx_buf_create(body_bytes);
+		ds->legacy_in_buf = xmx_buf_create_kind(body_bytes, XMX_BUF_HOST_WRITE);
+		ds->legacy_out_buf = xmx_buf_create_kind(body_bytes, XMX_BUF_HOST_READ);
 		if (ds->legacy_in_buf < 0 || ds->legacy_out_buf < 0) {
 			snprintf(err, err_cap, "staging alloc failed: %s", xmx_error());
 			free(raw);

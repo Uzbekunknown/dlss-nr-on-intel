@@ -2,7 +2,7 @@
 
 *Authoritative snapshot of what works today, active priorities, and platform traps. Keep under 150 lines; update in place rather than appending logs. Historical logs live in `notes/archive/handoff/`.*
 
-## Platform Status (as of 2026-12-12)
+## Platform Status (as of 2026-12-13)
 
 ### Linux
 - **Daemon:** Native C daemon (`work/nr_daemon`) is the default in `nr-run` and Linux releases (`NR_DAEMON_NATIVE=0` falls back to Python daemon on systems with glibc < 2.38). Byte-identical to the Python daemon; `libnr_image` and `nr_daemon` avoid glibc 2.43 `sqrtf` symbol dependency via `-fno-math-errno`.
@@ -10,6 +10,8 @@
 - **GPU shared transport:** Default on (`NR_GPU_TRANSPORT=1` in `nr-run`). Uses Vulkan opaque FD buffers and binary semaphores over Unix socket `SCM_RIGHTS`; Vulkan 1.0 or non-SDR swapchains fall back cleanly to host frames (`NR_GPU_TRANSPORT=0` forces host path).
   - Verified headless A/B (`test_present`, Arc 140V, B@0.4, `performance`): 720p **−2.4 to −2.9 ms/frame (−12–14%)**, 1080p **−3.7 to −4.5 ms/frame (−10–12%)**.
   - Verified live in **Dead or Alive 5 LR** (32-bit DXVK in Steam Linux Runtime 4 + Proton Experimental → 64-bit host `nr_daemon`, 1280×720, B@0.4): **653/653 frames `gpu-shared`** (`sync=semaphore`, 0 fallback, 0 errors), layer `request` p50 **17.20 ms** (~54 FPS) vs **19.72 ms** (~41 FPS) host (**−2.5 to −4.1 ms p50**, **−5.2 ms p95**).
+- **Decoupled async GPU presentation (opt-in `NR_LAYER_GPU_ASYNC=1`):** Implemented in `nr_layer` (`nr_layer_async.{h,c}` + `layer_async.comp`, tested via `tests/layer/test_gpu_async.py`, Khronos Validation + Sync Validation 0 issues). Non-blocking `vkQueuePresentKHR` paired with `XMX_QUEUE_FAMILY=compute` verified on Arc 140V (B@0.4): 720p light **54.6 → 179.5 FPS (3.29×)**, 720p heavy **37.8 → 80.8 FPS (2.14×)**, 1080p light **29.4 → 89.6 FPS (3.05×)**, 1080p heavy **19.9 → 38.6 FPS (1.94×)** (`notes/archive/topics/linux-gpu-async-nr-20261213.md`).
+- **OpenCL Xe2 backend (`XMX_OPENCL=1`, Linux opt-in):** Implemented inside `libxmx` (`src/engine/nr_opencl_xe2.{h,c}` + `src/engine/opencl/xe2_kernels.cl`) via `dlopen("libOpenCL.so.1")` with ISA binary disk cache and zero-copy Vulkan `OPAQUE_FD` DMA-BUF import. Verified **100% bit-exact** (`test_net_c` 8/8, `test_image_c` 26 frames, `test_daemon_c` 18 frames, Preset B & Preset A, `max_err=0.000000`, `RGB PSNR=inf dB`). Arc 140V speedups: neural net **`1.50–1.90×`** (`8.09 ms` B@720p, `16.08 ms` B@1080p, `15.15 ms` A@720p); end-to-end sync daemon+layer **720p `67.5 → 93.8 FPS` (`1.39×`)**, **1080p `35.3 → 52.2 FPS` (`1.48×`)**, **`rs=1.0` 720p B `13.6 → 19.8 FPS` (`72 → 50 ms`)**, **`rs=1.0` 1080p B `6.6 → 9.1 FPS` (`150 → 108.5 ms`)**; combined `NR_LAYER_GPU_ASYNC=1 XMX_OPENCL=1 XMX_QUEUE_FAMILY=compute` verified **live via Steam in Dead or Alive 5 LR** (`1280×720`, 32-bit DXVK, B@0.4): **10,836/10,836 presents** (`undelivered=0`, 0 fallbacks, layer `request p50 = 0.102 ms`), **7,992 async NR frames** (`net p50 = 9.0 ms` vs `14 ms` Vulkan, `1.56×` faster live, `1.36` presents/NR update) (`notes/archive/topics/opencl-xe2-2d-block-dpas-20261213.md`).
 - **Release packaging:** `nr-setup` + `nr-run` + `nr-toggle` / `nr-panel` / `nr-ctl` (`docs/LINUX-QUICKSTART.md`).
 
 ### Windows
@@ -34,10 +36,11 @@
 
 ## Active Priorities / Open Work
 
-1. **Windows C daemon validation:** Run `nr_daemon.exe` GPU/parity/game tests on Intel Windows driver (`test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 game), then make C daemon default on Windows releases.
-2. **Linux DX12 / VKD3D-Proton coverage:** Verify GPU shared transport on a DX12 game through VKD3D-Proton.
-3. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.
-4. **Hardware breadth:** Track Arc A-series reports via `nr_gpu_probe` (`coopmat_probe`).
+1. **Live game & discrete Arc B-series validation of `XMX_OPENCL=1` + `NR_LAYER_GPU_ASYNC=1`:** Test combined OpenCL Xe2 + decoupled async NR across real DXVK/VKD3D-Proton titles and discrete Arc Battlemage GPUs; port DMA-BUF interop to Win32 NT handles for Windows OpenCL.
+2. **Windows C daemon validation:** Run `nr_daemon.exe` GPU/parity/game tests on Intel Windows driver (`test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 game), then make C daemon default on Windows releases.
+3. **Linux DX12 / VKD3D-Proton & live async game coverage:** Verify GPU shared transport and `NR_LAYER_GPU_ASYNC=1` live in real DXVK / VKD3D-Proton titles.
+4. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.
+5. **Hardware breadth:** Track Arc A-series reports via `nr_gpu_probe` (`coopmat_probe`).
 
 ## Research & History Pointers
 

@@ -1,5 +1,8 @@
 # Phase 33 — the last lever, measured: OpenCL does not beat Vulkan
 
+> **Superseded (2026-12-13) by `notes/archive/topics/opencl-xe2-2d-block-dpas-20261213.md`.**
+> This note measured scalar-load OpenCL DPAS in 128-GRF mode and left `cl_intel_subgroup_2d_block_io` untested. Combining 2D-Block-IO + SG16 zero-SLM register-chained DPAS + per-kernel 256/auto-GRF + pre-VNNI E4M3 achieves **1.50–1.90x** full-model bit-exact speedup over Vulkan Mesa 26.2 on Arc 140V. Kept intact below as historical record.
+
 2026-09-10. Phase 26 ended by naming OpenCL "the only lever with a plausible factor in
 it": it exposes `cl_intel_subgroup_matrix_multiply_accumulate` and a **subgroup size of
 16**, where every cooperative-matrix configuration on this device demands 32, and a

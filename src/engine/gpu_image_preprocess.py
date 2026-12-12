@@ -177,7 +177,8 @@ class GPUImagePreprocessor(GPUImageResampler):
         import nr_frame
         values = nr_frame.deterministic_noise(self.network_h, self.network_w,
                                              self.frame_index).astype(np.float16)
-        self.noise = runtime.buffer(values.size, np.float16)
+        import xmxres
+        self.noise = runtime.buffer(values.size, np.float16, kind=xmxres.DEVICE)
         try:
             self.noise.upload(values)
         except Exception:

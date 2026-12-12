@@ -39,7 +39,7 @@ fi
 if [ -f "$config" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
-      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE|NR_GPU_TRANSPORT)
+      NR_PRESET|NR_PYTHON|NR_START|NR_LAYER_LIVE|NR_DAEMON_NATIVE|NR_GPU_TRANSPORT|NR_LAYER_GPU_ASYNC|XMX_QUEUE_FAMILY|XMX_OPENCL)
         if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$config")

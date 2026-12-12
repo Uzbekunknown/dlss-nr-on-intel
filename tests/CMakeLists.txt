@@ -226,6 +226,8 @@ set_tests_properties(layer_daemon_c PROPERTIES
   DEPENDS layer_daemon_c_host)
 
 if(NOT WIN32)
+  nr_test(gpu_opencl_xe2 "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/engine/test_opencl_xe2.py")
+  set_tests_properties(gpu_opencl_xe2 PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
   nr_test(layer_gpu_rpc_linux "$<TARGET_FILE:test_gpu_rpc_linux>")
   set_tests_properties(layer_gpu_rpc_linux PROPERTIES LABELS "host")
   nr_test(gpu_fd_interop "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/ipc/test_gpu_interop.py"

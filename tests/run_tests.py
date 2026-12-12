@@ -186,6 +186,7 @@ CHECKS = [
     py("tests/engine/test_net_c.py", kind="heavy"),
     exe("work/test_image_c", "cpu"),
     py("tests/engine/test_image_c.py", kind="heavy"),
+    py("tests/engine/test_opencl_xe2.py", kind="heavy", system="posix"),
     py("tests/ref/test_frame_cache.py", kind="cpu"),
     # libnr_image as this machine built it, against NumPy; without it, NumPy alone.
     py("tests/ref/test_native_image.py", kind="cpu", here=True),
