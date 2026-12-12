@@ -99,8 +99,9 @@ You need an Intel Arc GPU with Mesa's Vulkan driver, Python 3.10 or later, and y
 `nvngx_dlssnr.dll`, as above. From the release, take `dlss-nr-linux-<version>.tar.gz`. Then:
 
 1. Unpack it into a folder in your home directory and keep it there. In that folder run
-   `./nr-setup --dll /path/to/nvngx_dlssnr.dll`: it gives NR's Python NumPy and safetensors, checks
-   the GPU, takes the network out of your DLL, and prints a launch option.
+   `./nr-setup --dll /path/to/nvngx_dlssnr.dll`: it gives Python NumPy and safetensors, checks the
+   GPU with NR's daemon, takes the network out of your DLL, and prints a launch option. The daemon
+   is a program in C; on a glibc older than 2.38, `nr-setup` leaves it to the Python one.
 2. In Steam, paste that line into a game's **Properties > Launch Options**:
    `"/path/to/dlss-nr-linux-<version>/nr-run" %command%`. In Lutris, Heroic or a script, put
    `nr-run` in front of the game's command.

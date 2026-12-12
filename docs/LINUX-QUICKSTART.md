@@ -2,17 +2,21 @@
 
 This folder runs NVIDIA's DLSS 5 neural rendering network on an Intel Arc GPU under Linux, in
 Steam games through Proton and in native Vulkan games. It carries the Vulkan layer (for 64-bit
-and 32-bit games), the GPU runtime, its shaders and the Python that runs the network. It does
-**not** carry NVIDIA's DLL or anything taken from it: `nr-setup` reads the network out of your
-own copy.
+and 32-bit games), the GPU runtime, its shaders, and NR's daemon, which runs the network: a
+program in C, with a Python one beside it that answers with the same bytes. It does **not** carry
+NVIDIA's DLL or anything taken from it: `nr-setup` reads the network out of your own copy.
 
 ## What you need
 
 - **An Intel Arc GPU with Mesa's ANV Vulkan driver.** Lunar Lake's Arc 140V and the Arc B570 and
   B580 are the targets; tested here on an Arc 140V with Mesa 26.2. Arc A-series cards under Mesa
   are refused at start-up when they compute NR's matrix shape wrong (issue #48).
-- **Python 3.10 or later.** NumPy and safetensors come with `nr-setup` if your Python lacks them;
-  on Debian and Ubuntu that needs the `python3-venv` package.
+- **Python 3.10 or later**, for `nr-setup`'s extraction of the network and for the controls.
+  NumPy and safetensors come with `nr-setup` if your Python lacks them; on Debian and Ubuntu that
+  needs the `python3-venv` package.
+- **glibc 2.38 or later** for the daemon in C (Ubuntu 24.04, Debian 13, Fedora 39 and later).
+  On an older system `nr-setup` leaves the daemon to the Python one, slower on the CPU's part of
+  a frame, and says so.
 - **Your own `nvngx_dlssnr.dll`.** Hogwarts Legacy carries one since its DLSS 5 update, in
   `Engine/Plugins/Runtime/Nvidia/StreamlineCore/Binaries/ThirdParty/Win64`. Network B, about
   twice as fast as A, needs 310.9.16 or later.
@@ -28,10 +32,11 @@ cd dlss-nr-linux-*/
 ./nr-setup --dll /path/to/nvngx_dlssnr.dll
 ```
 
-`nr-setup` prepares the Python, runs the GPU check NR makes at every start, extracts the
+`nr-setup` prepares the Python, runs the GPU check the daemon makes at every start, extracts the
 network's weights into `work/mlxw`, writes the layer's manifests into `work/layer`, and prints
 the launch option. Run it again at any time: it checks and repairs, and keeps the weights.
-`./nr-setup --preset A` switches to network A; `./nr-setup --check` changes nothing.
+`./nr-setup --preset A` switches to network A; `./nr-setup --daemon python` to the Python daemon,
+and `--daemon c` back; `./nr-setup --check` changes nothing.
 
 ## Run a game
 
@@ -81,6 +86,9 @@ not only a coarser one; a smaller game window is the other lever.
   that game's launch option: `PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1 "/path/to/nr-run" %command%`.
 - **`nr-setup`'s GPU check failed:** NR would draw a wrong picture with this GPU and driver, so
   it refuses rather than guess. Keep its output and open an issue.
+- **"the daemon in C does not start on this system":** `nr-setup` names the library or glibc it
+  lacks, and `nr-run` starts the Python daemon instead. `NR_DAEMON_NATIVE=0` in front of `nr-run`
+  in one game's launch option does the same for that game.
 
 ## Taking it out
 

@@ -314,9 +314,9 @@ if(MSVC)
   set_target_properties(nr_runtime_c PROPERTIES C_STANDARD 11)
 else()
   # The tables from src/ref/nr_detmath.h are the same bits as libnr_image's only without a fused
-  # multiply-add or fast maths, the contract nr_image keeps below.
-  target_compile_options(nr_runtime_c PRIVATE -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra
-    -Wno-unused-parameter)
+  # multiply-add or fast maths, the contract nr_image keeps below. `-fno-math-errno` as there.
+  target_compile_options(nr_runtime_c PRIVATE -O2 -ffp-contract=off -fno-fast-math -fno-math-errno
+    -Wall -Wextra -Wno-unused-parameter)
   target_link_libraries(nr_runtime_c PUBLIC m)
 endif()
 
@@ -337,6 +337,10 @@ set_target_properties(nr_daemon PROPERTIES C_STANDARD 11)
 if(NOT MSVC)
   target_compile_options(nr_daemon PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
   target_link_libraries(nr_daemon PRIVATE m)
+  # libxmx.so found beside it ($ORIGIN), where a Linux release keeps both, and not at this
+  # checkout's absolute path, which the build writes otherwise (work/ is outside the build tree,
+  # so BUILD_RPATH_USE_ORIGIN does not reach it).
+  set_target_properties(nr_daemon PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
 endif()
 # The GPU report a release ships as nr_gpu_probe.exe (src/probe/coopmat_probe.c): the matrix
 # shapes a GPU offers, checked and timed, for Arc A-series owners to send in. It reads its two
@@ -373,9 +377,13 @@ else()
   # `-fno-trapping-math` changes no value - only whether a comparison may raise a floating-point
   # flag nobody reads - and it is what lets gcc turn the clamps into selects and vectorise the
   # fused composition's pixels (`compose_encode_row`).
+  # `-fno-math-errno` changes none either: nr_detmath.h's sqrtf becomes the square-root
+  # instruction, correctly rounded as glibc's is, rather than a call that sets errno below zero.
+  # glibc 2.43 gave sqrtf a new symbol version, so the call made a library built on 2.43 or later
+  # need it to load (2026-12-12); the instruction needs nothing.
   find_package(OpenMP REQUIRED COMPONENTS C)
   target_compile_options(nr_image PRIVATE -O3 -ffp-contract=off -fno-fast-math
-    -fno-trapping-math)
+    -fno-trapping-math -fno-math-errno)
   target_link_libraries(nr_image PRIVATE OpenMP::OpenMP_C)
   if(UNIX)
     target_link_libraries(nr_image PRIVATE m)

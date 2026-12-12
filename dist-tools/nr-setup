@@ -4,19 +4,23 @@
     ./nr-setup --dll /path/to/nvngx_dlssnr.dll    the first time: everything below
     ./nr-setup                                    again: checks and repairs; the weights stay
     ./nr-setup --preset A                         run network A rather than B
+    ./nr-setup --daemon python                    run the Python daemon rather than the one in C
     ./nr-setup --check                            say what is ready and change nothing
 
 In order:
 
- 1. The Python NR's daemon runs on. This one, if it has NumPy and safetensors; otherwise a virtual
-    environment in work/venv, with the two from PyPI. --python names another interpreter.
- 2. The GPU check the daemon makes at every start: the driver's half rounding and NR's matrix
-    shape (8x16x16 in float16 into float32), each compared exactly.
+ 1. The Python the weights' extraction and the controls run on, and the Python daemon where the
+    one in C does not. This one, if it has NumPy and safetensors; otherwise a virtual environment
+    in work/venv, with the two from PyPI. --python names another interpreter.
+ 2. The GPU check the daemon makes at every start, run by the daemon nr-run will start: the one in
+    C (work/nr_daemon), or the Python one with --daemon python and where the one in C cannot start
+    (a glibc older than 2.38). It compares the driver's half rounding and NR's matrix shape
+    (8x16x16 in float16 into float32) exactly.
  3. The network's weights, out of YOUR nvngx_dlssnr.dll, into work/mlxw: network A from any copy,
     B as well from 310.9.16 or later. No NVIDIA file comes with the release, and nothing here
     downloads one.
  4. The Vulkan layer's manifests, 64- and 32-bit, in work/layer.
- 5. work/nr-linux.env, which nr-run reads: the network and the Python.
+ 5. work/nr-linux.env, which nr-run reads: the network, the daemon and the Python.
 
 Then it prints the line to put in a Steam game's launch options: "<this folder>/nr-run" %command%.
 """
@@ -33,6 +37,11 @@ ROOT = HERE if (HERE / "src/layer/nr_daemon.py").is_file() else HERE.parent
 WORK = ROOT / "work"
 ENV_FILE = WORK / "nr-linux.env"
 VENV = WORK / "venv"
+# The daemon in C, which nr-run starts unless NR_DAEMON_NATIVE=0 (dist-tools/nr-run).
+DAEMON = WORK / "nr_daemon"
+# What the dynamic loader says when a program cannot start at all: a library, or a version of the
+# C library, that this system does not have.
+LOADER_FAILURES = ("error while loading shared libraries", "not found (required by")
 # What the daemon and the weights' extraction import beyond the standard library. Ranges, not
 # pins: a distribution's own Python decides which NumPy builds exist for it.
 PACKAGES = ("numpy>=1.26,<3", "safetensors>=0.4,<1")
@@ -125,17 +134,8 @@ def ensure_python(args):
     return python
 
 
-def gpu_check(python):
-    """The daemon's own start-up check, in a process of its own as the daemon runs it."""
-    env = {**os.environ, "NR_ROOT": str(ROOT),
-           "PYTHONPATH": os.pathsep.join(str(ROOT / "src" / d) for d in ("gpu", "ref", "layer"))}
-    try:
-        got = subprocess.run([str(python), str(ROOT / "src/layer/nr_daemon.py"), "--device-probe"],
-                             env=env, capture_output=True, text=True, timeout=300,
-                             stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        say("[2/5] the GPU check did not finish in 5 minutes")
-        return False
+def show_probe(got, who):
+    """The probe's own lines, then whether it passed."""
     for line in (got.stdout + got.stderr).splitlines():
         if line.strip():
             say("      " + line)
@@ -143,8 +143,61 @@ def gpu_check(python):
         say("[2/5] the GPU check FAILED: NR would draw a wrong picture on this GPU and driver. "
             "NR is tested on Intel Arc with Mesa's ANV driver.")
         return False
-    say("[2/5] the GPU check passed")
+    say(f"[2/5] the GPU check passed ({who})")
     return True
+
+
+def gpu_check(python, native):
+    """The daemon's own start-up check, in a process of its own as the daemon runs it, by the
+    daemon nr-run will start: (passed, native). A daemon in C that cannot start on this system at
+    all - a glibc older than the one it was built against, a library missing - gives way to the
+    Python one, whose check then decides."""
+    env = {**os.environ, "NR_ROOT": str(ROOT)}
+    if native:
+        try:
+            got = subprocess.run([str(DAEMON), "--device-probe", "--root", str(ROOT)], env=env,
+                                 capture_output=True, text=True, timeout=300,
+                                 stdin=subprocess.DEVNULL)
+            said = got.stdout + got.stderr
+            starts = got.returncode != 127 and not any(text in said for text in LOADER_FAILURES)
+        except subprocess.TimeoutExpired:
+            say("[2/5] the GPU check did not finish in 5 minutes")
+            return False, native
+        except OSError as error:
+            got, said, starts = None, str(error), False
+        if starts:
+            return show_probe(got, "the daemon in C"), True
+        why = next((line.strip() for line in said.splitlines() if line.strip()), "no reason given")
+        say(f"[2/5] the daemon in C does not start on this system: {why}")
+        if not python:
+            say("      and there is no Python for the Python daemon yet")
+            return False, False
+        say("      nr-run will start the Python daemon instead (nr-setup --daemon c tries the one "
+            "in C again)")
+    env["PYTHONPATH"] = os.pathsep.join(str(ROOT / "src" / d) for d in ("gpu", "ref", "layer"))
+    try:
+        got = subprocess.run([str(python), str(ROOT / "src/layer/nr_daemon.py"), "--device-probe"],
+                             env=env, capture_output=True, text=True, timeout=300,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        say("[2/5] the GPU check did not finish in 5 minutes")
+        return False, False
+    return show_probe(got, "the Python daemon"), False
+
+
+def wanted_daemon(args, env):
+    """Whether nr-run is to start the daemon in C: --daemon, else what nr-setup wrote before, else
+    the one in C where the release has it."""
+    if args.daemon:
+        native = args.daemon == "c"
+    else:
+        native = env.get("NR_DAEMON_NATIVE") != "0"
+    if native and not os.access(DAEMON, os.X_OK):
+        if args.daemon == "c":
+            sys.exit(f"[2/5] there is no daemon in C at {DAEMON}: this is not a complete release.")
+        say(f"[2/5] no daemon in C at {DAEMON}: the Python daemon")
+        native = False
+    return native
 
 
 def weights(args, python):
@@ -205,32 +258,37 @@ def main():
     parser.add_argument("--dll", help="your own nvngx_dlssnr.dll, to extract the weights from")
     parser.add_argument("--preset", choices=nr_weight_models.PRESETS,
                         help="the network to run: B is about twice as fast, A is NVIDIA's first")
-    parser.add_argument("--python", help="the Python to run NR's daemon on (with NumPy and safetensors)")
+    parser.add_argument("--daemon", choices=("c", "python"),
+                        help="the daemon nr-run starts: the one in C (the default) or the Python one")
+    parser.add_argument("--python", help="the Python for the weights, the controls and the Python "
+                                         "daemon (with NumPy and safetensors)")
     parser.add_argument("--check", action="store_true", help="say what is ready, change nothing")
     parser.add_argument("--skip-gpu-check", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     say(f"DLSS-NR on Intel, for Linux: {ROOT}")
     python = ensure_python(args)
+    env = read_env()
+    native = wanted_daemon(args, env)
     gpu_ok = True
-    if python and not args.skip_gpu_check:
-        gpu_ok = gpu_check(python)
-    elif args.skip_gpu_check:
+    if args.skip_gpu_check:
         say("[2/5] the GPU check: skipped")
+    elif python or native:
+        gpu_ok, native = gpu_check(python, native)
     present = weights(args, python) if python or args.check else []
     written = manifests(args, python)
 
-    env = read_env()
     preset = args.preset or env.get("NR_PRESET") or ("B" if "B" in present else "A")
     if present and preset not in present:
         sys.exit(f"[5/5] network {preset} has no weights here; extract them from a DLL that has it, "
                  f"or choose {' or '.join(present)}.")
+    daemon = f"the daemon in C ({DAEMON})" if native else f"the Python daemon on {python}"
     if args.check:
-        say(f"[5/5] nr-run would start network {preset} on {env.get('NR_PYTHON', python)}")
+        say(f"[5/5] network {preset}, on {daemon}: nothing written (--check)")
     else:
-        env.update(NR_PYTHON=str(python), NR_PRESET=preset)
+        env.update(NR_PYTHON=str(python), NR_PRESET=preset, NR_DAEMON_NATIVE="1" if native else "0")
         write_env(env)
-        say(f"[5/5] network {preset}, on {python}: written to {ENV_FILE}")
+        say(f"[5/5] network {preset}, on {daemon}: written to {ENV_FILE}")
 
     ready = bool(python and present and written and gpu_ok)
     say()

@@ -53,7 +53,8 @@ class ReleaseTests(unittest.TestCase):
                      "work/mlx-dlss/python/mlxdlss/tools/unpack_dlssnr_weights.py"):
             self.write(name, "fixture\n")
         for name in ("nr_layer.dll", "libxmx.dll", "libnr_image.dll", "libnr_alloc.dll",
-                     "libnr_layer.so", "libnr_layer32.so", "libxmx.so", "libnr_image.so"):
+                     "libnr_layer.so", "libnr_layer32.so", "libxmx.so", "libnr_image.so",
+                     release.LINUX_DAEMON):
             self.write("work/" + name, name)
         self.write("work/NR-Setup.exe", "own x64 GUI host fixture")
         self.write("work/nr-setup.ico", "the drawn icon fixture")
@@ -148,9 +149,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual((self.target / "work/libnr_layer.so").read_text(), "libnr_layer.so")
         self.assertEqual((self.target / "work/libnr_layer32.so").read_text(), "libnr_layer32.so")
         self.assertTrue((self.target / "work/libnr_image.so").is_file())
+        # The daemon nr-run starts, beside libxmx.so, which it finds there.
+        self.assertEqual((self.target / "work/nr_daemon").read_text(), "nr_daemon")
         self.assertEqual((self.target / "README.md").read_text(),
                          (self.root / release.LINUX_QUICKSTART).read_text())
         if os.name != "nt":
+            self.assertTrue(os.access(self.target / "work/nr_daemon", os.X_OK))
             for name in release.LINUX_TOOLS:
                 self.assertTrue(os.access(self.target / name, os.X_OK), name)
             for name in release.LINUX_CONTROLS:
@@ -182,6 +186,14 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "libnr_layer32.so"):
             release.assemble(self.root, self.target, "linux")
         self.assertFalse(self.target.exists())
+
+    def test_linux_release_needs_the_daemon_in_c_and_windows_takes_none(self):
+        (self.root / "work/nr_daemon").unlink()
+        with self.assertRaisesRegex(ValueError, "work/nr_daemon"):
+            release.assemble(self.root, self.target, "linux")
+        self.assertFalse(self.target.exists())
+        release.assemble(self.root, self.target, "windows")
+        self.assertFalse((self.target / "work/nr_daemon").exists())
 
     def test_windows_wizard_ships_without_git_or_local_profiles(self):
         self.write("work/windows-profile.json", "local paths must stay private")
@@ -466,6 +478,7 @@ class ReleaseTests(unittest.TestCase):
             "if args[:1] == ['-']:\n"
             f"    sys.exit(0 if {listening!r} else 1)\n"
             "if args and args[0].endswith('nr_daemon.py') and '--device-probe' in args:\n"
+            "    Path(os.environ['NR_TEST_REPORT'] + '.pyprobe').write_text(json.dumps(args))\n"
             "    print('matrix shape: float16 8x16x16 into float32 exact on 8192 of 8192 values')\n"
             "    sys.exit(0)\n"
             "if args and args[0].endswith('get_weights.py'):\n"
@@ -484,6 +497,37 @@ class ReleaseTests(unittest.TestCase):
         script.chmod(0o755)
         return script
 
+    def fake_daemon(self, probe="pass"):
+        """The daemon in C at the release's work/nr_daemon. Its device probe passes, fails, or
+        cannot start, the dynamic loader saying why: a library missing (`no-library`, exit 127)
+        or a glibc too old (`old-glibc`, exit 1). Started as a daemon, it records how and waits."""
+        native = self.target / "work/nr_daemon"
+        native.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os, sys, time\n"
+            "args, report = sys.argv[1:], os.environ['NR_TEST_REPORT']\n"
+            "if '--device-probe' in args:\n"
+            "    open(report + '.cprobe', 'w').write(json.dumps(args))\n"
+            f"    probe = {probe!r}\n"
+            "    if probe == 'no-library':\n"
+            "        print(sys.argv[0] + ': error while loading shared libraries: libvulkan.so.1: '\n"
+            "              'cannot open shared object file: No such file or directory', file=sys.stderr)\n"
+            "        sys.exit(127)\n"
+            "    if probe == 'old-glibc':\n"
+            "        print(sys.argv[0] + ': /lib/x86_64-linux-gnu/libc.so.6: version '"
+            "              + chr(96) + 'GLIBC_2.38' + chr(39) + ' not found (required by '"
+            "              + sys.argv[0] + ')', file=sys.stderr)\n"
+            "        sys.exit(1)\n"
+            "    good = '8192' if probe == 'pass' else '17'\n"
+            "    print('matrix shape: float16 8x16x16 into float32 exact on ' + good + ' of 8192 values')\n"
+            "    sys.exit(0 if probe == 'pass' else 1)\n"
+            "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD')\n"
+            "open(report + '.daemon', 'w').write(json.dumps(\n"
+            "    {'argv': sys.argv, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
+            "time.sleep(60)\n")
+        native.chmod(0o755)
+        return native
+
     def run_setup(self, *args, python=None):
         environment = {**os.environ, "NR_TEST_REPORT": str(self.base / "report")}
         command = [str(self.target / "nr-setup"), *map(str, args)]
@@ -494,6 +538,7 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Linux's setup")
     def test_linux_setup_extracts_writes_the_manifests_and_names_nr_run(self):
         target = self.linux_release()
+        self.fake_daemon("pass")
         python = self.fake_python()
         dll = self.base / "own files (input)" / "nvngx_dlssnr.dll"
         dll.parent.mkdir()
@@ -510,12 +555,73 @@ class ReleaseTests(unittest.TestCase):
         values = dict(line.split("=", 1) for line in
                       (target / "work/nr-linux.env").read_text().splitlines() if "=" in line)
         # Both networks came out, so B, the faster: the setup window's choice is not here to ask.
-        self.assertEqual(values, {"NR_PYTHON": str(python), "NR_PRESET": "B"})
+        # The daemon in C, whose own check ran; the Python daemon's did not.
+        self.assertEqual(values, {"NR_PYTHON": str(python), "NR_PRESET": "B", "NR_DAEMON_NATIVE": "1"})
+        self.assertEqual(json.loads((self.base / "report.cprobe").read_text()),
+                         ["--device-probe", "--root", str(target)])
+        self.assertFalse((self.base / "report.pyprobe").exists())
         self.assertIn(str(target / "nr-run") + " %command%", got.stdout.replace("'", ""))
 
         again = self.run_setup("--preset", "A", python=python)
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertIn("NR_PRESET=A", (target / "work/nr-linux.env").read_text())
+
+    def weights_fixture(self, target):
+        for name in ("dlssnr-logical.safetensors", "dlssnr-b-logical.safetensors"):
+            (target / "work/mlxw").mkdir(parents=True, exist_ok=True)
+            (target / "work/mlxw" / name).write_bytes(b"fixture")
+
+    def env_of(self, target):
+        return dict(line.split("=", 1) for line in
+                    (target / "work/nr-linux.env").read_text().splitlines() if "=" in line)
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_takes_the_python_daemon_where_the_c_one_cannot_start(self):
+        target = self.linux_release()
+        self.weights_fixture(target)
+        python = self.fake_python()
+        # The loader's own words: a library missing, or a glibc older than the build's.
+        for why in ("no-library", "old-glibc"):
+            with self.subTest(why=why):
+                self.fake_daemon(why)
+                for leftover in (target / "work/nr-linux.env", self.base / "report.pyprobe"):
+                    leftover.unlink(missing_ok=True)
+                got = self.run_setup(python=python)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                self.assertIn("the daemon in C does not start on this system", got.stdout)
+                self.assertTrue((self.base / "report.pyprobe").is_file(), "the Python one's check")
+                self.assertEqual(self.env_of(target)["NR_DAEMON_NATIVE"], "0")
+        # Kept by a later nr-setup, as a network is; --daemon c tries the one in C again.
+        self.fake_daemon("pass")
+        self.assertEqual(self.run_setup(python=python).returncode, 0)
+        self.assertEqual(self.env_of(target)["NR_DAEMON_NATIVE"], "0")
+        got = self.run_setup("--daemon", "c", python=python)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_of(target)["NR_DAEMON_NATIVE"], "1")
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_fails_where_the_c_daemons_check_fails(self):
+        # A daemon in C that starts and finds the GPU wrong: the GPU is wrong, and the Python
+        # daemon, which checks the same, is not tried.
+        target = self.linux_release()
+        self.weights_fixture(target)
+        self.fake_daemon("fail")
+        got = self.run_setup(python=self.fake_python())
+        self.assertEqual(got.returncode, 1, got.stdout + got.stderr)
+        self.assertIn("the GPU check FAILED", got.stdout)
+        self.assertIn("exact on 17 of 8192", got.stdout)
+        self.assertFalse((self.base / "report.pyprobe").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_takes_the_python_daemon_when_told(self):
+        target = self.linux_release()
+        self.weights_fixture(target)
+        self.fake_daemon("pass")
+        got = self.run_setup("--daemon", "python", python=self.fake_python())
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(self.env_of(target)["NR_DAEMON_NATIVE"], "0")
+        self.assertTrue((self.base / "report.pyprobe").is_file())
+        self.assertFalse((self.base / "report.cprobe").exists())
 
     @unittest.skipIf(os.name == "nt", "Linux's setup")
     def test_linux_setup_without_weights_asks_for_the_dll_and_writes_nothing(self):
@@ -560,6 +666,7 @@ class ReleaseTests(unittest.TestCase):
 
     def set_up_release_for_nr_run(self):
         target = self.linux_release()
+        self.fake_daemon("pass")
         (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_PYTHON=/nowhere/python\n")
         return target
 
@@ -581,13 +688,14 @@ class ReleaseTests(unittest.TestCase):
         # The manifests it wrote name this release's layers, as nr-setup's do.
         layer = json.loads((target / "work/layer/VkLayer_dlss_nr.json").read_text())["layer"]
         self.assertEqual(layer["library_path"], str(target / "work/libnr_layer.so"))
+        # The daemon in C, as the env file says nothing of a daemon.
         daemon = json.loads((self.base / "report.daemon").read_text())
         argv = daemon["argv"]
-        self.assertEqual(argv[0], str(target / "src/layer/nr_daemon.py"))
+        self.assertEqual(argv[0], str(target / "work/nr_daemon"))
         self.assertEqual(argv[argv.index("--root") + 1], str(target))
         self.assertEqual(argv[argv.index("--settings") + 1], str(target / "work/nr_settings.json"))
         self.assertEqual(argv[argv.index("--socket") + 1], str(self.base / "nr.sock"))
-        # The env file's network; its NR_PYTHON lost to the one the game was started with.
+        # The env file's network.
         self.assertEqual(argv[argv.index("--preset") + 1], "B")
         self.assertEqual(daemon["NR_LAYER_LOG"], str(target / "work/nr_daemon.log"))
         # Steam's overlay is the game's, not the daemon's, and no program on the way to the
@@ -602,34 +710,35 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(Path(f"/proc/{daemon['pid']}").exists(), "the daemon outlived the game")
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
-    def test_nr_run_starts_the_daemon_in_c_when_asked_and_built(self):
+    def test_nr_run_starts_the_python_daemon_when_told(self):
         target = self.set_up_release_for_nr_run()
-        native = target / "work/nr_daemon"
-        native.write_text(
-            "#!" + sys.executable + "\n"
-            "import json, os, sys, time\n"
-            "open(os.environ['NR_TEST_REPORT'] + '.daemon', 'w').write(json.dumps(\n"
-            "    {'argv': sys.argv, 'pid': os.getpid(), 'LD_PRELOAD': os.environ.get('LD_PRELOAD')}))\n"
-            "time.sleep(60)\n")
-        native.chmod(0o755)
-        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_DAEMON_NATIVE": "1",
+        # In the game's environment ...
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_DAEMON_NATIVE": "0",
                                      "LD_PRELOAD": "/steam/overlay.so"})
         self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
         daemon = json.loads((self.base / "report.daemon").read_text())
         argv = daemon["argv"]
-        self.assertEqual(argv[0], str(native))
+        self.assertEqual(argv[0], str(target / "src/layer/nr_daemon.py"))
         self.assertEqual(argv[argv.index("--root") + 1], str(target))
         self.assertEqual(argv[argv.index("--settings") + 1], str(target / "work/nr_settings.json"))
         self.assertEqual(argv[argv.index("--socket") + 1], str(self.base / "nr.sock"))
         self.assertEqual(argv[argv.index("--preset") + 1], "B")
         self.assertIsNone(daemon["LD_PRELOAD"])
+        # ... or in nr-setup's file, which says so where the one in C does not start.
+        (self.base / "report.daemon").unlink()
+        (target / "work/nr-linux.env").write_text("NR_PRESET=B\nNR_DAEMON_NATIVE=0\n")
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual(daemon["argv"][0], str(target / "src/layer/nr_daemon.py"))
 
     @unittest.skipIf(os.name == "nt", "Linux's launcher")
-    def test_nr_run_takes_the_python_daemon_where_the_c_one_is_not_built(self):
+    def test_nr_run_takes_the_python_daemon_where_the_c_one_is_not_there(self):
         target = self.set_up_release_for_nr_run()
-        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_DAEMON_NATIVE": "1"})
+        (target / "work/nr_daemon").unlink()
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1"})
         self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
-        self.assertIn("not built", got.stderr)
+        self.assertIn("not there", got.stderr)
         daemon = json.loads((self.base / "report.daemon").read_text())
         self.assertEqual(daemon["argv"][0], str(target / "src/layer/nr_daemon.py"))
 

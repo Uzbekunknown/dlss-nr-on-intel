@@ -5,15 +5,16 @@
 #   Lutris, Heroic, a script:                       /path/to/dlss-nr/nr-run <game command> [args]
 #
 # Steam runs what stands before %command% on the host, before its own container starts the game.
-# So NR's daemon starts here, on the host, with the Python nr-setup prepared, and not inside the
-# Steam Linux Runtime, which has no NumPy. The game gets the layer's environment, and the layer
-# inside it reaches the daemon over /tmp, which the container shares. When the game ends, a daemon
-# this started ends with it; one that was already running is left alone.
+# So NR's daemon starts here, on the host, and not inside the Steam Linux Runtime. The game gets
+# the layer's environment, and the layer inside it reaches the daemon over /tmp, which the
+# container shares. When the game ends, a daemon this started ends with it; one that was already
+# running is left alone.
 #
-# NR is on from the first frame unless NR_START=off. nr-toggle turns it on and off (bind it to a
-# key in the desktop's settings), and nr-panel sets render scale, intensity and the rest while the
-# game runs. NR_DAEMON_NATIVE=1 starts the daemon in C (work/nr_daemon, where it is built) in place
-# of the Python one; the two answer with the same bytes.
+# The daemon is the one in C (work/nr_daemon). NR_DAEMON_NATIVE=0 starts the Python one on the
+# Python nr-setup prepared instead, and nr-setup writes that where the one in C does not run; the
+# two answer with the same bytes. NR is on from the first frame unless NR_START=off. nr-toggle
+# turns it on and off (bind it to a key in the desktop's settings), and nr-panel sets render scale,
+# intensity and the rest while the game runs.
 set -u
 
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -84,11 +85,11 @@ if ! listening; then
   preset=()
   if [ -n "${NR_PRESET:-}" ]; then preset=(--preset "$NR_PRESET"); fi
   daemon=("$python" "$root/src/layer/nr_daemon.py")
-  if [ "${NR_DAEMON_NATIVE:-0}" = 1 ]; then
+  if [ "${NR_DAEMON_NATIVE:-1}" != 0 ]; then
     if [ -x "$root/work/nr_daemon" ]; then
       daemon=("$root/work/nr_daemon")
     else
-      echo "nr-run: NR_DAEMON_NATIVE=1, but $root/work/nr_daemon is not built; the Python daemon" >&2
+      echo "nr-run: $root/work/nr_daemon is not there; the Python daemon instead" >&2
     fi
   fi
   # Steam's LD_PRELOAD, its overlay in 32 and 64 bits, is the game's. Taken away in this shell,
