@@ -189,7 +189,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_linux_release_needs_the_daemon_in_c_and_windows_takes_none(self):
         (self.root / "work/nr_daemon").unlink()
-        with self.assertRaisesRegex(ValueError, "work/nr_daemon"):
+        with self.assertRaisesRegex(ValueError, r"work[\\/]nr_daemon"):
             release.assemble(self.root, self.target, "linux")
         self.assertFalse(self.target.exists())
         release.assemble(self.root, self.target, "windows")
