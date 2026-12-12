@@ -111,6 +111,9 @@ struct nr_resident_frame {
 	uint64_t captured_key;
 	uint64_t arena_key;
 	int last_passes;
+	/* Whether making this frame uploaded its weights: 0 where it took them from the frame
+	 * before (nr_resident_frame_resize). */
+	int weights_uploaded;
 };
 
 /* Geometry & windowing helpers */
@@ -142,6 +145,14 @@ int nr_check_device(const char *self_exe, const char *work_dir, char *err, size_
 int nr_resident_frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
 			   const struct nr_safetensors *st, int height, int width,
 			   int device_image_io, char *err, size_t err_cap);
+/* A frame already made, made again at another extent: its device weights, which do not depend on
+ * the extent, are kept rather than uploaded again where the runtime's capabilities are still those
+ * they were made under, as the Python daemon's backend shares one upload between its frames
+ * (ResidentBackend.device_weights). Everything else is freed first. On failure the frame is freed,
+ * its weights with it. */
+int nr_resident_frame_resize(struct nr_resident_frame *f, struct nr_rt *rt,
+			     const struct nr_safetensors *st, int height, int width,
+			     int device_image_io, char *err, size_t err_cap);
 int nr_resident_frame_input_buf(const struct nr_resident_frame *f);
 int nr_resident_frame_head_buf(const struct nr_resident_frame *f);
 int nr_resident_frame_capture(struct nr_resident_frame *f, char *err, size_t err_cap);

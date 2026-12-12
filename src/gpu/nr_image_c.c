@@ -447,11 +447,11 @@ struct image_preprocess_push {
 	float automatic;
 };
 
-int nr_img_prep_init(struct nr_img_prep *p, const struct nr_rt *rt,
+static int prep_init(struct nr_img_prep *p, const struct nr_rt *rt,
 		     int width, int height, int vk_format,
 		     int inner_w, int inner_h, int network_w, int network_h,
 		     const struct nr_crop *crop, int with_noise, int frame_index,
-		     char *err, size_t err_cap)
+		     const uint16_t *noise_given, char *err, size_t err_cap)
 {
 	if (!p || !rt || width <= 0 || height <= 0 || inner_w <= 0 || inner_h <= 0 ||
 	    network_w <= 0 || network_h <= 0) {
@@ -524,27 +524,52 @@ int nr_img_prep_init(struct nr_img_prep *p, const struct nr_rt *rt,
 	}
 	if (with_noise) {
 		size_t count = (size_t)p->network_h * (size_t)p->network_w * 3u;
-		uint16_t *noise_f16 = (uint16_t *)malloc(count * sizeof(uint16_t));
+		uint16_t *made = NULL;
+		const uint16_t *noise_f16 = noise_given;
 		if (!noise_f16) {
-			set_err(err, err_cap, "out of host memory for noise");
-			return -1;
+			made = (uint16_t *)malloc(count * sizeof(uint16_t));
+			if (!made) {
+				set_err(err, err_cap, "out of host memory for noise");
+				return -1;
+			}
+			nr_deterministic_noise_f16(p->network_h, p->network_w, frame_index, made);
+			noise_f16 = made;
 		}
-		nr_deterministic_noise_f16(p->network_h, p->network_w, frame_index, noise_f16);
 		p->noise_buf = xmx_buf_create_kind((uint64_t)count * 2ull, XMX_BUF_DEVICE);
 		if (p->noise_buf < 0) {
-			free(noise_f16);
+			free(made);
 			set_err(err, err_cap, "xmx_buf_create(noise): %s", xmx_error());
 			return -1;
 		}
 		if (xmx_buf_upload(p->noise_buf, noise_f16, 0, (uint64_t)count * 2ull) != 0) {
-			free(noise_f16);
+			free(made);
 			nr_img_prep_free(p);
 			set_err(err, err_cap, "xmx_buf_upload(noise): %s", xmx_error());
 			return -1;
 		}
-		free(noise_f16);
+		free(made);
 	}
 	return 0;
+}
+
+int nr_img_prep_init(struct nr_img_prep *p, const struct nr_rt *rt,
+		     int width, int height, int vk_format,
+		     int inner_w, int inner_h, int network_w, int network_h,
+		     const struct nr_crop *crop, int with_noise, int frame_index,
+		     char *err, size_t err_cap)
+{
+	return prep_init(p, rt, width, height, vk_format, inner_w, inner_h, network_w, network_h,
+			 crop, with_noise, frame_index, NULL, err, err_cap);
+}
+
+int nr_img_prep_init_noise(struct nr_img_prep *p, const struct nr_rt *rt,
+			   int width, int height, int vk_format,
+			   int inner_w, int inner_h, int network_w, int network_h,
+			   const struct nr_crop *crop, int frame_index, const uint16_t *noise_f16,
+			   char *err, size_t err_cap)
+{
+	return prep_init(p, rt, width, height, vk_format, inner_w, inner_h, network_w, network_h,
+			 crop, 1, frame_index, noise_f16, err, err_cap);
 }
 
 static int dispatch_prep(const struct nr_img_prep *p, const struct image_preprocess_push *push,
@@ -1861,7 +1886,9 @@ static void fg_destroy_all(struct nr_img_pipe *p)
 	p->fg_valid = 0;
 }
 
-static void pipe_clear(struct nr_img_pipe *p)
+/* Everything the pipeline made for a frame's size, format and crop, but the network's frame,
+ * which depends on its field alone (pipe_configure). */
+static void pipe_clear_image(struct nr_img_pipe *p)
 {
 	p->c_last_valid = 0;
 	fg_destroy_all(p);
@@ -1878,12 +1905,17 @@ static void pipe_clear(struct nr_img_pipe *p)
 	destroy_buf(&p->previous_neural_buf);
 	destroy_buf(&p->previous_raw_buf);
 	destroy_buf(&p->history_inner_buf);
-	if (p->frame_live) { nr_resident_frame_free(&p->frame); p->frame_live = 0; }
 	p->configured = 0;
 	p->has_hkey = 0;
 	p->history_frames = 0;
 	p->parity = 0;
 	p->has_follower = 0;
+}
+
+static void pipe_clear(struct nr_img_pipe *p)
+{
+	pipe_clear_image(p);
+	if (p->frame_live) { nr_resident_frame_free(&p->frame); p->frame_live = 0; }
 }
 
 static void pipe_trade(struct nr_img_pipe *p)
@@ -1994,6 +2026,36 @@ void nr_img_pipe_reset_history(struct nr_img_pipe *p)
 	if (p) p->history_frames = 0;
 }
 
+/* The noise's halves at this field, made once for it (`noise`); NULL where there is no memory
+ * for them, and the preparation makes its own. */
+static const uint16_t *pipe_noise(struct nr_img_pipe *p, int nh, int nw, int frame_index)
+{
+	struct nr_noise_kept *slot = &p->noise[0];
+	for (int i = 0; i < NR_NOISE_KEPT; ++i) {
+		struct nr_noise_kept *k = &p->noise[i];
+		if (k->halves && k->h == nh && k->w == nw && k->index == frame_index) {
+			k->used = ++p->noise_clock;
+			return k->halves;
+		}
+		if (!k->halves ? slot->halves != NULL : (slot->halves && k->used < slot->used))
+			slot = k;
+	}
+	uint16_t *grown = (uint16_t *)realloc(slot->halves,
+					      (size_t)nh * (size_t)nw * 3u * sizeof(uint16_t));
+	if (!grown) return NULL;
+	slot->halves = grown;
+	if (nr_deterministic_noise_f16(nh, nw, frame_index, grown) != 0) {
+		free(grown);
+		slot->halves = NULL;
+		return NULL;
+	}
+	slot->h = nh;
+	slot->w = nw;
+	slot->index = frame_index;
+	slot->used = ++p->noise_clock;
+	return grown;
+}
+
 static int pipe_configure(struct nr_img_pipe *p, int width, int height, int vk_format,
 			  const struct nr_crop *crop, const struct nr_live_settings *live,
 			  char *err, size_t err_cap)
@@ -2016,16 +2078,29 @@ static int pipe_configure(struct nr_img_pipe *p, int width, int height, int vk_f
 		       p->cfg_crop.left == crop->left && p->cfg_crop.right == crop->right &&
 		       p->ih == ih && p->iw == iw && p->net_h == nh && p->net_w == nw;
 	if (!same_cfg) {
-		pipe_clear(p);
-		if (nr_resident_frame_init(&p->frame, p->rt, p->st, nh, nw, 1, err, err_cap) != 0)
-			return -1;
-		p->frame_live = 1;
+		/* The network's frame depends on its field alone. A crop, frame size or format that
+		 * leaves the field as it was keeps it, its captured commands too, as the Python
+		 * daemon keeps its backend's frame (ResidentBackend.frame); another field makes it
+		 * again with its weights kept. Before, every change made the frame anew, its
+		 * weights uploaded and its commands captured again: 63-78 ms of each frame whose
+		 * letterbox came or went, at a field of 448x320 (2026-12-12). */
+		int keep = p->frame_live && p->frame.height == nh && p->frame.width == nw;
+		pipe_clear_image(p);
+		if (!keep) {
+			int made = p->frame_live
+				? nr_resident_frame_resize(&p->frame, p->rt, p->st, nh, nw, 1, err, err_cap)
+				: nr_resident_frame_init(&p->frame, p->rt, p->st, nh, nw, 1, err, err_cap);
+			p->frame_live = made == 0;
+			if (made != 0) return -1;
+			p->frames_made++;
+			if (p->frame.weights_uploaded) p->weights_made++;
+		}
 		if (nr_resident_frame_capture(&p->frame, err, err_cap) < 0) {
 			pipe_clear(p);
 			return -1;
 		}
-		if (nr_img_prep_init(&p->prep, p->rt, width, height, vk_format, iw, ih, nw, nh,
-				     crop, 1, 0, err, err_cap) != 0) {
+		if (nr_img_prep_init_noise(&p->prep, p->rt, width, height, vk_format, iw, ih, nw, nh,
+					   crop, 0, pipe_noise(p, nh, nw, 0), err, err_cap) != 0) {
 			pipe_clear(p);
 			return -1;
 		}
@@ -3163,6 +3238,10 @@ void nr_img_pipe_free(struct nr_img_pipe *p)
 	free(p->mask_host);
 	p->mask_host = NULL;
 	p->mask_bytes = 0;
+	for (int i = 0; i < NR_NOISE_KEPT; ++i) {
+		free(p->noise[i].halves);
+		p->noise[i].halves = NULL;
+	}
 	nr_img_stats_free(&p->stats);
 }
 

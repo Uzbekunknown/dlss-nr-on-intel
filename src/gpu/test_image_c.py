@@ -323,6 +323,21 @@ def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unuse
                         )
                     meta_lines = (t / "meta.txt").read_text(encoding="utf-8").splitlines()
                     assert len(meta_lines) == len(expected_list)
+                    # One network frame a field: a crop, size or format that leaves the field as
+                    # it was keeps it (frames 4 and 6), and another field makes one with the
+                    # weights kept (5, then the motion frames'), so the weights are uploaded
+                    # once. Each change made a frame and uploaded them before (2026-12-12).
+                    fields, made, last_field = [], 0, None
+                    for _, _, exp_meta in expected_list:
+                        made += exp_meta["network"] != last_field
+                        last_field = exp_meta["network"]
+                        fields.append(made)
+                    counts = [dict(kv.split("=") for kv in m.split()) for m in meta_lines]
+                    got_made = [int(c["made"]) for c in counts]
+                    got_uploads = [int(c["uploads"]) for c in counts]
+                    assert got_made == fields and got_uploads == [1] * len(counts), (
+                        f"{mode_name}: network frames made {got_made}, expected {fields}; the "
+                        f"weights uploaded {got_uploads[-1]} times, expected once")
                     for idx, (mline, (exp_b, exp_n, exp_meta)) in enumerate(
                         zip(meta_lines, expected_list)
                     ):

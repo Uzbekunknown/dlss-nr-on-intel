@@ -619,12 +619,12 @@ static int cmd_run_pipeline(int argc, char **argv)
 		char chg_str[32];
 		if (pipe.last.has_change) snprintf(chg_str, sizeof(chg_str), "%.9g", pipe.last.change);
 		else snprintf(chg_str, sizeof(chg_str), "off");
-		fprintf(mf, "turn=%d crop=%d,%d,%d,%d cut=%.9g chg=%s hist=%d mot=%d cut_over=%d joined=%d in_c=%d hframes=%d acq=%d rel=%d\n",
+		fprintf(mf, "turn=%d crop=%d,%d,%d,%d cut=%.9g chg=%s hist=%d mot=%d cut_over=%d joined=%d in_c=%d hframes=%d acq=%d rel=%d made=%u uploads=%u\n",
 			turn, pipe.last.crop.top, pipe.last.crop.bottom, pipe.last.crop.left, pipe.last.crop.right,
 			pipe.last.cut, chg_str,
 			pipe.last.history, pipe.last.motion, pipe.last.cut_over,
 			pipe.last.joined, pipe.last.in_c, pipe.history_frames,
-			own.acquired, own.released);
+			own.acquired, own.released, pipe.frames_made, pipe.weights_made);
 
 		if (tmp_mot >= 0) xmx_buf_destroy(tmp_mot);
 		if (!reuse_buf) xmx_buf_destroy(raw_buf);

@@ -1864,12 +1864,25 @@ static int load_all_weights(struct nr_resident_frame *f, const struct nr_safeten
 	return 0;
 }
 
-int nr_resident_frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
-			   const struct nr_safetensors *st, int height, int width,
-			   int device_image_io, char *err, size_t err_cap)
+/* The capabilities a frame's device weights are made under: the runtime's switches. */
+static void frame_weight_caps(struct nr_weight_caps *caps, const struct nr_rt *rt)
+{
+	nr_weight_caps_from_runtime(caps, rt->fuse_branched_ffn);
+	caps->e4m3_weights = rt->e4m3_weights;
+	caps->weights_by_column = rt->weights_by_column;
+}
+
+/* `moved`: device weights made before, under this runtime's capabilities, which the frame takes
+ * over in place of an upload of its own (nr_resident_frame_resize); freed here if the frame
+ * cannot be made. */
+static int frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
+		      const struct nr_safetensors *st, int height, int width,
+		      int device_image_io, struct nr_device_weights *moved,
+		      char *err, size_t err_cap)
 {
 	if (!f || !rt || !st || height <= 0 || width <= 0 || height % 16 != 0 || width % 16 != 0) {
 		set_err(err, err_cap, "invalid ResidentFrame dimensions (%dx%d)", width, height);
+		if (moved) nr_device_weights_free(moved);
 		return -1;
 	}
 	memset(f, 0, sizeof *f);
@@ -1883,12 +1896,15 @@ int nr_resident_frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
 	f->captured_graph = -1;
 	arena_init(&f->arena, rt->use_scratch_arena);
 
-	struct nr_weight_caps caps;
-	nr_weight_caps_from_runtime(&caps, rt->fuse_branched_ffn);
-	caps.e4m3_weights = rt->e4m3_weights;
-	caps.weights_by_column = rt->weights_by_column;
-	if (nr_device_weights_init(&f->weights, st, &caps, err, err_cap) != 0) goto fail;
-	if (load_all_weights(f, st, err, err_cap) != 0) goto fail;
+	f->weights_uploaded = moved == NULL;
+	if (moved) {
+		f->weights = *moved;
+	} else {
+		struct nr_weight_caps caps;
+		frame_weight_caps(&caps, rt);
+		if (nr_device_weights_init(&f->weights, st, &caps, err, err_cap) != 0) goto fail;
+		if (load_all_weights(f, st, err, err_cap) != 0) goto fail;
+	}
 
 	/* Compute level extents */
 	int h = height, w = width;
@@ -1950,6 +1966,31 @@ int nr_resident_frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
 fail:
 	nr_resident_frame_free(f);
 	return -1;
+}
+
+int nr_resident_frame_init(struct nr_resident_frame *f, struct nr_rt *rt,
+			   const struct nr_safetensors *st, int height, int width,
+			   int device_image_io, char *err, size_t err_cap)
+{
+	return frame_init(f, rt, st, height, width, device_image_io, NULL, err, err_cap);
+}
+
+static void frame_release(struct nr_resident_frame *f);
+
+int nr_resident_frame_resize(struct nr_resident_frame *f, struct nr_rt *rt,
+			     const struct nr_safetensors *st, int height, int width,
+			     int device_image_io, char *err, size_t err_cap)
+{
+	if (!f) return frame_init(f, rt, st, height, width, device_image_io, NULL, err, err_cap);
+	struct nr_weight_caps caps;
+	frame_weight_caps(&caps, rt);
+	if (f->rt != rt || memcmp(&caps, &f->weights.caps, sizeof caps) != 0) {
+		nr_resident_frame_free(f);
+		return frame_init(f, rt, st, height, width, device_image_io, NULL, err, err_cap);
+	}
+	struct nr_device_weights kept = f->weights;
+	frame_release(f);
+	return frame_init(f, rt, st, height, width, device_image_io, &kept, err, err_cap);
 }
 
 int nr_resident_frame_input_buf(const struct nr_resident_frame *f)
@@ -2050,9 +2091,9 @@ static void destroy_buf(int *id)
 	}
 }
 
-void nr_resident_frame_free(struct nr_resident_frame *f)
+/* Everything of a frame but its device weights. */
+static void frame_release(struct nr_resident_frame *f)
 {
-	if (!f) return;
 	if (f->captured_graph >= 0) {
 		xmx_graph_destroy(f->captured_graph);
 		f->captured_graph = -1;
@@ -2069,5 +2110,11 @@ void nr_resident_frame_free(struct nr_resident_frame *f)
 	destroy_buf(&f->cur_b);
 	destroy_buf(&f->raw_a);
 	destroy_buf(&f->pub_a);
+}
+
+void nr_resident_frame_free(struct nr_resident_frame *f)
+{
+	if (!f) return;
+	frame_release(f);
 	nr_device_weights_free(&f->weights);
 }

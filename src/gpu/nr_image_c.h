@@ -155,6 +155,13 @@ int nr_img_prep_init(struct nr_img_prep *p, const struct nr_rt *rt,
 		     int inner_w, int inner_h, int network_w, int network_h,
 		     const struct nr_crop *crop, int with_noise, int frame_index,
 		     char *err, size_t err_cap);
+/* As nr_img_prep_init with the noise, its halves made before at this field and frame index
+ * (nr_deterministic_noise_f16); NULL makes them, as nr_img_prep_init does. */
+int nr_img_prep_init_noise(struct nr_img_prep *p, const struct nr_rt *rt,
+			   int width, int height, int vk_format,
+			   int inner_w, int inner_h, int network_w, int network_h,
+			   const struct nr_crop *crop, int frame_index, const uint16_t *noise_f16,
+			   char *err, size_t err_cap);
 int nr_img_prep_record_resample(const struct nr_img_prep *p, int source_buf, int target_buf,
 				char *err, size_t err_cap);
 int nr_img_prep_record(const struct nr_img_prep *p, int raw_buf, int target_buf,
@@ -395,6 +402,8 @@ struct nr_fg_entry {
 	int graph_id;
 };
 
+#define NR_NOISE_KEPT 4
+
 struct nr_img_pipe {
 	struct nr_rt *rt;
 	const struct nr_safetensors *st;
@@ -413,6 +422,19 @@ struct nr_img_pipe {
 	int mask_buf;
 	uint64_t mask_bytes;
 	uint8_t *mask_host;
+	/* The noise channels' halves at the last NR_NOISE_KEPT network fields, the least recently
+	 * used given up first, kept as the Python daemon keeps its (nr_frame._cached_noise, eight):
+	 * a crop change makes the preparation again, and the noise took 8 ms of it at 448x320. */
+	struct nr_noise_kept {
+		uint16_t *halves;
+		int h, w, index;
+		uint64_t used;
+	} noise[NR_NOISE_KEPT];
+	uint64_t noise_clock;
+	/* The network frames this pipeline has made, one a field, and how many of them uploaded
+	 * the weights; the others took them from the frame before (test_image_c reads both). */
+	uint32_t frames_made;
+	uint32_t weights_made;
 
 	/* Environment / feature toggles */
 	int history_swap;
