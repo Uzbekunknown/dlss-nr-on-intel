@@ -116,6 +116,7 @@ CHECKS = [
     exe("work/test_daemon_c", "cpu"),
     py("tests/daemon/test_daemon_c.py", kind="heavy"),
     py("tests/ipc/test_gpu_transport.py", kind="cpu"),
+    exe("work/test_gpu_rpc_linux", "cpu", system="posix"),
     # The GPU transport's export and import between two processes, Linux's descriptors; Windows' runs
     # in CTest's opt-in GPU smoke (gpu_win32_interop).
     py("tests/ipc/test_gpu_interop.py", kind="gpu", system="posix"),

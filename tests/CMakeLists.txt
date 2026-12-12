@@ -103,6 +103,10 @@ if(WIN32)
     endforeach()
   endif()
 else()
+  nr_fixture(test_gpu_rpc_linux ipc/test_gpu_rpc_linux.c)
+  target_include_directories(test_gpu_rpc_linux PRIVATE "${PROJECT_SOURCE_DIR}/src/ipc")
+  target_link_libraries(test_gpu_rpc_linux PRIVATE Threads::Threads)
+
   nr_fixture(test_gpu_interop ipc/test_gpu_interop.c)
   target_include_directories(test_gpu_interop PRIVATE "${PROJECT_SOURCE_DIR}/src/ipc")
   target_link_libraries(test_gpu_interop PRIVATE nr_vulkan)
@@ -220,6 +224,8 @@ set_tests_properties(layer_daemon_c PROPERTIES
   DEPENDS layer_daemon_c_host)
 
 if(NOT WIN32)
+  nr_test(layer_gpu_rpc_linux "$<TARGET_FILE:test_gpu_rpc_linux>")
+  set_tests_properties(layer_gpu_rpc_linux PROPERTIES LABELS "host")
   nr_test(gpu_fd_interop "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/ipc/test_gpu_interop.py"
     --executable "$<TARGET_FILE:test_gpu_interop>")
   set_tests_properties(gpu_fd_interop PROPERTIES LABELS "gpu"

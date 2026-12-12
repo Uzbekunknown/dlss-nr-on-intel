@@ -217,7 +217,9 @@ static int nr_gpu_rpc(const char *socket_path, const struct nr_gpu_packet *packe
 #include <unistd.h>
 #include "nr_gpu_wire.h"
 
+#ifndef NR_GPU_RPC_TIMEOUT_MS
 #define NR_GPU_RPC_TIMEOUT_MS 10000u
+#endif
 #define NR_GPU_RPC_MAX_FDS 4u
 
 static inline uint64_t nr_gpu_rpc_now_ms(void)
@@ -327,33 +329,51 @@ static inline int nr_gpu_rpc_peer_fds(const char *socket_path, const struct nr_g
         if (s < 0) return 0;
         if (connect(s, (const struct sockaddr *)&address, sizeof address) == 0) break;
         int error = errno;
-        if (error == EINPROGRESS || error == EAGAIN) {
-            /* A full backlog: wait for the connection to finish, then read its result. */
+        if (error == EINPROGRESS) {
+            /* Wait for an asynchronous connect to finish, then read its result. */
             int pending = 0;
             socklen_t size = sizeof pending;
-            if (nr_gpu_rpc_ready(s, POLLOUT, deadline)
-                && !getsockopt(s, SOL_SOCKET, SO_ERROR, &pending, &size) && !pending) break;
-            error = errno ? errno : pending;
+            if (nr_gpu_rpc_ready(s, POLLOUT, deadline)) {
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &pending, &size) != 0) error = errno;
+                else if (pending == 0) break;
+                else error = pending;
+            } else if (errno == EPIPE
+                       && getsockopt(s, SOL_SOCKET, SO_ERROR, &pending, &size) == 0 && pending != 0) {
+                error = pending;
+            } else {
+                error = errno;
+            }
         }
         close(s);
         s = -1;
+        /* On Linux AF_UNIX SOCK_NONBLOCK, a full listen backlog returns EAGAIN immediately
+         * without starting an async connect: close, pause, and retry until the deadline. */
         if (error != ENOENT && error != ECONNREFUSED && error != EAGAIN && error != EINPROGRESS
             && error != EINTR) {
             errno = error; return 0;
         }
         uint64_t now = nr_gpu_rpc_now_ms();
         if (now >= deadline) { errno = ETIMEDOUT; return 0; }
-        struct timespec pause = {0, 10000000};
+        uint64_t wait_ms = deadline - now;
+        if (wait_ms > 10u) wait_ms = 10u;
+        struct timespec pause = {0, (long)(wait_ms * 1000000u)};
         nanosleep(&pause, NULL);
     }
     /* struct ucred's layout, which glibc declares only under _GNU_SOURCE. */
     struct { pid_t pid; uid_t uid; gid_t gid; } credentials;
     socklen_t size = sizeof credentials;
-    uint32_t server_pid = 0;
-    if (!getsockopt(s, SOL_SOCKET, SO_PEERCRED, &credentials, &size) && size == sizeof credentials) {
-        if (credentials.uid != getuid()) { close(s); errno = EACCES; return 0; }
-        server_pid = credentials.pid > 0 ? (uint32_t)credentials.pid : 0u;
+    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0) {
+        int error = errno ? errno : EACCES;
+        close(s);
+        errno = error;
+        return 0;
     }
+    if (size != sizeof credentials || credentials.uid != getuid()) {
+        close(s);
+        errno = EACCES;
+        return 0;
+    }
+    uint32_t server_pid = credentials.pid > 0 ? (uint32_t)credentials.pid : 0u;
     if (peer_pid) *peer_pid = server_pid;
     struct nr_gpu_header header = {NR_GPU_MAGIC, packet->width, packet->height, packet->format};
     struct nr_gpu_reply received;
