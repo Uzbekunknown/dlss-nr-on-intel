@@ -38,6 +38,7 @@ DELIBERATE = {
     # notes/ptx-kernel-configs.md and notes/MODEL-SPEC.txt rest on. Owner's call, and
     # the reasoning is in notes/phase58-before-publishing.md.
     "notes/reference/ptx-demangled.txt",
+    "notes/ptx-demangled.txt",
     # Dear ImGui 1.93.0, vendored whole and byte-identical to upstream - MIT, and
     # `check_imgui_pristine.py` proves the copy unmodified against the release ZIP. The
     # build compiles six of these files; the size limit is about what nobody meant to
@@ -49,19 +50,17 @@ DELIBERATE = {
     "third_party/imgui/imgui_tables.cpp",
     "third_party/imgui/imgui_widgets.cpp",
     # libxmx, the GPU runtime: one translation unit on purpose, its state one static struct that
-    # every entry point reads, and the export lists written from it whole. It passed 200 KB on
-    # 2026-12-03 with that day's per-driver switches; its comments are the record of why each
-    # path is on where it is, so they stay rather than being trimmed to fit (HANDOFF, 12-03).
+    # every entry point reads, and the export lists written from it whole.
     "src/engine/libxmx.c",
+    "src/gpu/libxmx.c",
     # The setup window: its XAML, its texts in four languages and its self-test in one script on
-    # purpose, the one file NR-Setup.exe runs and a release ships beside it. It passed 200 KB on
-    # 2026-12-03 with the list of games, most of it the four languages' texts.
+    # purpose, the one file NR-Setup.exe runs and a release ships beside it.
     "packaging/windows/windows-wizard.ps1",
+    "dist-tools/windows-wizard.ps1",
     # NR's DirectX 12 proxy: one translation unit on purpose, which the FSR 3.1 proxy, the replay
-    # and the deferred mode's prototype each include whole, its state in a few static structs. It
-    # passed 200 KB on 2026-12-08 with the game's exposure texture read back (#59); its comments
-    # say why each pass and state is as it is, so they stay rather than being trimmed to fit.
+    # and the deferred mode's prototype each include whole, its state in a few static structs.
     "src/dx12/nr_xess.c",
+    "src/xess/nr_xess.c",
 }
 # Before/after comparison frames, on the orphan `media` branch so the code history stays
 # text only. Each one is chosen by the owner, not by whoever builds the image — they are

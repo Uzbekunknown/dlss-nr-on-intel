@@ -34,11 +34,10 @@
 
 ## Active Priorities / Open Work
 
-1. **Repository restructure (in progress on branch `restructure`):** Clean modular `src/`, separated `tests/`, unified `packaging/` & `tools/`, modular CMake, refreshed docs, verified in CI (Linux + Windows).
-2. **Windows C daemon validation:** Run `nr_daemon.exe` GPU/parity/game tests on Intel Windows driver (`test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 game), then make C daemon default on Windows releases.
-3. **Linux DX12 / VKD3D-Proton coverage:** Verify GPU shared transport on a DX12 game through VKD3D-Proton.
-4. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.
-5. **Hardware breadth:** Track Arc A-series reports via `nr_gpu_probe` (`coopmat_probe`).
+1. **Windows C daemon validation:** Run `nr_daemon.exe` GPU/parity/game tests on Intel Windows driver (`test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 game), then make C daemon default on Windows releases.
+2. **Linux DX12 / VKD3D-Proton coverage:** Verify GPU shared transport on a DX12 game through VKD3D-Proton.
+3. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.
+4. **Hardware breadth:** Track Arc A-series reports via `nr_gpu_probe` (`coopmat_probe`).
 
 ## Research & History Pointers
 

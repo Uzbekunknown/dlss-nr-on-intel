@@ -132,6 +132,7 @@ def check_frame_lines(texe: pathlib.Path) -> None:
     import contextlib
     import io
     sys.path.insert(0, str(ROOT / "packaging" / "windows"))
+    sys.path.insert(0, str(ROOT / "tests" / "checks"))
     import player_reports
     import windows_wizard_core
 
@@ -561,7 +562,7 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
         answers = {}
         for name, command in (
             ("C", [str(dexe)]),
-            ("Python", [sys.executable, str(ROOT / "src" / "layer" / "nr_daemon.py")]),
+            ("Python", [sys.executable, str(ROOT / "src" / "daemon" / "nr_daemon.py")]),
         ):
             endpoint = make_endpoint(tmp, f"same-{name.lower()}")
             proc = subprocess.Popen(

@@ -17,7 +17,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "src/engine"), str(ROOT / "src/ref"), str(ROOT / "src/daemon"), str(ROOT / "src/ipc")]
+sys.path[:0] = [str(ROOT / "src/engine"), str(ROOT / "src/ref"), str(ROOT / "src/daemon"), str(ROOT / "src/ipc"), str(ROOT / "tests/daemon")]
 
 
 def receive(connection, count):
