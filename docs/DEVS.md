@@ -35,7 +35,7 @@ probably already in `tools/bench/`.
 
 The pass is the same on both: the same weights, the same graph and the same ten settings,
 and since 2026-10-01 Intel's Windows driver and Mesa compute the graph bit for bit alike
-(`notes/phase71-intel-windows-driver.md`). What differs is everything around it:
+(`notes/archive/phases/phase71-intel-windows-driver.md`). What differs is everything around it:
 
 | | Windows | Linux |
 | --- | --- | --- |
@@ -152,7 +152,7 @@ stored in the DLL as FP8 E4M3, one byte each, and decoded to FP16. The reader ch
 and reading it as dense FP16 gives values correlating -0.02 with the truth.
 
 Network B, NVIDIA's smaller model, comes in `nvngx_dlssnr.dll` 310.9.16 and later. Take it out
-of the same DLL, and start the daemon with `NR_PRESET=B` to run it (`notes/phase72-preset-b.md`):
+of the same DLL, and start the daemon with `NR_PRESET=B` to run it (`notes/archive/phases/phase72-preset-b.md`):
 
 ```sh
 python3 packaging/release/unpack_preset.py /path/to/nvngx_dlssnr.dll work/mlxw/dlssnr-b-logical.safetensors
@@ -323,7 +323,7 @@ game ──presents──▶ Vulkan layer ──socket──▶ daemon ──▶
   to a ViT-1D bottleneck and back, 71 blocks, recovered from the DLL's intact RTTI,
   anchored on MLX-DLSS's independent extraction of the same binary, and corrected where it
   and the vendor's differ against OpenDLSS-NR, which claims the vendor's own arithmetic.
-  Network B is the same graph at depth 2 in every stage: 31 blocks (`notes/phase72-preset-b.md`).
+  Network B is the same graph at depth 2 in every stage: 31 blocks (`notes/archive/phases/phase72-preset-b.md`).
 - **Every GEMM runs on XMX** in FP16 with FP32 accumulate, through cooperative matrix.
   The whole graph is resident: operands travel as 64-bit addresses in push constants, and
   activations never come back to the host.
@@ -357,16 +357,16 @@ head merge, Q/K normalisation and the window partition into the QKV projection's
 epilogue and loads, the narrow blocks' feed-forward into one kernel and the full-resolution
 glue into fewer passes took a 1280x720 frame from 445 to 231 ms at the time, 48 %, with every
 output bit-identical
-(`notes/improve-fusions.md`, `notes/improve-qkv-epilogue.md`). The other thing that moved it
+(`notes/archive/improve/improve-fusions.md`, `notes/archive/improve/improve-qkv-epilogue.md`). The other thing that moved it
 was shared memory, which decides how many workgroups a core holds: 128 KB between them,
 each share rounded up to 1, 2, 4 ... KB. Window attention at 3104 bytes took 4 KB and so half
 the core's threads, and at exactly 2 KB is 18 % faster; the staged GEMM at 15.5 KB took 16
-and half the threads too (`notes/improve-shared-memory.md`, which also has a driver quirk
+and half the threads too (`notes/archive/improve/improve-shared-memory.md`, which also has a driver quirk
 that makes some *smaller* declarations slower). With the one-pass window blocks and
 bottleneck attention since, a full-scale 1280x720 frame is about 150 ms end to end and the
 live sizes 25-27 ms. What bounds the GEMMs now is the register file: Xe2's 256-register mode
 can be reached with a small Mesa patch, and with these kernels it is slower
-(`notes/improve-large-grf.md`).
+(`notes/archive/improve/improve-large-grf.md`).
 
 ## What it looks like, measured
 
@@ -590,7 +590,7 @@ since a deleted file still ships with a repository.
 
 **On GitHub** (`.github/workflows/checks.yml`), every push to `newnr` and every pull request is
 built on Linux with gcc and on Windows with MSVC (`build_win.bat`, x64 and x86, and
-`src\xess\build_xess.bat`), failing on any warning, and both run `run_tests.py --only cpu`: the
+`packaging\windows\build_xess.bat`), failing on any warning, and both run `run_tests.py --only cpu`: the
 checks that open no GPU and need no weights, with MLX-DLSS's code at the commit above. Those
 machines have no GPU and never get NVIDIA's files, so the GPU checks, the network, timings and
 games do not run there: a green run on GitHub is not `make test`.

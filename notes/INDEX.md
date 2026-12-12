@@ -8,12 +8,12 @@ the traps, and **`docs/ARCHITECTURE.md`** for the recovered network as a specifi
 rather than as archaeology. This index is for going deeper on one question.
 
 Historical files are organized under:
-- `notes/reference/` — static PTX/PE/tensor/coopmat tables and reproduction guides (`ptx-*`, `tensor-table.txt`, `rdata-strings.txt`, `reproduce.md`, `reviewing.md`)
+- `notes/reference/` — static PTX/PE/tensor/coopmat tables and reproduction guides (`ptx-*`, `reference/tensor-table.txt`, `reference/rdata-strings.txt`, `reference/reproduce.md`, `reference/reviewing.md`)
 - `notes/archive/phases/` — `phase0-*.md` through `phase76-*.md`
 - `notes/archive/improve/` — `improve-*.md`
-- `notes/archive/topics/` — dated deep dives (`gpu-*`, `hw-coopmat.md`, `opendlss-reference.md`, `players-20261103.md`, `windows-*`, `minimum-requirements.md`)
+- `notes/archive/topics/` — dated deep dives (`gpu-*`, `archive/topics/hw-coopmat.md`, `archive/topics/opendlss-reference.md`, `archive/topics/players-20261103.md`, `windows-*`, `archive/topics/minimum-requirements.md`)
 - `notes/archive/handoff/` — historical `HANDOFF-*.md` and `CLAUDE-*.md` snapshots
-- `notes/measurements/` — structured benchmark data (`players.json`)
+- `notes/measurements/` — structured benchmark data (`measurements/players.json`)
 
 Notes are the record of what was *measured*, including measurements that turned out
 wrong. Where a note is superseded it says so at the top and is kept anyway: several of
@@ -24,148 +24,150 @@ disproved.
 
 | note | what it settles |
 | --- | --- |
-| `phase76-render-scale-against-nvidia.md` | render scale against NVIDIA's full picture: its 310.9.16 DLL has no smaller network that runs (`ScalingRatio` is an output, 1.0 or 0.85; the evaluation's ratio is fixed at 1.0); on a smaller frame the model, NVIDIA's own included, draws a different change (its half-size picture 0.74-0.78 of its full one), so 0.5 leaves 55-60 % of NVIDIA's change unreproduced and 0.4 68 %, against 11 % at full size, and the upscale costs only 0.01; at one cost B at a higher scale beats A at a lower |
-| `phase75-inside-the-network.md` | NVIDIA's network from inside: 156 launches for A and 80 for B, its scratch and its two E4M3 layouts (`[c/16][h][w][16]`, and `mma.m16n8k32` A fragments over 4x4 pixel blocks); its activations against ours at every stage; each of our encoder blocks on its own input within 1-3.4 % of its output, the head and the composition within 0.08 of a level: the residual is those small differences compounded, not FP16 accumulation |
-| `phase74-vendor-parity.md` | NVIDIA's own DLL run on an RTX 5060 Ti on frames of our choosing, no game needed: our A and B against the vendor's, 0.989-0.997 correlation of the change and a residual of 6-13 % of it on 18 frames of three games, Hogwarts Legacy's among them (a desktop capture 0.985); how it runs (the snippet in the NGX core's place under Wine, MSVC's parameter vtable, NvAPI through dxvk-nvapi), presets numbered from 1, the defaults our `standard`; the knobs away from their defaults (the DLL clamps `Intensity` at 1, and the skin strength acts only with `UseAutoMask`); history over eight frames and a pan with motion vectors, `MVec` read as our motion |
-| `phase45-frame-profile.md` | where every millisecond of a frame goes, per pass, from GPU timestamps |
-| `players-20261103.md` | every player's report to 11-03 as data (`measurements/players.json`): eleven A-series cards compute NR's shape exactly and a Pro B70 offers it natively; the network on each GPU as a fixed part and a part per megapixel, the A770's fixed part ~55 us a pass and half of a frame at 1280x720, so it plays level with this laptop there; a B580 3.9x faster than an A770 at that size; where a game's frame goes on the GPU path and on the CPU path; and the speed test's round trip still measuring the CPU path |
-| `phase47-live-mode.md` | the live mode, 10.6 fps at 512x288, and the bottleneck leaving the graph |
-| `phase38-there-was-no-bug.md` | the "driver bug" that shaped three phases does not exist |
-| `phase9-numerics.md` | why bit-identical agreement with a CPU reference is impossible here |
-| `opendlss-reference.md` | a second implementation that claims the vendor's own arithmetic, runnable here: where ours differs from it by specification; the decoder skips a block early and six more places MLX-DLSS's graph computed something else — a raw value into four GEMMs, block 30's pool, the wide blocks' and the ViT's publishes, the ViT's own attention — found step by step and fixed; our head against its now RGB corr 0.98-0.997, 0.5-1.9 levels of 255, and what is left is arithmetic; and the padded field — every field with both sides a multiple of 256 draws a 25-30 % weaker pass, 1280x720 ran on one, and the vendor's rule steps around it |
-| `reviewing.md` | how to run `/ultrareview` on this repo without wasting a run |
-| `windows-dump-measurements-20261010.md` | the raw-dump measurements, warm-up rules and limits of rounded timing logs |
-| `windows-first-releases-20261009.md` | the first Windows releases, elevation tests and the original tester diagnosis |
-| `gpu-only-20261014.md` | strict same-Arc pixel residency; complete 1080p/1440p present measurements, GPU metadata reductions and failure checks |
-| `gpu-frame-stages-20261013.md` | Windows CPU/GPU image-stage comparison, scopes, allocation probe and negative high-resolution E4M3 results |
-| `archive/HANDOFF-until-2026-10-07.md` | HANDOFF's dated entries from the first render to PR #9, moved out word for word on 2026-10-14: history, and the evidence HANDOFF's open items point to |
-| `archive/HANDOFF-2026-10-08-to-2026-10-15.md` | HANDOFF's dated entries from the Windows release's preparation to 0.0.1.2, moved out word for word on 2026-10-30 |
-| `archive/HANDOFF-2026-10-16-to-2026-10-28.md` | HANDOFF's dated entries from DirectX 12 through the game's XeSS and preset B to a daemon restarted under the game, with PR #20's review rounds, moved out word for word on 2026-11-01 |
-| `archive/HANDOFF-2026-10-30-to-2026-10-31.md` | HANDOFF's dated entries from PR #20's network swap in DirectX 12 to the GPU report for Arc A-series owners, with DirectX 12 through the release, 0.0.2 and the panel inside DirectX 12, moved out word for word on 2026-11-04 |
-| `archive/HANDOFF-2026-11-01-to-2026-11-04.md` | HANDOFF's dated entries from the 0.0.3 release to `6ef670e` in Mortal Kombat 11, with 0.0.3.1, the Arc A-series reports, the players' data and the staged GEMM's walk order, and the Open items closed by 11-11, moved out word for word on 2026-11-11 |
-| `archive/HANDOFF-2026-11-05-to-2026-11-06.md` | HANDOFF's dated entries from the Windows release's own Python to the daemon keeping the panel's unsaved edits, with 0.0.4, NR through OptiScaler in Hogwarts and the FSR 3.1 design, the panel's frame counter and its present on a semaphore, Hogwarts Legacy's DLSS 5 update with the `hogwarts` profile, and 0.0.5's release, moved out word for word on 2026-11-11 |
-| `archive/HANDOFF-2026-11-08-to-2026-11-19.md` | HANDOFF's dated entries from `cleanup` with `newnr` merged in to `alchemist` merged with `newnr`: the GPU path's frame around the network, the E4M3 and by-column weights, PRs #39 to #41 and #45, INT8 measured again, 0.0.6 with FSR 3.1, the edit cache's first build, DirectX 12 on the game's own data, the Arc A-series switch, with the Open items closed by 11-21 after them, moved out word for word on 2026-11-21 |
-| `archive/HANDOFF-2026-11-16-to-2026-11-21.md` | HANDOFF's dated entries from the fused kernels' timings on Mesa to NVIDIA's network, its knobs and its history against ours: the fused kernels' layout per driver, the 8-bit outputs in DirectX 12, the edit cache and 0.0.7, issues #47-#50, NVIDIA's own DLL as a reference; moved out on 2026-11-27, without what concerned the maintainers' own machines and conversations |
-| `archive/HANDOFF-2026-11-22-to-2026-12-03.md` | HANDOFF's dated entries from the half accumulator timed again on Mesa to release 0.0.8 checked on Windows: E4M3 by a magic constant, the GPU path's frame in two submissions and in C, NR in front of OptiScaler v10's custom upscalers (#53), the steady frames off the pipe in C, `shrink`, the speed test on the GPU path and the shape check (#48), one build with CMake, the 12-03 kernels and 0.0.8's setup window, moved out word for word on 2026-12-08 |
+| `archive/phases/phase76-render-scale-against-nvidia.md` | render scale against NVIDIA's full picture: its 310.9.16 DLL has no smaller network that runs (`ScalingRatio` is an output, 1.0 or 0.85; the evaluation's ratio is fixed at 1.0); on a smaller frame the model, NVIDIA's own included, draws a different change (its half-size picture 0.74-0.78 of its full one), so 0.5 leaves 55-60 % of NVIDIA's change unreproduced and 0.4 68 %, against 11 % at full size, and the upscale costs only 0.01; at one cost B at a higher scale beats A at a lower |
+| `archive/phases/phase75-inside-the-network.md` | NVIDIA's network from inside: 156 launches for A and 80 for B, its scratch and its two E4M3 layouts (`[c/16][h][w][16]`, and `mma.m16n8k32` A fragments over 4x4 pixel blocks); its activations against ours at every stage; each of our encoder blocks on its own input within 1-3.4 % of its output, the head and the composition within 0.08 of a level: the residual is those small differences compounded, not FP16 accumulation |
+| `archive/phases/phase74-vendor-parity.md` | NVIDIA's own DLL run on an RTX 5060 Ti on frames of our choosing, no game needed: our A and B against the vendor's, 0.989-0.997 correlation of the change and a residual of 6-13 % of it on 18 frames of three games, Hogwarts Legacy's among them (a desktop capture 0.985); how it runs (the snippet in the NGX core's place under Wine, MSVC's parameter vtable, NvAPI through dxvk-nvapi), presets numbered from 1, the defaults our `standard`; the knobs away from their defaults (the DLL clamps `Intensity` at 1, and the skin strength acts only with `UseAutoMask`); history over eight frames and a pan with motion vectors, `MVec` read as our motion |
+| `archive/phases/phase45-frame-profile.md` | where every millisecond of a frame goes, per pass, from GPU timestamps |
+| `archive/topics/players-20261103.md` | every player's report to 11-03 as data (`measurements/players.json`): eleven A-series cards compute NR's shape exactly and a Pro B70 offers it natively; the network on each GPU as a fixed part and a part per megapixel, the A770's fixed part ~55 us a pass and half of a frame at 1280x720, so it plays level with this laptop there; a B580 3.9x faster than an A770 at that size; where a game's frame goes on the GPU path and on the CPU path; and the speed test's round trip still measuring the CPU path |
+| `archive/phases/phase47-live-mode.md` | the live mode, 10.6 fps at 512x288, and the bottleneck leaving the graph |
+| `archive/phases/phase38-there-was-no-bug.md` | the "driver bug" that shaped three phases does not exist |
+| `archive/phases/phase9-numerics.md` | why bit-identical agreement with a CPU reference is impossible here |
+| `archive/topics/opendlss-reference.md` | a second implementation that claims the vendor's own arithmetic, runnable here: where ours differs from it by specification; the decoder skips a block early and six more places MLX-DLSS's graph computed something else — a raw value into four GEMMs, block 30's pool, the wide blocks' and the ViT's publishes, the ViT's own attention — found step by step and fixed; our head against its now RGB corr 0.98-0.997, 0.5-1.9 levels of 255, and what is left is arithmetic; and the padded field — every field with both sides a multiple of 256 draws a 25-30 % weaker pass, 1280x720 ran on one, and the vendor's rule steps around it |
+| `reference/reviewing.md` | how to run `/ultrareview` on this repo without wasting a run |
+| `archive/topics/windows-dump-measurements-20261010.md` | the raw-dump measurements, warm-up rules and limits of rounded timing logs |
+| `archive/topics/windows-first-releases-20261009.md` | the first Windows releases, elevation tests and the original tester diagnosis |
+| `archive/topics/gpu-only-20261014.md` | strict same-Arc pixel residency; complete 1080p/1440p present measurements, GPU metadata reductions and failure checks |
+| `archive/topics/gpu-frame-stages-20261013.md` | Windows CPU/GPU image-stage comparison, scopes, allocation probe and negative high-resolution E4M3 results |
+| `archive/handoff/HANDOFF-until-2026-10-07.md` | HANDOFF's dated entries from the first render to PR #9, moved out word for word on 2026-10-14: history, and the evidence HANDOFF's open items point to |
+| `archive/handoff/HANDOFF-2026-10-08-to-2026-10-15.md` | HANDOFF's dated entries from the Windows release's preparation to 0.0.1.2, moved out word for word on 2026-10-30 |
+| `archive/handoff/HANDOFF-2026-10-16-to-2026-10-28.md` | HANDOFF's dated entries from DirectX 12 through the game's XeSS and preset B to a daemon restarted under the game, with PR #20's review rounds, moved out word for word on 2026-11-01 |
+| `archive/handoff/HANDOFF-2026-10-30-to-2026-10-31.md` | HANDOFF's dated entries from PR #20's network swap in DirectX 12 to the GPU report for Arc A-series owners, with DirectX 12 through the release, 0.0.2 and the panel inside DirectX 12, moved out word for word on 2026-11-04 |
+| `archive/handoff/HANDOFF-2026-11-01-to-2026-11-04.md` | HANDOFF's dated entries from the 0.0.3 release to `6ef670e` in Mortal Kombat 11, with 0.0.3.1, the Arc A-series reports, the players' data and the staged GEMM's walk order, and the Open items closed by 11-11, moved out word for word on 2026-11-11 |
+| `archive/handoff/HANDOFF-2026-11-05-to-2026-11-06.md` | HANDOFF's dated entries from the Windows release's own Python to the daemon keeping the panel's unsaved edits, with 0.0.4, NR through OptiScaler in Hogwarts and the FSR 3.1 design, the panel's frame counter and its present on a semaphore, Hogwarts Legacy's DLSS 5 update with the `hogwarts` profile, and 0.0.5's release, moved out word for word on 2026-11-11 |
+| `archive/handoff/HANDOFF-2026-11-08-to-2026-11-19.md` | HANDOFF's dated entries from `cleanup` with `newnr` merged in to `alchemist` merged with `newnr`: the GPU path's frame around the network, the E4M3 and by-column weights, PRs #39 to #41 and #45, INT8 measured again, 0.0.6 with FSR 3.1, the edit cache's first build, DirectX 12 on the game's own data, the Arc A-series switch, with the Open items closed by 11-21 after them, moved out word for word on 2026-11-21 |
+| `archive/handoff/HANDOFF-2026-11-16-to-2026-11-21.md` | HANDOFF's dated entries from the fused kernels' timings on Mesa to NVIDIA's network, its knobs and its history against ours: the fused kernels' layout per driver, the 8-bit outputs in DirectX 12, the edit cache and 0.0.7, issues #47-#50, NVIDIA's own DLL as a reference; moved out on 2026-11-27, without what concerned the maintainers' own machines and conversations |
+| `archive/handoff/HANDOFF-2026-11-22-to-2026-12-03.md` | HANDOFF's dated entries from the half accumulator timed again on Mesa to release 0.0.8 checked on Windows: E4M3 by a magic constant, the GPU path's frame in two submissions and in C, NR in front of OptiScaler v10's custom upscalers (#53), the steady frames off the pipe in C, `shrink`, the speed test on the GPU path and the shape check (#48), one build with CMake, the 12-03 kernels and 0.0.8's setup window, moved out word for word on 2026-12-08 |
+| `archive/handoff/HANDOFF-2026-12-03-to-2026-12-12.md` | HANDOFF's dated entries from 0.0.8 through Linux native C daemon, 32-bit/64-bit Linux GPU shared transport (`SCM_RIGHTS` + timeline semaphore sync), live Dead or Alive 5 LR verification, and the 2026-12-12 repository restructure (replaced by root `STATE.md`) |
 | `contrib/README.md` | where a contributor keeps their own journal (`contrib/<github-login>.md`) instead of editing HANDOFF, and what an entry says |
-| `archive/HANDOFF-branches-and-reference-until-2026-11-11.md` | HANDOFF's long "Where things stand" bullets on the releases and the branches, and its reference sections 0 ("The one thing to know"), 2 ("What is solid"), 3 ("Withdrawn") and 5 ("Layout, commands, repo"), moved out word for word on 2026-11-11; HANDOFF keeps a pointer under each number, because other files cite them |
-| `archive/CLAUDE-until-2026-11-04.md` | the brief as written on 2026-09-07 with every correction made to it in place since: the roadmap phase by phase, the weight format as it was got wrong three times, the first hardware probe, the open questions and where each was answered; moved out word for word on 2026-11-04, when `notes/CLAUDE.md` became a short brief. What older notes cite as "notes/CLAUDE.md" is here |
-| `reproduce.md` | how to run the resident path from a clean checkout |
+| `archive/handoff/HANDOFF-branches-and-reference-until-2026-11-11.md` | HANDOFF's long "Where things stand" bullets on the releases and the branches, and its reference sections 0 ("The one thing to know"), 2 ("What is solid"), 3 ("Withdrawn") and 5 ("Layout, commands, repo"), moved out word for word on 2026-11-11; HANDOFF keeps a pointer under each number, because other files cite them |
+| `archive/handoff/CLAUDE-until-2026-11-04.md` | the brief as written on 2026-09-07 with every correction made to it in place since: the roadmap phase by phase, the weight format as it was got wrong three times, the first hardware probe, the open questions and where each was answered; moved out word for word on 2026-11-04, when "notes/CLAUDE.md" became a short brief. What older notes cite as "notes/CLAUDE.md" is here |
+| `archive/handoff/CLAUDE-2026-11-04-to-2026-12-12.md` | the short agent brief from 2026-11-04 to 2026-12-12, archived when root `CLAUDE.md` and `STATE.md` replaced it |
+| `reference/reproduce.md` | how to run the resident path from a clean checkout |
 
 ## The binary, the weights, the graph
 
 | note | what it settles |
 | --- | --- |
-| `phase0-acquire.md` | provenance of the DLL, cryptographically |
-| `phase1-binary-map.md` | 89 % of the file is weights; no CUDA runtime imports |
-| `phase2-graph-rtti.md` | the layer taxonomy, out of intact MSVC RTTI |
-| `phase3-weight-format.md` | FP16, not FP8 — the figure that was wrong for days |
-| `phase3-ptx-unlock.md` | the `.data` containers are Zstandard and decompress to PTX |
-| `phase3-architecture.md` | five encoder/decoder stages, ViT-1D bottleneck, 32 per head |
-| `phase3-execution-order.md` | our decode is byte-identical to a capture from real RTX hardware |
-| `phase6-mlx-dlss-unpack.md` | **the container is packed backend payloads, not dense FP16** |
-| `phase3-block-layout.md`, `-block-internals.md` | the ordered layout inside each block family |
-| `phase3-bias-region.md` | the 128C region is the attention bias, in a 12-bit permutation |
-| `phase5-softmax-found.md` | the attention is a softmax, hand-rolled in `f16x2` |
-| `phase5-attn-scale-fp32.md` | `attn_scale` is FP32 per head |
+| `archive/phases/phase0-acquire.md` | provenance of the DLL, cryptographically |
+| `archive/phases/phase1-binary-map.md` | 89 % of the file is weights; no CUDA runtime imports |
+| `archive/phases/phase2-graph-rtti.md` | the layer taxonomy, out of intact MSVC RTTI |
+| `archive/phases/phase3-weight-format.md` | FP16, not FP8 — the figure that was wrong for days |
+| `archive/phases/phase3-ptx-unlock.md` | the `.data` containers are Zstandard and decompress to PTX |
+| `archive/phases/phase3-architecture.md` | five encoder/decoder stages, ViT-1D bottleneck, 32 per head |
+| `archive/phases/phase3-execution-order.md` | our decode is byte-identical to a capture from real RTX hardware |
+| `archive/phases/phase6-mlx-dlss-unpack.md` | **the container is packed backend payloads, not dense FP16** |
+| `archive/phases/phase3-block-layout.md`, `archive/phases/phase3-block-internals.md` | the ordered layout inside each block family |
+| `archive/phases/phase3-bias-region.md` | the 128C region is the attention bias, in a 12-bit permutation |
+| `archive/phases/phase5-softmax-found.md` | the attention is a softmax, hand-rolled in `f16x2` |
+| `archive/phases/phase5-attn-scale-fp32.md` | `attn_scale` is FP32 per head |
 | `phase5-*` (the rest) | stem, output head, channel order, resampling, I/O structs, narrow blocks |
-| `phase5-no-softmax.md` | **withdrawn** — kept so nobody re-derives it |
-| `phase72-preset-b.md` | 310.9.16's second network, preset B: one builder in `.text` makes both presets from five stage depths, A {4,4,6,8,8} and B {2,2,2,2,2}, so B is A's graph in 31 blocks with A's eight-block bottleneck; the window phases and skips by rule; B's 113.3 M weights unpacked through MLX-DLSS's decoders under A's block numbers; 0.54-0.58 of A's time here, the full-resolution blocks and the bottleneck unchanged; 66 of 120 kernels identical to 310.8's; `DLSSNR.MaskBlendMode`, the one new hint, keeps the automatic skin mask on beside a game's control mask and leaves the default output as it was; B not milder on faces in particular, but about 30 % milder overall under the vendor panel's settings; and a control mask's automatic lanes are −1, not MLX-DLSS's 0; through the daemon B is 4.8 ms + 67 ms a megapixel against A's 11 + 118, and on Linux the GPU's governor clocked a frame with gaps around it down to 700-1200 MHz of 1950 until libxmx asked Mesa for the low-latency strategy (`XMX_LOW_LATENCY`); the network's own flicker does not follow its resolution, and B's is half of A's |
-| `phase73-game-tuning.md` | Hogwarts Legacy's DLSS 5 update ships 310.9.16 unchanged; what the game sets, read out of its executable: Tone 50, Detail 84, Character 27 percent times 0.01 through NVIDIA's Unreal plug-in and Streamline, unchanged into NGX, so tone 0.5, structure 0.84, skin 0.27; the `hogwarts` profile, and the GPU path's automatic-mask lanes |
+| `archive/phases/phase5-no-softmax.md` | **withdrawn** — kept so nobody re-derives it |
+| `archive/phases/phase72-preset-b.md` | 310.9.16's second network, preset B: one builder in `.text` makes both presets from five stage depths, A {4,4,6,8,8} and B {2,2,2,2,2}, so B is A's graph in 31 blocks with A's eight-block bottleneck; the window phases and skips by rule; B's 113.3 M weights unpacked through MLX-DLSS's decoders under A's block numbers; 0.54-0.58 of A's time here, the full-resolution blocks and the bottleneck unchanged; 66 of 120 kernels identical to 310.8's; `DLSSNR.MaskBlendMode`, the one new hint, keeps the automatic skin mask on beside a game's control mask and leaves the default output as it was; B not milder on faces in particular, but about 30 % milder overall under the vendor panel's settings; and a control mask's automatic lanes are −1, not MLX-DLSS's 0; through the daemon B is 4.8 ms + 67 ms a megapixel against A's 11 + 118, and on Linux the GPU's governor clocked a frame with gaps around it down to 700-1200 MHz of 1950 until libxmx asked Mesa for the low-latency strategy (`XMX_LOW_LATENCY`); the network's own flicker does not follow its resolution, and B's is half of A's |
+| `archive/phases/phase73-game-tuning.md` | Hogwarts Legacy's DLSS 5 update ships 310.9.16 unchanged; what the game sets, read out of its executable: Tone 50, Detail 84, Character 27 percent times 0.01 through NVIDIA's Unreal plug-in and Streamline, unchanged into NGX, so tone 0.5, structure 0.84, skin 0.27; the `hogwarts` profile, and the GPU path's automatic-mask lanes |
 
 ## Running it
 
 | note | what it settles |
 | --- | --- |
-| `hw-coopmat.md` | six cooperative-matrix configs, all M=8 N=16, subgroup scope |
-| `phase71-intel-windows-driver.md` | the first Windows session, on Intel's own driver: the fp16 configuration is there (four configs), the compiler folds `packHalf2x16`'s round trip so `half_round` is chosen per driver, the unmerged window attention hangs the engine, the picture is 47-49 dB from Linux's at 1.2-1.4x the graph time, and the two part at the first GEMM because Mesa flushes float16 subnormals by default where Intel's driver keeps them |
-| `phase4-subnormal-flush.md` | subnormal FP16 operands flushed on XMX (premise later corrected; the flush is Mesa's default mode, not the hardware's: `phase71`) |
-| `phase4-accumulation-choice.md` | NVIDIA accumulates in FP16; we use FP32 and are more accurate |
-| `phase7-first-render.md` | the first real frame, with its two adversarial controls |
-| `phase8-xmx-graph.md` | the whole graph on XMX, and the graph is chaotic |
-| `phase15-residency.md` | activations never return to the host |
-| `phase16-hdr.md` | the display codec, so an HDR frame survives the round trip |
-| `phase12-temporal.md` | the temporal gate discriminates: 0.705 right, 0.032 wrong motion |
-| `phase70-post-process.md` | what the vendor does after the network, read from the DLL: `cg2r_post_process_kernel` is a whole grading chain, the styles set three of its values (natural exposure -0.1, contrast -0.25, saturation -0.1; cinematic saturation -0.15) scaled by the tone, and the history is the prediction before any of it, in half |
-| `phase28-frame-replay.md` | one submission a frame, commands reused |
-| `phase27-pipeline-specialization.md` | specialize before believing a register ceiling |
-| `phase32-scratch-and-qk.md` | the scratch arena: 720p from 5041 to 2303 MiB |
-| `improve-large-grf.md` | Xe2's 256-register mode, reached with a three-place Mesa patch: correct at every size, and 13-26 % slower in a frame with kernels tuned for full occupancy; what a win would take |
-| `minimum-requirements.md` | what the system actually needs, by layer, and which line enforces it: the only hard gate is the cooperative-matrix shape on the daemon side, and everything else - GPU transport, the panel, the effect's trigger - degrades instead of refusing. Also the SPIR-V version rule that the panel's build depends on, `VUID-VkShaderModuleCreateInfo-pCode-08737` |
+| `archive/topics/hw-coopmat.md` | six cooperative-matrix configs, all M=8 N=16, subgroup scope |
+| `archive/phases/phase71-intel-windows-driver.md` | the first Windows session, on Intel's own driver: the fp16 configuration is there (four configs), the compiler folds `packHalf2x16`'s round trip so `half_round` is chosen per driver, the unmerged window attention hangs the engine, the picture is 47-49 dB from Linux's at 1.2-1.4x the graph time, and the two part at the first GEMM because Mesa flushes float16 subnormals by default where Intel's driver keeps them |
+| `archive/phases/phase4-subnormal-flush.md` | subnormal FP16 operands flushed on XMX (premise later corrected; the flush is Mesa's default mode, not the hardware's: `phase71`) |
+| `archive/phases/phase4-accumulation-choice.md` | NVIDIA accumulates in FP16; we use FP32 and are more accurate |
+| `archive/phases/phase7-first-render.md` | the first real frame, with its two adversarial controls |
+| `archive/phases/phase8-xmx-graph.md` | the whole graph on XMX, and the graph is chaotic |
+| `archive/phases/phase15-residency.md` | activations never return to the host |
+| `archive/phases/phase16-hdr.md` | the display codec, so an HDR frame survives the round trip |
+| `archive/phases/phase12-temporal.md` | the temporal gate discriminates: 0.705 right, 0.032 wrong motion |
+| `archive/phases/phase70-post-process.md` | what the vendor does after the network, read from the DLL: `cg2r_post_process_kernel` is a whole grading chain, the styles set three of its values (natural exposure -0.1, contrast -0.25, saturation -0.1; cinematic saturation -0.15) scaled by the tone, and the history is the prediction before any of it, in half |
+| `archive/phases/phase28-frame-replay.md` | one submission a frame, commands reused |
+| `archive/phases/phase27-pipeline-specialization.md` | specialize before believing a register ceiling |
+| `archive/phases/phase32-scratch-and-qk.md` | the scratch arena: 720p from 5041 to 2303 MiB |
+| `archive/improve/improve-large-grf.md` | Xe2's 256-register mode, reached with a three-place Mesa patch: correct at every size, and 13-26 % slower in a frame with kernels tuned for full occupancy; what a win would take |
+| `archive/topics/minimum-requirements.md` | what the system actually needs, by layer, and which line enforces it: the only hard gate is the cooperative-matrix shape on the daemon side, and everything else - GPU transport, the panel, the effect's trigger - degrades instead of refusing. Also the SPIR-V version rule that the panel's build depends on, `VUID-VkShaderModuleCreateInfo-pCode-08737` |
 
 ## Performance, and the levers that are closed
 
 | note | what it settles |
 | --- | --- |
-| `phase20-machine-limits.md` | 70-91 GB/s of 136.5, the clock ceiling held, 64 XMX engines |
-| `phase26-the-register-ceiling.md` | every engine busy, each ~90 % idle; the register file is the wall |
-| `phase45-frame-profile.md` | per-pass timings; everything that moves data is at the memory ceiling — which did not make the graph finished |
-| `improve-fusions.md` | residuals, attention and its head merge, the glue, the narrow feed-forward folded into fewer passes; window attention in 2 KB; the staged loader's loads issued together; what was measured and dropped |
-| `improve-shared-memory.md` | a Mesa quirk — the core's shared-memory partition sized from the declared bytes, each workgroup's share rounded up — that makes some smaller declarations slower and costs this frame nothing; the 128 KB cap that had the staged GEMM on half its threads, 10 % of a frame; and why window attention and the fused feed-forward, with no L1, fetched the same operands once per subgroup from L2 — and ran at 2x and 1.5x once they shared them |
-| `improve-b.md` | the bottleneck's small-M GEMMs: why a direct kernel wins only on cached weights, why the weights' bytes are not the limit, that 320x320 has 64 tokens; the staged loop's 16-bit B loads and the bit-identical operand swap that was slower; other block shapes; the 32-row block that was kept |
-| `improve-qkv-epilogue.md` | Q/K normalised in the QKV projection's own epilogue, 22 %; all fusions together 38 %; why joint QKV was slower; shared memory comes in powers of two; measure with empty swap |
+| `archive/phases/phase20-machine-limits.md` | 70-91 GB/s of 136.5, the clock ceiling held, 64 XMX engines |
+| `archive/phases/phase26-the-register-ceiling.md` | every engine busy, each ~90 % idle; the register file is the wall |
+| `archive/phases/phase45-frame-profile.md` | per-pass timings; everything that moves data is at the memory ceiling — which did not make the graph finished |
+| `archive/improve/improve-fusions.md` | residuals, attention and its head merge, the glue, the narrow feed-forward folded into fewer passes; window attention in 2 KB; the staged loader's loads issued together; what was measured and dropped |
+| `archive/improve/improve-shared-memory.md` | a Mesa quirk — the core's shared-memory partition sized from the declared bytes, each workgroup's share rounded up — that makes some smaller declarations slower and costs this frame nothing; the 128 KB cap that had the staged GEMM on half its threads, 10 % of a frame; and why window attention and the fused feed-forward, with no L1, fetched the same operands once per subgroup from L2 — and ran at 2x and 1.5x once they shared them |
+| `archive/improve/improve-b.md` | the bottleneck's small-M GEMMs: why a direct kernel wins only on cached weights, why the weights' bytes are not the limit, that 320x320 has 64 tokens; the staged loop's 16-bit B loads and the bit-identical operand swap that was slower; other block shapes; the 32-row block that was kept |
+| `archive/improve/improve-qkv-epilogue.md` | Q/K normalised in the QKV projection's own epilogue, 22 %; all fusions together 38 %; why joint QKV was slower; shared memory comes in powers of two; measure with empty swap |
 | `phase21`, `phase22`, `phase23`, `phase31`, `phase33` | tiling, staging, integer weights, the accumulator, OpenCL — all measured, all closed |
-| `phase25-the-frame-rate-wall.md` | `17 ms + 488 ms per megapixel`, and what that forbids — `9 + 205` since the fusions and the shared-memory fix |
-| `phase51-output-resolution-costs.md` | what costs the output extent rather than the network's, and a profile that was measuring swap |
-| `phase50-what-the-model-computes-in.md` | 36 % of the shipped model's mma is already FP8; what FP4 would and would not change |
-| `phase37-neural-upstream.md` | half the extent is 3x faster and keeps 62 % of the high band (against NVIDIA's own picture: `phase76`) |
-| `phase46-cpu-share.md` | four busy E-cores cost the GPU 7 % for a theoretical +2 % |
-| `phase14-npu-and-rounding.md` | the NPU is not worth using; the rounding point was |
-| `phase13-torch-and-blas.md` | the system numpy is netlib; every early CPU baseline was 67x too slow |
+| `archive/phases/phase25-the-frame-rate-wall.md` | `17 ms + 488 ms per megapixel`, and what that forbids — `9 + 205` since the fusions and the shared-memory fix |
+| `archive/phases/phase51-output-resolution-costs.md` | what costs the output extent rather than the network's, and a profile that was measuring swap |
+| `archive/phases/phase50-what-the-model-computes-in.md` | 36 % of the shipped model's mma is already FP8; what FP4 would and would not change |
+| `archive/phases/phase37-neural-upstream.md` | half the extent is 3x faster and keeps 62 % of the high band (against NVIDIA's own picture: `phase76`) |
+| `archive/phases/phase46-cpu-share.md` | four busy E-cores cost the GPU 7 % for a theoretical +2 % |
+| `archive/phases/phase14-npu-and-rounding.md` | the NPU is not worth using; the rounding point was |
+| `archive/phases/phase13-torch-and-blas.md` | the system numpy is netlib; every early CPU baseline was 67x too slow |
 
 ## In a game
 
 | note | what it settles |
 | --- | --- |
-| `phase17-integration-landscape.md` | why a Vulkan layer and not NGX |
-| `phase19-photo-mode.md` | the loop closed on `vkcube` |
-| `phase24-a-real-game.md` | the layer loads inside a Wine prefix |
-| `phase34-doa5.md` | a face, from a real game |
-| `phase42-doa5-fight-scene.md` | the pass measured on a live fight; the tone shift that fools the eye |
-| `phase35-what-the-operator-does.md` | the interface-mask detector, on three real frames |
-| `phase43-mask-mottling.md` | the mask making a worse artefact than it prevents, and both fixes |
-| `phase44-profile-tradeoff.md` | profiles trade speculars for skin texture; one knob runs backwards |
-| `phase41-doa6-and-vkd3d.md` | the layer under VKD3D-Proton; why DOA6LR will not start |
-| `phase47-live-mode.md` | live mode, the control tool, 10.6 fps |
-| `phase48-feature-inputs.md` | all sixteen feature channels, and two costs that were pure waste |
-| `phase52-live-in-a-game.md` | live neural rendering inside a running game, measured |
-| `phase53-why-it-flickers.md` | why a static pixel moves 3.3 levels: the network is global |
-| `phase54-flicker-fix.md` | the temporal path in live mode; 3.7x less flicker for 3.7 % of the frame |
-| `phase55-a-switch-on-a-key.md` | one key over a fullscreen game, and the compositor crash from binding it the wrong way |
-| `phase56-the-panel-and-the-manual.md` | every knob on one screen, one table behind the tools and the README, three bugs in a terminal's input path |
-| `phase57-native-host-passes.md` | the passes around the network in C, taken from the parallel tree; host 74 -> 28 ms, byte-identical |
-| `phase58-before-publishing.md` | the licence, what a repository carries with it, and the four things the check found |
-| `phase59-tekken7.md` | 64-bit D3D11 through DXVK, 10.5 fps at 640x360, and the highest history gate yet |
-| `phase60-performance-mode.md` | the laptop's performance mode buys nothing: the GPU is frequency-capped at 1950 MHz, not power-capped |
-| `phase61-the-parameter-count.md` | **145 755 123 parameters, not 73 841 889** — the published count was the byte count halved; GQA and 27 % subnormals fall with it |
-| `phase62-mortal-kombat-1.md` | the first D3D12 title with a picture; full scale does not fit in memory; on MK1 the pass changes colour and removes fine detail rather than adding it |
-| `phase63-a-discrete-gpu.md` | the first report from other hardware: an Arc B580 runs 50x slower than this iGPU because `memtype()` preferred host-cached memory, which on a discrete card is system RAM; and a benchmark that never checked its calls printed 495 TFLOP/s for a dispatch that failed |
-| `phase64-auditing-the-readme.md` | seven wrong claims on the published page, including a pinned commit that never existed and a frame-time table a third too slow; the rates table and the file references are now generated and checked |
-| `phase65-the-discrete-memory-path.md` | the graph's buffers no longer have to be addressable by the host, so a card without resizable BAR keeps its operands in its own memory; forced on this iGPU by `XMX_STAGING=1`, and the frame is bit-identical |
-| `improve-present-fences.md` | **how the layer synchronises now**: one path — the present's own semaphores consumed once, copies finished on private fences, no queue drained — and the real MK1 check |
-| `improve-doom-vulkan-20261005.md` | DOOM's own Vulkan renderer through Proton: 390 gameplay frames accepted, 20–23 FPS at 1280x720 with NR versus 59–60 without; process evidence distinguishes this from a native Linux executable |
-| `improve-windows-integration-20261005.md` | Windows updates through `e616afc` integrated into improve: allocator and pipe overhead, x86 layer, packed staged loads, first-test guidance and pipe-handle cleanup; 44 Linux tests passed, with a Windows rerun still required |
-| `improve-release-20261005.md` | PR #5 integrated with the Windows runtime: one checked release assembler, allocator included, portable Linux host passes, first-test settings and launchers; twelve release tests and an actual Linux package/model smoke pass |
-| `improve-e4m3-probe-20261013.md` | E4M3 experiment: exact probes/heads and initial Linux gain; Windows follow-up is slower at 1080p/1440p, so the gate stays off; B580 remains unmeasured |
-| `phase69-the-stand-that-discriminates.md` | the present test rebuilt so it can fail — frames in flight, a semaphore per image, a real stall, a present queue of another family — and what it found first: the old default waited on the presenting queue, not the drawing one. Its fix never shipped; `improve-present-fences.md` replaced both paths |
-| `phase68-what-validation-settles.md` | the present test under the Khronos validation layer: both old sync modes clean, two real bugs in the harness fixed, and a negative control showing the test could not yet prove the wait load-bearing |
-| `phase66-the-present-has-a-test.md` | the present's own semaphores instead of a queue idle, behind `NR_LAYER_SYNC`; a headless swapchain makes the layer's copy out and back testable without a game, and the first run found `present_now` calling itself |
-| `phase30-control-atlas.md` | what each vendor slider does, and one that does nothing |
+| `archive/phases/phase17-integration-landscape.md` | why a Vulkan layer and not NGX |
+| `archive/phases/phase19-photo-mode.md` | the loop closed on `vkcube` |
+| `archive/phases/phase24-a-real-game.md` | the layer loads inside a Wine prefix |
+| `archive/phases/phase34-doa5.md` | a face, from a real game |
+| `archive/phases/phase42-doa5-fight-scene.md` | the pass measured on a live fight; the tone shift that fools the eye |
+| `archive/phases/phase35-what-the-operator-does.md` | the interface-mask detector, on three real frames |
+| `archive/phases/phase43-mask-mottling.md` | the mask making a worse artefact than it prevents, and both fixes |
+| `archive/phases/phase44-profile-tradeoff.md` | profiles trade speculars for skin texture; one knob runs backwards |
+| `archive/phases/phase41-doa6-and-vkd3d.md` | the layer under VKD3D-Proton; why DOA6LR will not start |
+| `archive/phases/phase47-live-mode.md` | live mode, the control tool, 10.6 fps |
+| `archive/phases/phase48-feature-inputs.md` | all sixteen feature channels, and two costs that were pure waste |
+| `archive/phases/phase52-live-in-a-game.md` | live neural rendering inside a running game, measured |
+| `archive/phases/phase53-why-it-flickers.md` | why a static pixel moves 3.3 levels: the network is global |
+| `archive/phases/phase54-flicker-fix.md` | the temporal path in live mode; 3.7x less flicker for 3.7 % of the frame |
+| `archive/phases/phase55-a-switch-on-a-key.md` | one key over a fullscreen game, and the compositor crash from binding it the wrong way |
+| `archive/phases/phase56-the-panel-and-the-manual.md` | every knob on one screen, one table behind the tools and the README, three bugs in a terminal's input path |
+| `archive/phases/phase57-native-host-passes.md` | the passes around the network in C, taken from the parallel tree; host 74 -> 28 ms, byte-identical |
+| `archive/phases/phase58-before-publishing.md` | the licence, what a repository carries with it, and the four things the check found |
+| `archive/phases/phase59-tekken7.md` | 64-bit D3D11 through DXVK, 10.5 fps at 640x360, and the highest history gate yet |
+| `archive/phases/phase60-performance-mode.md` | the laptop's performance mode buys nothing: the GPU is frequency-capped at 1950 MHz, not power-capped |
+| `archive/phases/phase61-the-parameter-count.md` | **145 755 123 parameters, not 73 841 889** — the published count was the byte count halved; GQA and 27 % subnormals fall with it |
+| `archive/phases/phase62-mortal-kombat-1.md` | the first D3D12 title with a picture; full scale does not fit in memory; on MK1 the pass changes colour and removes fine detail rather than adding it |
+| `archive/phases/phase63-a-discrete-gpu.md` | the first report from other hardware: an Arc B580 runs 50x slower than this iGPU because `memtype()` preferred host-cached memory, which on a discrete card is system RAM; and a benchmark that never checked its calls printed 495 TFLOP/s for a dispatch that failed |
+| `archive/phases/phase64-auditing-the-readme.md` | seven wrong claims on the published page, including a pinned commit that never existed and a frame-time table a third too slow; the rates table and the file references are now generated and checked |
+| `archive/phases/phase65-the-discrete-memory-path.md` | the graph's buffers no longer have to be addressable by the host, so a card without resizable BAR keeps its operands in its own memory; forced on this iGPU by `XMX_STAGING=1`, and the frame is bit-identical |
+| `archive/improve/improve-present-fences.md` | **how the layer synchronises now**: one path — the present's own semaphores consumed once, copies finished on private fences, no queue drained — and the real MK1 check |
+| `archive/improve/improve-doom-vulkan-20261005.md` | DOOM's own Vulkan renderer through Proton: 390 gameplay frames accepted, 20–23 FPS at 1280x720 with NR versus 59–60 without; process evidence distinguishes this from a native Linux executable |
+| `archive/improve/improve-windows-integration-20261005.md` | Windows updates through `e616afc` integrated into improve: allocator and pipe overhead, x86 layer, packed staged loads, first-test guidance and pipe-handle cleanup; 44 Linux tests passed, with a Windows rerun still required |
+| `archive/improve/improve-release-20261005.md` | PR #5 integrated with the Windows runtime: one checked release assembler, allocator included, portable Linux host passes, first-test settings and launchers; twelve release tests and an actual Linux package/model smoke pass |
+| `archive/improve/improve-e4m3-probe-20261013.md` | E4M3 experiment: exact probes/heads and initial Linux gain; Windows follow-up is slower at 1080p/1440p, so the gate stays off; B580 remains unmeasured |
+| `archive/phases/phase69-the-stand-that-discriminates.md` | the present test rebuilt so it can fail — frames in flight, a semaphore per image, a real stall, a present queue of another family — and what it found first: the old default waited on the presenting queue, not the drawing one. Its fix never shipped; `archive/improve/improve-present-fences.md` replaced both paths |
+| `archive/phases/phase68-what-validation-settles.md` | the present test under the Khronos validation layer: both old sync modes clean, two real bugs in the harness fixed, and a negative control showing the test could not yet prove the wait load-bearing |
+| `archive/phases/phase66-the-present-has-a-test.md` | the present's own semaphores instead of a queue idle, behind `NR_LAYER_SYNC`; a headless swapchain makes the layer's copy out and back testable without a game, and the first run found `present_now` calling itself |
+| `archive/phases/phase30-control-atlas.md` | what each vendor slider does, and one that does nothing |
 
 ## Reviews
 
 | note | what it settles |
 | --- | --- |
-| `phase39-layer-review.md` | eight findings in `src/layer`; one was a feature that never worked |
-| `phase40-gpu-review.md` | four nits in `src/gpu`, and why that area was already right |
-| `phase49-from-the-other-tree.md` | seven layer guards and one real bug taken from `ProjectsCodex` |
+| `archive/phases/phase39-layer-review.md` | eight findings in `src/layer`; one was a feature that never worked |
+| `archive/phases/phase40-gpu-review.md` | four nits in `src/engine` (historically `src/gpu`), and why that area was already right |
+| `archive/phases/phase49-from-the-other-tree.md` | seven layer guards and one real bug taken from `ProjectsCodex` |
 
 ## Withdrawn or superseded, kept deliberately
 
-`phase5-no-softmax.md`, `phase18-fusion.md` and `phase36-the-bug-is-narrower.md` (both
-superseded by `phase38`), the FP8 reading in the early part of `phase3-weight-format.md`,
-the dense-FP16 decode behind `phase4-subnormal-flush.md`, and the shortcut-installing
-recipe at the top of `phase55-a-switch-on-a-key.md`. Each says so at the top.
+`archive/phases/phase5-no-softmax.md`, `archive/phases/phase18-fusion.md` and `archive/phases/phase36-the-bug-is-narrower.md` (both
+superseded by `phase38`), the FP8 reading in the early part of `archive/phases/phase3-weight-format.md`,
+the dense-FP16 decode behind `archive/phases/phase4-subnormal-flush.md`, and the shortcut-installing
+recipe at the top of `archive/phases/phase55-a-switch-on-a-key.md`. Each says so at the top.
 **A withdrawn finding lives on wherever it was written down** — `phase40` found five
 places in the *code* still asserting the phase-18 bug as fact, months after the note
 retired it.

@@ -5,9 +5,9 @@ Three blocks: the knobs and the measured frame times, which come from `nr_knobs`
 control tools read as well; and the network's time on each GPU, from the players' reports in
 `notes/measurements/players.json` (`player_reports.py`). The page cannot disagree with either.
 
-    python3 src/tools/knob_doc.py            print them
-    python3 src/tools/knob_doc.py --check    exit 1 if docs/SETTINGS.md is out of date
-    python3 src/tools/knob_doc.py --write    put them back into docs/SETTINGS.md
+    python3 tests/checks/knob_doc.py            print them
+    python3 tests/checks/knob_doc.py --check    exit 1 if docs/SETTINGS.md is out of date
+    python3 tests/checks/knob_doc.py --write    put them back into docs/SETTINGS.md
 
 `test_toggle.py` runs the check, so a knob added to `nr_knobs` and not to the page is a
 failing test rather than a surprise for whoever reads it next. The rates table is here for a
@@ -74,7 +74,7 @@ def players():
         return f"{value[0]:g}-{value[1]:g}" if isinstance(value, list) else f"{value:g}"
     lines = ["The network's own time a frame, in ms, from the setup window's speed test: the "
              "latest report for each GPU and network, from players and from this project's Arc "
-             "140V (`notes/players-20261103.md`). Since 0.0.2 the Windows release keeps a game's "
+             "140V (`notes/archive/topics/players-20261103.md`). Since 0.0.2 the Windows release keeps a game's "
              "frames on the GPU, and each frame waits for this time plus a few ms of NR's passes "
              "around the network before the game draws its next. The test's round trip, which the "
              "setup window also shows, takes that path too since 2026-12-01, from the frame's first "

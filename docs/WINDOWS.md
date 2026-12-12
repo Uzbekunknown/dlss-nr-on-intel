@@ -90,7 +90,7 @@ as `mode=before` does.
 **Experimental; first run on Windows on 2026-09-29/30** (Arc 140V, Intel's driver 101.8991,
 then 101.9033). The compute side builds and runs there, and since PR #3 joined (2026-10-02) the
 layer and the daemon do too, from an MSVC build (`docs/archive/WINDOWS-PORT.md`). What
-the machine said is `notes/phase71-intel-windows-driver.md`. The plan below was written on Linux
+the machine said is `notes/archive/phases/phase71-intel-windows-driver.md`. The plan below was written on Linux
 before that session, and it is corrected where the machine disagreed.
 
 ## What is meant to run
@@ -112,7 +112,7 @@ search path set as Python 3.8+ requires (`src/engine/xmx.py`, `native_library`).
 
 Every kernel here is written for `VK_KHR_cooperative_matrix` with an `fp16 x fp16 -> fp32`
 configuration of **M=8, N=16, K=16** at subgroup scope — what Mesa's ANV offers on Xe2
-(`notes/hw-coopmat.md`: six configurations). **Whether Intel's own Windows driver offers the
+(`notes/archive/topics/hw-coopmat.md`: six configurations). **Whether Intel's own Windows driver offers the
 same is not known here.** `coopmat_probe` answers it in a second, and it is the first thing to
 run. If the configuration is missing, nothing else in this file matters until it is solved.
 
@@ -189,7 +189,7 @@ daemon runs as before. Linux does not build it.
 
 The staged GEMM uses raw 128-bit operand copies on Intel's Windows driver. On Arc 140V
 with driver 101.9033 this reduced warm graph time by about 6% at 320x320 and 9% at 720p,
-with the same output bytes (`notes/improve-shared-memory.md`). Set `XMX_STAGED_PACKED=0`
+with the same output bytes (`notes/archive/improve/improve-shared-memory.md`). Set `XMX_STAGED_PACKED=0`
 before starting the daemon to compare the old loader; `=1` forces the new one. Since
 2026-10-07 Mesa takes it too: about 2 % at 720p and 1080p, nothing at 320x320, the same
 output bytes. Intel's Windows driver also starts a dispatch's workgroups with Y fastest, where
@@ -276,7 +276,7 @@ in two GEMMs and 378 values of the ViT attention's unfused reference differed he
 
 ## The first session, in order
 
-1. **`coopmat_probe`**: the configurations, against `notes/hw-coopmat.md`.
+1. **`coopmat_probe`**: the configurations, against `notes/archive/topics/hw-coopmat.md`.
 2. **CTest**: every GPU test compares against a reference — bit for bit where the path is meant
    to be exact. A failure here is a driver difference to understand before anything is timed.
 3. **Photo mode** on a frame both systems have: `python src/ref/nr_frame.py IN.png OUT.png

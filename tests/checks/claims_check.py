@@ -12,7 +12,7 @@ for two days, where a stranger on other hardware read it and quoted it back.
 README, the architecture — a withdrawn claim may appear only beside its correction, on the
 same line or the two around it, so that a reader meeting it also meets the retraction.
 
-    python3 src/tools/claims_check.py          # exit 1 and name every survivor
+    python3 tests/checks/claims_check.py          # exit 1 and name every survivor
 """
 import pathlib
 import re
@@ -29,7 +29,7 @@ MARKERS = re.compile(r"withdrawn|superseded|was wrong|no longer|not parameters|"
                      r"an earlier|earlier figure|there is no|storage, not|phase61|"
                      r"full MHA|full multi-head|no GQA|\(C, 3C\)", re.I)
 # A file that says at the top that it is superseded is a record of how it was thought, kept
-# deliberately (`notes/HANDOFF.md` section 3). It may hold the old claim; it may not be
+# deliberately (`notes/archive/handoff/` section 3). It may hold the old claim; it may not be
 # built on. The marker has to be in the header, not anywhere in the file.
 SUPERSEDED = re.compile(r"superseded", re.I)
 HEADER = 40
@@ -53,7 +53,7 @@ WITHDRAWN = (
           r"(change|effect)[^.\n]{0,40}1\.5(-1\.7)?x\s+smaller",
           "1280x720 at 1.0 ran on a 1280x768 field, which has no padding token in its bottleneck; "
           "on the vendor's 1344x768 the pass is as strong as at 0.9",
-          "notes/opendlss-reference.md"),
+          "notes/archive/topics/opendlss-reference.md"),
 )
 
 

@@ -159,31 +159,24 @@ def manual_checks():
     import re
 
     def resolves(target, base=ROOT):
-        """`notes/phase45` is how this project cites a note, not a missing file.
+        """`notes/phase45` is how this project cites a note shorthand, not a missing file.
 
-        The shorthand is used everywhere and expanding it would be churn; a wrong number
-        still has nothing to match, which is the case worth catching. Historical notes moved
-        into `notes/reference/` and `notes/archive/{phases,improve,topics,handoff}/` keep
-        their short citations valid without rewriting every reference.
+        Short extensionless phase citations resolve into `notes/archive/phases/`; any full
+        filename (`notes/.../*.md`, `notes/.../*.txt`, etc.) must exist at its written path.
         """
         if (base / target).exists():
             return True
         stem = pathlib.PurePosixPath(target)
-        if stem.parts and stem.parts[0] == "notes" and len(stem.parts) == 2:
-            name = stem.parts[1]
-            for subdir in ("reference", "archive/phases", "archive/improve", "archive/topics", "archive/handoff"):
-                cand = ROOT / "notes" / subdir / name
-                if cand.exists():
-                    return True
-                if name.startswith("phase") and any((ROOT / "notes" / subdir).glob(name + "*")):
-                    return True
-        if stem.parent.name == "notes" and stem.name.startswith("phase"):
-            return any((ROOT / "notes").glob(stem.name + "*"))
+        if (len(stem.parts) == 2 and stem.parts[0] == "notes"
+                and not stem.suffix and stem.parts[1].startswith("phase")):
+            return any((ROOT / "notes" / "archive" / "phases").glob(stem.parts[1] + "-*.md"))
         return False
 
     broken = []
     pages = ("README.md", "CLAUDE.md", "STATE.md", "docs/ARCHITECTURE.md", "docs/DEVS.md",
-             "docs/SETTINGS.md", "NOTICE")
+             "docs/SETTINGS.md", "docs/LINUX-QUICKSTART.md", "docs/WINDOWS-QUICKSTART.md",
+             "docs/RELEASE-QUICKSTART.md", "docs/WEIGHTS.md", "docs/MENU-ARCHITECTURE.md",
+             "NOTICE")
     for page in (ROOT / name for name in pages):
         if not page.exists():
             broken.append(f"{page.name} is missing")
@@ -195,7 +188,7 @@ def manual_checks():
         broken += [f"{page.name} -> {link}" for link in links if not resolves(link, page.parent)]
         targets = [note if note.startswith("notes/") else f"notes/{note}"
                     for note in re.findall(
-                        r"`(notes/[A-Za-z0-9._-]+|phase[0-9][A-Za-z0-9._-]*\.md)`", text)]
+                        r"`(notes/[A-Za-z0-9._/-]+|phase[0-9][A-Za-z0-9._-]*\.md)`", text)]
         # a renamed program is the other half of the same rot: `src/cli/nr-panel` in a
         # code span is an instruction, and an instruction that names nothing is worse than
         # none. `work/` is deliberately not checked — it is built, not shipped.
@@ -204,8 +197,14 @@ def manual_checks():
             r"^\s*(?:[A-Z_][A-Z0-9_]*=\S+ )*(?:python3 |gcc [^`\n]*?)?"
             r"((?:src|docs|tests|packaging|tools)/[A-Za-z0-9._/-]+)", text, re.M)
         broken += [f"{page.name} -> {target}" for target in targets if not resolves(target)]
+    index_page = ROOT / "notes" / "INDEX.md"
+    if index_page.exists():
+        for entry in re.findall(r"`([A-Za-z0-9._/-]+\.(?:md|txt|json|sha256))`",
+                                index_page.read_text()):
+            if not (ROOT / "notes" / entry).exists() and not (ROOT / entry).exists():
+                broken.append(f"notes/INDEX.md -> {entry}")
     check("the published pages point at files that exist", not broken,
-          "README, CLAUDE, STATE, the docs and NOTICE" if not broken else "; ".join(broken[:5]))
+          "README, CLAUDE, STATE, the docs, notes/INDEX and NOTICE" if not broken else "; ".join(broken[:5]))
 
 
 def probe_checks(daemon):

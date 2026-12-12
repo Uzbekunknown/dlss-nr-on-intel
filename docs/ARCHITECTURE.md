@@ -57,7 +57,7 @@ The last step is the one to keep. A field whose sides are both multiples of 256 
 bottleneck with no padding token, and on every such field the pass comes out 25-30 % weaker
 than on the fields around it; the vendor's extra column keeps the common sizes off them. This
 is the vendor's rule as [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) reproduces it
-from captures (`notes/opendlss-reference.md`); MLX-DLSS's — a multiple of 64 — put 1280x720 on
+from captures (`notes/archive/topics/opendlss-reference.md`); MLX-DLSS's — a multiple of 64 — put 1280x720 on
 1280x768. Below 129 pixels a side the rule need not give a multiple of 64, which this
 implementation's exact halvings cannot follow, and it rounds up there.
 
@@ -128,8 +128,8 @@ result = frame + intensity * mask * (graded - frame)
 
 Ours extrapolates above an intensity of 1. The vendor's does not: its DLL clamps `Intensity` at
 1, and 1.5 gives 1's output byte for byte, with style 1's grade and with the automatic mask as
-well; a control mask is untested. `notes/phase70-post-process.md` reads the pass,
-`notes/phase74-vendor-parity.md` runs it.
+well; a control mask is untested. `notes/archive/phases/phase70-post-process.md` reads the pass,
+`notes/archive/phases/phase74-vendor-parity.md` runs it.
 
 ### The controls
 
@@ -150,10 +150,10 @@ The contrast is a smoothstep blend, `c + k * (c²(3 - 2c) - c)`, and the saturat
 50, Detail 84 and Character 27 percent, times 0.01, with the automatic mask on. With the mask
 on, channel 12 (structure) is 1, and channels 13 and 14 carry the skin strength and the
 structure for the rest; a negative one takes the local structure. With it off both are -1. The
-network finds the skin itself. `notes/phase73-game-tuning.md`.
+network finds the skin itself. `notes/archive/phases/phase73-game-tuning.md`.
 
 They are a trade, not a quality ladder: everything the pass adds to skin texture it takes
-out of speculars and colour. `notes/phase44-profile-tradeoff.md` measures the curve.
+out of speculars and colour. `notes/archive/phases/phase44-profile-tradeoff.md` measures the curve.
 
 ## 3. The graph
 
@@ -201,7 +201,7 @@ MLX-DLSS's model, and this implementation until 2026-09-27, merged the block bef
 13, 21). Run on the inputs of [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR), which
 claims its network bit-exact against captures of the original, the first decoder blocks agree
 with it 18-25 % that way and 61-69 % this way, like any other block
-(`notes/opendlss-reference.md`).
+(`notes/archive/topics/opendlss-reference.md`).
 
 **Every GEMM reads its operand published as E4M3**; half carries only accumulators and the
 32-channel blocks' skips. So a 32-channel block's QKV projection reads its feed-forward output
@@ -257,11 +257,11 @@ graph is chaotic: a relative 1e-06 perturbation of the input moves the head as m
 GEMM does, because roughly 100 E4M3 publishes, each with a 6.25 % quantum, stand between input
 and output. NumPy's own float32 GEMM carries more error than the threshold below which
 perturbations vanish. Judge on the composed image and on whether the controls behave;
-`notes/phase9-numerics.md` has the measurements. OpenDLSS-NR claims per-element agreement by
+`notes/archive/phases/phase9-numerics.md` has the measurements. OpenDLSS-NR claims per-element agreement by
 doing the vendor's arithmetic itself — FP8 products summed as fixed point onto an f16
 accumulator, the vendor's reduction orders — which this implementation does not; with the graph
 the same, its head is 0.98-0.997 correlated with theirs on the same input and the pictures 0.5-1.9
-levels of 255 apart, about what two arithmetics of one graph make (`notes/opendlss-reference.md`).
+levels of 255 apart, about what two arithmetics of one graph make (`notes/archive/topics/opendlss-reference.md`).
 
 ## 6. The temporal path
 
@@ -280,7 +280,7 @@ stable when a single frame through the same network is not. Static-scene flicker
 
 **The gate is not local.** On a frame where most of the picture moves it reads about 0.12
 even over pixels that did not move at all — the network is global, so a history that
-disagrees over most of the frame is distrusted everywhere. `notes/phase54-flicker-fix.md`
+disagrees over most of the frame is distrusted everywhere. `notes/archive/phases/phase54-flicker-fix.md`
 measures this and what to do about it when you have no motion vectors.
 
 ## 7. What was not recovered
@@ -295,26 +295,26 @@ measures this and what to do about it when you have no motion vectors.
   (section 3); the amount, half a window, is inferred, not read.
 - ~~**Preset B against the vendor's own output.**~~ Compared since 2026-11-21: ours agrees with
   NVIDIA's B at 0.991-0.997 correlation of the change on 18 frames of three games, against
-  0.86-0.95 with NVIDIA's A in its place as the control (`notes/phase74-vendor-parity.md`).
+  0.86-0.95 with NVIDIA's A in its place as the control (`notes/archive/phases/phase74-vendor-parity.md`).
 
 ## 8. Where the evidence is
 
 | question | note |
 | --- | --- |
 | the per-block table | `notes/MODEL-SPEC.txt` |
-| the stage depths, the window phases, preset B | `notes/phase72-preset-b.md` |
-| widths, stages, kernel inventory | `notes/phase3-architecture.md` |
-| kernel → layer class → template config | `notes/ptx-kernel-configs.md` |
-| the container format | `notes/phase3-weight-format.md` |
-| the subnormal flush | `notes/phase4-subnormal-flush.md` |
-| the accumulator choice | `notes/phase4-accumulation-choice.md` |
-| softmax and `attn_scale` | `notes/phase5-softmax-found.md`, `phase5-attn-scale-fp32.md` |
-| the attention bias region | `notes/phase3-bias-region.md` |
-| the 16 input channels | `notes/phase48-feature-inputs.md` |
-| the controls | `notes/phase30-control-atlas.md` |
-| the temporal path | `notes/phase12-temporal.md`, `phase54-flicker-fix.md` |
-| the grade after the network, what the history holds | `notes/phase70-post-process.md` |
-| NVIDIA's own output against ours, its intensity, its passes | `notes/phase74-vendor-parity.md`, `phase75-inside-the-network.md` |
-| why bit-exactness is impossible | `notes/phase9-numerics.md` |
+| the stage depths, the window phases, preset B | `notes/archive/phases/phase72-preset-b.md` |
+| widths, stages, kernel inventory | `notes/archive/phases/phase3-architecture.md` |
+| kernel → layer class → template config | `notes/reference/ptx-kernel-configs.md` |
+| the container format | `notes/archive/phases/phase3-weight-format.md` |
+| the subnormal flush | `notes/archive/phases/phase4-subnormal-flush.md` |
+| the accumulator choice | `notes/archive/phases/phase4-accumulation-choice.md` |
+| softmax and `attn_scale` | `notes/archive/phases/phase5-softmax-found.md`, `notes/archive/phases/phase5-attn-scale-fp32.md` |
+| the attention bias region | `notes/archive/phases/phase3-bias-region.md` |
+| the 16 input channels | `notes/archive/phases/phase48-feature-inputs.md` |
+| the controls | `notes/archive/phases/phase30-control-atlas.md` |
+| the temporal path | `notes/archive/phases/phase12-temporal.md`, `notes/archive/phases/phase54-flicker-fix.md` |
+| the grade after the network, what the history holds | `notes/archive/phases/phase70-post-process.md` |
+| NVIDIA's own output against ours, its intensity, its passes | `notes/archive/phases/phase74-vendor-parity.md`, `notes/archive/phases/phase75-inside-the-network.md` |
+| why bit-exactness is impossible | `notes/archive/phases/phase9-numerics.md` |
 
 `notes/INDEX.md` maps all of them.

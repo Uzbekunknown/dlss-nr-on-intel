@@ -211,7 +211,7 @@ If NR is useful to you, you can support its development on
 - [MLX-DLSS](https://github.com/iamwavecut/MLX-DLSS) (Apache-2.0) recovered the network's graph
   from vendor captures, and its tools extract the weights.
 - [OpenDLSS-NR](https://github.com/maanHimself/OpenDLSS-NR) (MIT): where that graph and the
-  vendor's differ, this port follows it, checked block by block (`notes/opendlss-reference.md`).
+  vendor's differ, this port follows it, checked block by block (`notes/archive/topics/opendlss-reference.md`).
 - DLSSNR-AMD by mochizuki0323 (MIT; its repository is no longer on GitHub): the cut in the
   game's DirectX 12 command list that NR's XeSS and FSR 3.1 paths are built on.
 - AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT): its

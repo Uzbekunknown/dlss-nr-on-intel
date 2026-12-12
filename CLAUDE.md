@@ -30,6 +30,20 @@ Current status, metrics, traps, and open work live in `STATE.md`. User docs live
   - `menu.comp` (`menu.spv`, `menu_rgb10a2.spv`) MUST compile at `--target-env vulkan1.0` so Vulkan 1.0–1.2 games stay valid.
   - Never delete `work/mlx-dlss` or `work/mlxw` during clean builds — clean only `work/cmake*`.
 
+## Settled Dead-Ends (Measured & Rejected — Do Not Re-Propose)
+
+Before proposing an optimization or backend change, check `notes/INDEX.md` and `notes/archive/improve/`. These ideas are already measured and closed:
+
+- **OpenCL backend:** Slower than Vulkan on the same DPAS shape (3533 vs 3828 GFLOP/s) and adds a second backend (`notes/archive/phases/phase33-opencl-measured.md`).
+- **Intel NPU:** Lower peak than the Xe2 iGPU (48 vs 67 TOPS), shares the same memory pool, and adds another runtime (`notes/archive/phases/phase14-npu-and-rounding.md`).
+- **INT8 / integer weights:** Cooperative matrix `sint8×sint8→sint32` forces integer activations and zeroes 21.5% of `l1` values (`notes/archive/phases/phase23-integer-weights.md`); bottleneck-only INT8 saves only ~5% graph time at ~10% visual loss (`notes/archive/improve/improve-int8-bottleneck.md`).
+- **FP16 accumulate (`-DACC16`):** ~1% in a full frame (in-frame kernels do not spill) and no closer to NVIDIA's output (`notes/archive/phases/phase4-accumulation-choice.md`, `notes/archive/phases/phase38-there-was-no-bug.md`, `notes/archive/phases/phase75-inside-the-network.md`). Keep FP32 accumulate.
+- **Large GRF (256 registers) & register tiling:** Slower with these kernels even with a custom Mesa Xe2 patch (`notes/archive/phases/phase26-the-register-ceiling.md`, `notes/archive/improve/improve-large-grf.md`).
+- **Operand staging, storage width, SLM bank padding, E-core offloading:** All measured and rejected — bank padding was 1.11× (not 32×), E-cores were −7% (`notes/archive/phases/phase22-staging-and-storage.md`, `notes/archive/phases/phase45-frame-profile.md`, `notes/archive/phases/phase46-cpu-share.md`, `notes/archive/improve/improve-shared-memory.md`).
+- **E4M3 activation reads / half-skip / half FMA / half E4M3 on Mesa:** Gain nothing or regress (Mesa half FMA rounds twice; keep float32 E4M3 magic-constant rounding in `publish.glsl`).
+- **Optical flow:** Does not help live-mode temporal history (`notes/archive/phases/phase54-flicker-fix.md`).
+- **Low render scale vs full-size NVIDIA parity:** Smaller extents change what the model draws, not just sharpness — scale 0.5 leaves 55–60% of NVIDIA's full-size change unreproduced vs 11% at full size (`notes/archive/phases/phase37-neural-upstream.md`, `notes/archive/phases/phase76-render-scale-against-nvidia.md`).
+
 ## Repository Layout
 
 - `src/engine/` — Vulkan XMX compute runtime (`libxmx.c`, `nr_*_c.{c,h}`, Python bindings) & `shaders/` (`*.comp`, `*.glsl`)

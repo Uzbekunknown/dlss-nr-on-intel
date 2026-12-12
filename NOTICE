@@ -131,5 +131,5 @@ GEMM, macOS/Windows runtime and C frame library are not included in these change
 
 This project was written by AI agents: Claude Opus 5 in this tree, and Astra in a parallel
 one by the same owner. `src/ref/nr_image.c` began in that parallel tree and was extended
-here; its file header and `notes/phase57-native-host-passes.md` record what came from
+here; its file header and `notes/archive/phases/phase57-native-host-passes.md` record what came from
 where. See "How this was built" in README.md.
