@@ -162,11 +162,21 @@ def manual_checks():
         """`notes/phase45` is how this project cites a note, not a missing file.
 
         The shorthand is used everywhere and expanding it would be churn; a wrong number
-        still has nothing to match, which is the case worth catching.
+        still has nothing to match, which is the case worth catching. Historical notes moved
+        into `notes/reference/` and `notes/archive/{phases,improve,topics,handoff}/` keep
+        their short citations valid without rewriting every reference.
         """
         if (base / target).exists():
             return True
         stem = pathlib.PurePosixPath(target)
+        if stem.parts and stem.parts[0] == "notes" and len(stem.parts) == 2:
+            name = stem.parts[1]
+            for subdir in ("reference", "archive/phases", "archive/improve", "archive/topics", "archive/handoff"):
+                cand = ROOT / "notes" / subdir / name
+                if cand.exists():
+                    return True
+                if name.startswith("phase") and any((ROOT / "notes" / subdir).glob(name + "*")):
+                    return True
         if stem.parent.name == "notes" and stem.name.startswith("phase"):
             return any((ROOT / "notes").glob(stem.name + "*"))
         return False

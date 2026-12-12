@@ -176,7 +176,7 @@ output channels, a quarter of the bytes. Neither can change a value. Set either 
 in the daemon's environment, not only the game's, to compare. On a discrete card the
 compact head should matter more, since the read crosses PCIe; B570/B580 results are
 still needed. For exact checks and paired benchmarks, see
-[the I/O experiment notes](../notes/improve-compact-io.md).
+[the I/O experiment notes](../notes/archive/improve/improve-compact-io.md).
 
 ## Run it in a game
 
@@ -341,8 +341,8 @@ and is not possible. It is written for someone who wants to run this somewhere e
 it is the file to read before any of the notes.
 
 `notes/INDEX.md` maps every phase note to the question each one settles, and
-several of the answers are counter-intuitive. `notes/HANDOFF.md` is the current state, the
-rules for every change and the traps; it is the maintainers' file. With a pull request, keep your
+several of the answers are counter-intuitive. `STATE.md` is the current state, the
+open work and the traps (historical logs live in `notes/archive/handoff/`). With a pull request, keep your
 own notes in `notes/contrib/<your-github-login>.md` instead (`notes/contrib/README.md`).
 
 ## Performance work
@@ -501,7 +501,7 @@ buffer. It never waits on other application queues or recycles a semaphore still
 presentation. `NR_LAYER_SYNC=idle` and `=semaphore` remain accepted as legacy aliases for
 this single path. The headless test uses separate queues and delayed writes; its negative
 control must detect a layer with the wait deliberately removed. See
-[the synchronization and MK1 check](../notes/improve-present-fences.md).
+[the synchronization and MK1 check](../notes/archive/improve/improve-present-fences.md).
 
 **Direct Proton launch exits before rendering.** `nr-photo --proton` now supplies
 `SteamAppId`, `SteamGameId` and `STEAM_COMPAT_APP_ID`, as Steam normally does. For a log:

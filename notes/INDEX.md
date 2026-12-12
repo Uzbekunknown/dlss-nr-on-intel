@@ -3,9 +3,17 @@
 Ninety-four files, sixty-five phases. This is what each one settles, so a reader arriving
 cold can go straight to the answer instead of the archaeology.
 
-**Read `notes/HANDOFF.md` first** — it carries the current state, the standing conclusions and
+**Read `STATE.md` (repo root) first** — it carries the current state, the standing conclusions and
 the traps, and **`docs/ARCHITECTURE.md`** for the recovered network as a specification
 rather than as archaeology. This index is for going deeper on one question.
+
+Historical files are organized under:
+- `notes/reference/` — static PTX/PE/tensor/coopmat tables and reproduction guides (`ptx-*`, `tensor-table.txt`, `rdata-strings.txt`, `reproduce.md`, `reviewing.md`)
+- `notes/archive/phases/` — `phase0-*.md` through `phase76-*.md`
+- `notes/archive/improve/` — `improve-*.md`
+- `notes/archive/topics/` — dated deep dives (`gpu-*`, `hw-coopmat.md`, `opendlss-reference.md`, `players-20261103.md`, `windows-*`, `minimum-requirements.md`)
+- `notes/archive/handoff/` — historical `HANDOFF-*.md` and `CLAUDE-*.md` snapshots
+- `notes/measurements/` — structured benchmark data (`players.json`)
 
 Notes are the record of what was *measured*, including measurements that turned out
 wrong. Where a note is superseded it says so at the top and is kept anyway: several of

@@ -29,9 +29,9 @@ the two pictures are 43-50 dB apart. Inside the network, each of our encoder blo
 NVIDIA's own input, gives NVIDIA's output to 0.9994-0.99995. That is at full render scale; at the
 render scales used for play the network draws its change on a smaller frame, which leaves part
 of NVIDIA's full-size change out. How it was run and measured:
-[notes/phase74-vendor-parity.md](notes/phase74-vendor-parity.md),
-[phase75-inside-the-network.md](notes/phase75-inside-the-network.md),
-[phase76-render-scale-against-nvidia.md](notes/phase76-render-scale-against-nvidia.md).
+[notes/archive/phases/phase74-vendor-parity.md](notes/archive/phases/phase74-vendor-parity.md),
+[phase75-inside-the-network.md](notes/archive/phases/phase75-inside-the-network.md),
+[phase76-render-scale-against-nvidia.md](notes/archive/phases/phase76-render-scale-against-nvidia.md).
 
 <sub><sup>Tekken 7 © Bandai Namco Entertainment. Dead or Alive 5 Last Round © Koei Tecmo Games.
 Mortal Kombat 1 © Warner Bros. Entertainment Inc.; its guest characters belong to their

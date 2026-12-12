@@ -16,14 +16,14 @@ capturing pixels through the host. See [strict-path checks](GPU-PRESENT-SMOKE.md
 Warm image-processing
 measurements are recorded through full 1440p; actual game/desktop measurements
 remain pending. This is not a released game-FPS claim.
-See [the continuation evidence](../notes/gpu-frame-path-20261013.md) and
-[the benchmark scopes](../notes/gpu-frame-stages-20261013.md).
+See [the continuation evidence](../notes/archive/topics/gpu-frame-path-20261013.md) and
+[the benchmark scopes](../notes/archive/topics/gpu-frame-stages-20261013.md).
 
 Around the network that path spends four submits a frame since 2026-11-08, where it spent eight:
 the letterbox check is a workgroup a line, the history's buffers trade places instead of being
 copied, the passes the CPU decides nothing between share a submit, and the composition writes the
 answer into the transport's shared output. The same bytes; at render scale 0.4, 5 to 9 % off a
-whole frame at 1280x720 and 9 % at 1920x1080 (`notes/HANDOFF.md`, 2026-11-08 and 2026-11-11).
+whole frame at 1280x720 and 9 % at 1920x1080 (`notes/archive/handoff/`, 2026-11-08 and 2026-11-11).
 `NR_HISTORY_SWAP=0` brings back the three history copies, to compare.
 
 `change` in the daemon's frame lines, how far the answer moved the game's frame, is a figure for
@@ -292,7 +292,7 @@ in two GEMMs and 378 values of the ViT attention's unfused reference differed he
   Vulkan presents. For D3D9-11 titles — Tekken 7, Dead or Alive 5 — DXVK's DLLs in the game's
   folder put the game on Vulkan, as Proton does, and the layer attaches as it does on Linux. For
   D3D12, and for motion vectors and a frame before the interface, the planned OptiScaler route
-  (`notes/HANDOFF.md`, "Planned") is the one.
+  (`STATE.md` / `notes/archive/handoff/`) is the one.
 - **The layer's POSIX parts**, all in `src/layer/nr_layer.c`: a pthread mutex (`pthread_mutex_*`,
   twenty-one uses — an `SRWLOCK`), the Unix socket to the daemon (`socket`, `connect`, `send` with
   `MSG_NOSIGNAL`, `recv`, `close` — TCP on `127.0.0.1` through Winsock, or a named pipe),

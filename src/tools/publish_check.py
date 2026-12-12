@@ -37,7 +37,7 @@ DELIBERATE = {
     # not code; regenerable by anyone with the same binary; the evidence that
     # notes/ptx-kernel-configs.md and notes/MODEL-SPEC.txt rest on. Owner's call, and
     # the reasoning is in notes/phase58-before-publishing.md.
-    "notes/ptx-demangled.txt",
+    "notes/reference/ptx-demangled.txt",
     # Dear ImGui 1.93.0, vendored whole and byte-identical to upstream - MIT, and
     # `check_imgui_pristine.py` proves the copy unmodified against the release ZIP. The
     # build compiles six of these files; the size limit is about what nobody meant to
