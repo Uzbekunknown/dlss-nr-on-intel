@@ -163,8 +163,9 @@ under that date. A closed item is deleted; its entry keeps the story.
   the noise, the gate table and the Gaussian from one header in both (below, 12-11, later), and
   since 12-12 for masked and 10-bit host frames, which both daemons run on the GPU image path
   (below, 12-12); a crop change costs it what it costs Python's since 12-12 (below, 12-12,
-  afternoon). Left: why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a
-  second (off there by default; what to look at, below, 12-11, later); a release that ships it.
+  afternoon). The Linux release's default since 12-12, from the next release on (below, 12-12,
+  evening). Left: why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a second
+  (off there by default; what to look at, below, 12-11, later); a Windows release that ships it.
   After it, NR as an OptiScaler plugin, the owner's direction (12-11).
 - A judgement in a game, pending since September: whether render scale 0.9 still looks better than
   1.0 for screenshots (archive, 09-27).
@@ -178,6 +179,8 @@ under that date. A closed item is deleted; its entry keeps the story.
 - The layer needs glibc 2.38 (`__isoc23_strtol`, `strtoul` and `strtoull`, which glibc 2.38 and
   later substitute under `_GNU_SOURCE`): outside Proton 10's container, on an older glibc, it does
   not load. A build on an older glibc or four calls parsed by hand would lift it (below, 12-07).
+  The daemon in C needs 2.38 too, on the host: below it `nr-setup` leaves the daemon to the Python
+  one (below, 12-12, evening).
 - `nr-photo --proton` runs Proton outside the Steam Linux Runtime, which hangs 32-bit games: it
   should go through the runtime's `_v2-entry-point` as Steam does (below, 12-07).
 - B's four full-resolution passes, proposed for the network's speed after the staged GEMM's walk
@@ -287,6 +290,87 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The daemon in C the Linux release's default; it and libnr_image without glibc 2.43; a release folder's daemon in C in Dead or Alive 5 and DOOM (2026-12-12, evening, Linux, branch `newnr`)
+
+At the owner's word (12-12): the three commits of the entry below pushed to `newnr`, and the daemon
+in C made the Linux release's default. Arc 140V, Mesa 26.2.7, Linux 7.2.15, gcc 16.2.1, glibc 2.44.
+
+- **Pushed:** `newnr` to `eae0aef` (`bc4da78`, `525dbe1`, `eae0aef`). `master` and `alchemist`
+  stay at 0.0.8.1.
+- **The daemon in C by default** (`c159bc5`, `beb0e7b`):
+  - `nr-run` starts `work/nr_daemon` unless `NR_DAEMON_NATIVE=0` is in the game's environment or
+    in `work/nr-linux.env`. Where the binary is not there, it starts the Python daemon.
+  - The release carries the binary in `work/`, beside `libxmx.so`. `build_release.py` refuses a
+    Linux release without it.
+  - `nr-setup` runs the GPU check with the daemon `nr-run` will start, and writes
+    `NR_DAEMON_NATIVE`:
+    - `1` for the daemon in C;
+    - `0` with `--daemon python`;
+    - `0` where the one in C cannot start at all: the dynamic loader says a library or a glibc
+      version is missing. The Python daemon then makes the check.
+  - A later `nr-setup` keeps that choice, as it keeps the network; `--daemon c` tries the one in C
+    again. A daemon in C that starts and fails the check fails setup.
+  - Python stays for `nr-setup`'s extraction of the network and for the controls (`nr-toggle`,
+    `nr-panel`, `nr-ctl`), and as the daemon on a system where the C one does not start.
+  - Windows is unchanged: the layer and the DirectX 12 proxies start the daemon in C only with
+    `NR_DAEMON_NATIVE=1`, and no Windows release ships it.
+  - The Linux quick start, `docs/DEVS.md` and the README's Linux install say so.
+- **Two things kept the binary from shipping as built:**
+  - Its RUNPATH was this checkout's `work/`. It is `$ORIGIN` now (`BUILD_WITH_INSTALL_RPATH`;
+    `work/` lies outside the build tree, so `BUILD_RPATH_USE_ORIGIN` does not reach it).
+  - It needed glibc 2.43, for `sqrtf` alone, which glibc 2.43 gave a new symbol version.
+    `nr_detmath.h`'s Box-Muller calls it.
+  - **So did `libnr_image.so`, since `1dc6231` (12-11).** A release built from `newnr` would not
+    have loaded it below glibc 2.43, and the Python daemon would have fallen back to NumPy's
+    tables. 0.0.8.1 (`a01389d`) predates that commit, and its library needs 2.14.
+  - `-fno-math-errno` on `nr_runtime_c` and `nr_image` makes the call the square-root
+    instruction, correctly rounded as glibc's is. `nr_daemon` needs 2.38 now (`__isoc23_strtol`,
+    as the layer does), `libnr_image.so` 2.14.
+  - The checks that hold the tables to `nr_detmath.py`'s bits (`test_native_image.py`,
+    `test_image_c.py`) and the two daemons to each other (`test_daemon_c.py`) pass.
+- **A release from `c159bc5`**, assembled by `tools/deploy.sh --release` and packed: 2.2 MB, 371
+  files, no weights or DLL. Unpacked into the home folder, as the quick start says:
+  - `nr_daemon` found `libxmx.so` beside it. The newest glibc symbol of each binary: the layers
+    2.38, `nr_daemon` 2.38, `libxmx.so` 2.17, `libnr_image.so` 2.14.
+  - `nr-setup --dll` (310.9.16), in 4.8 s: the venv, the GPU check by the daemon in C, A and B,
+    the manifests, and network B on the daemon in C.
+  - Launched from Steam with that folder's `nr-run` as the launch option. Steam was shut down and
+    `localconfig.vdf` backed up; the options were put back after, every `LaunchOptions` line as
+    the backup has them.
+  - Dead or Alive 5 LR (DirectX 9, 32-bit, with `PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1`):
+    - the release's `work/nr_daemon` started, and ended with the game;
+    - 1817 frames, none turned down, 17 ms at 512x320 and 0.4 (the median);
+    - `nr-toggle off`: 0 frames in 4 s; `on`: 121;
+    - `nr-ctl set scale 0.5`: 640x384 at once, 23 ms; then back to 0.4.
+  - DOOM (Vulkan, with `WINEDLLOVERRIDES=vulkan-1=b`):
+    - 1436 frames, 15 ms; the daemon ended with the game;
+    - its loading screens' crop changes: 39 at the same field in 15-20 ms, and 6 with the field
+      in 25-38 ms, where they took 76-93 ms before `525dbe1`.
+  - The folder was deleted after, the weights and the venv with it, and the trigger removed.
+- **Checked:**
+  - `make` with no warning;
+  - `make test` 80 of 80, `XMX_STAGING=1 make test-gpu` 46 of 46 (seven suites saying
+    `staging=True`), CTest 79 of 79;
+  - `test_release.py` 33, six of them new or rewritten:
+    - the payload with the daemon, executable, and Windows' without;
+    - `nr-setup`'s check by the daemon in C, the fallback on both of the loader's failures, a
+      failed check not taken for one, `--daemon python` and `--daemon c`;
+    - `nr-run`'s default, `NR_DAEMON_NATIVE=0` in the environment and in the file, the binary
+      missing;
+    - five mutations, each caught;
+  - publish_check, claims_check, build_check, knob_doc, `git diff --check`;
+  - GitHub's run 48940167953 of `c159bc5`: Linux green. Windows failed one new check, whose
+    pattern wanted the missing file's path with a slash where Windows writes a backslash; fixed
+    in `beb0e7b`. Run 48940719418 of `beb0e7b`: Linux (gcc 13.3) and Windows (MSVC) built with
+    no warning and passed their CPU checks.
+- **Not run:** Windows, where only `test_release.py` changed; a system with a glibc older than
+  2.38, where `nr-setup` should take the Python daemon (the tests hold the fallback, with the
+  loader's words); another distribution.
+
+**Next on Linux:** the next release carries the daemon in C, at the owner's word. **Next on
+Windows:** `build_win.bat` and `build_xess.bat`; `test_release` and `test_daemon_c.py`; Mortal
+Kombat 11's `xmx_serve` with `NR_SERVE_C_TRACE=1`, both daemons (12-11, later).
 
 ## The C daemon in DOOM, Dead or Alive 5 and Cyberpunk 2077; a crop change no longer makes its network frame anew; the speed test warmed; four open items closed (2026-12-12, afternoon, Linux, branch `newnr`)
 
