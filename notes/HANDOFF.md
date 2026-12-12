@@ -153,11 +153,6 @@ Each line says where its evidence is: "below" is a dated entry in this file, "ar
 under that date. A closed item is deleted; its entry keeps the story.
 
 **Not decided yet**
-- The speed test on the GPU path can land in a slow period of Intel's Windows driver for GPU-only
-  work: one run of six read 2-3x slow at render scale 0.4 (archive, 12-01). Whether to warm the GPU
-  first, or to say the clock in the result, so that a report shows it.
-- The render scale's texts for players say a lower scale draws coarser detail; it draws a different
-  picture (`phase76`; archive, 11-22, later). Whether to say so, and how.
 - The steady frame's pipe path in C runs for Vulkan and D3D12 clients, motion included (archive,
   11-28, night, and 11-29). Python is left for what is not a steady frame: a
   session's start, a settings change, bars that move, a cut only its float64 sum decides, failures.
@@ -167,21 +162,16 @@ under that date. A closed item is deleted; its entry keeps the story.
 - The C daemon (`daemon-c2`, below, 12-11): its answers are the Python daemon's bytes since 12-11,
   the noise, the gate table and the Gaussian from one header in both (below, 12-11, later), and
   since 12-12 for masked and 10-bit host frames, which both daemons run on the GPU image path
-  (below, 12-12). Left: why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a
+  (below, 12-12); a crop change costs it what it costs Python's since 12-12 (below, 12-12,
+  afternoon). Left: why `xmx_serve` driven from it costs Mortal Kombat 11 about 5 frames a
   second (off there by default; what to look at, below, 12-11, later); a release that ships it.
   After it, NR as an OptiScaler plugin, the owner's direction (12-11).
-- Judgements in a game, pending since September: whether render scale 0.9 still looks better than
-  1.0 for screenshots (archive, 09-27), and whether Mortal Kombat 1 fits at render scale 1.0 now
-  that the daemon needs 0.7-1.2 GiB (it was OOM-killed there on 09-16; archive, 09-26).
+- A judgement in a game, pending since September: whether render scale 0.9 still looks better than
+  1.0 for screenshots (archive, 09-27).
 
 **Linux**
 - The Linux release, out since 0.0.8.1 (below, 12-11): not yet run on another distribution, or on
   a B580 or A-series card under Mesa.
-- Cyberpunk 2077 (DirectX 12 through VKD3D-Proton) hangs the GPU here 7-12 s after its first
-  frame, with NR, with NR off and without NR's layer at all: the kernel resets the game's own
-  render context. NR answered its 1920x1080 frames until then (below, 12-11, later). An hour of
-  play without NR ended the same way that afternoon. Not NR's; a Mesa or Proton update may change
-  it, and another DirectX 12 game through VKD3D-Proton is the open test.
 - Dead or Alive 5 hangs before its first frame with NR's layer while Proton's esync and fsync are
   on, NR on or off; it starts with them off, and without the layer with them on. DOOM and NEEDY
   GIRL OVERDOSE, 64-bit, run with them on. Cause not found (below, 12-07).
@@ -297,6 +287,104 @@ under that date. A closed item is deleted; its entry keeps the story.
   ms, reported): the staged kernel is bound elsewhere.
 
 ---
+
+## The C daemon in DOOM, Dead or Alive 5 and Cyberpunk 2077; a crop change no longer makes its network frame anew; the speed test warmed; four open items closed (2026-12-12, afternoon, Linux, branch `newnr`)
+
+At the owner's word (12-12):
+- Mortal Kombat 1 at full resolution was tested early on, so its open item is closed.
+- The render scale's texts for players stay as they are.
+- The speed test warms the GPU first.
+- The C daemon is tried in several games.
+
+Arc 140V, Mesa 26.2.7, Linux 7.2.15.
+
+- **The speed test warms the GPU first** (`bc4da78`). Before any case, both paths run the
+  heaviest case (1920x1080 at 1.0) back to back for 3 s, at least three frames, untimed. The
+  window's progress line says so, and the result keeps what the warm-up ran (`warm`, and each
+  network's in setup's report). Here, B, both paths: 17-18 frames in 3.0-3.1 s, the first 459-606
+  ms with its pipelines and the last 150-156 ms. The test takes 3 s longer.
+  `test_windows_wizard.py` checks the warm-up's frames and case. Not run on Intel's Windows
+  driver, whose slow state it is for (archive, 12-01).
+- **The C daemon in games, launched from Steam.** Each game's launch option went through this
+  session's wrapper to the checkout's `dist-tools/nr-run` with `NR_DAEMON_NATIVE=1`, network B at
+  render scale 0.4. The owner's options were put back after, every `LaunchOptions` line as the
+  backup has it.
+  - DOOM (Vulkan, a 960x540 window): 6191 frames, none turned down. 14 ms a frame (the median; the
+    network 12).
+  - Dead or Alive 5 LR (DirectX 9, 1280x720), live with `NR_LAYER_UI_MASK=1`: 2900 frames, none
+    turned down, 17 ms. Live mode does not read the mask (`nr_layer.c`: the mask's detector needs
+    a frame that was asked for), so these frames went without one.
+  - The same game in photo mode (`NR_LAYER_LIVE=0`, `NR_START=off`), with the mask: four photos.
+    - The first, at the character select, went without a mask. The layer sends one only where
+      between a fiftieth and nine tenths of the frame held still (`mask_worth_sending`), and that
+      screen is nearly still.
+    - The three taken in a fight said "interface 9% left alone", 8 % and 19 %. None was dropped
+      or turned down, 17-19 ms each.
+    - So the layer's mask reaches the C daemon in a game.
+- **Cyberpunk 2077's hang is the game's own ray tracing**, not NR's (DirectX 12 through
+  VKD3D-Proton, 1920x1080). The owner's settings are the "Ray Tracing Ultra" preset, FSR 2
+  upscaling and FSR 3 frame generation.
+  - With those settings and without NR's layer, the kernel reset the game's render context 12 s
+    after its start ("Engine reset ... rcs", "Timedout job ... in GameThread").
+  - With DXR hidden from the game (`VKD3D_CONFIG=nodxr`), it ran 5 minutes without a reset. With
+    ray tracing off in its own settings, 160 s.
+  - At the owner's word, then at its lowest settings: ray tracing off, every graphics list at its
+    first value and the effects off. The upscaler, frame generation, resolution and window stayed
+    as the owner has them.
+    - Without NR: 2 minutes in the world, no reset.
+    - With the C daemon, two runs: 8508 and 3912 frames, none turned down, no reset. 31-32 ms a
+      frame (the median; p90 45 and 33), the network 26 ms, a 768x448 field. In the world NR
+      answered 21 frames a second.
+    - NR on against off moved the scene 4.5-5.0 levels, where two captures of one state differ by
+      1.4-2.3.
+    - The game's black start-up screen held about 110 s with NR, and under 90 s without it. NR
+      answers those black frames at the full field, since a dark frame is not a letterbox.
+  - The game's `UserSettings.json` was put back after each run, its SHA-256 as the backup's.
+  - This closes the open item on Cyberpunk and the DirectX 12 test through VKD3D-Proton it asked
+    for.
+- **Found in those games and fixed** (`525dbe1`): each crop change cost the C daemon a frame of
+  75-94 ms. That is a letterbox coming, going or moving: DOOM's loading screens did it 24 times in
+  6191 frames, Dead or Alive 5's menus at 1024x768 17 times in 3678 (the run in the entry below).
+  - `pipe_configure` made the network's frame anew at every change. It uploaded the weights again,
+    captured the commands again and made the noise again: 62-79 ms of prep.
+  - The Python daemon keeps its backend's frame at the same field, its weights across fields
+    (`ResidentBackend.device_weights`) and its noise (`_cached_noise`).
+  - Now the C pipeline keeps the frame where the field is unchanged. A new field resizes it with
+    its weights kept (`nr_resident_frame_resize`), and it keeps the noise of the last four fields
+    (`pipe_noise`).
+  - Measured on 1024x768 host frames, B at 0.4, runs of four letterboxed and four whole frames,
+    12 changes a run. The daemon before (built from `bc4da78` in a scratch worktree) and after
+    alternated, three runs before and two after:
+
+    | a change | C before | C after | Python |
+    | --- | --- | --- | --- |
+    | the same field, 448x320 (bars above and below) | 79.5-82.5 ms | 17-17.5 | 17-18 |
+    | another field, 448x320 and 384x320 (bars at the sides) | 76.5-77 ms | 24.5 | 25.5-26 |
+
+    The frames between took 14-15 ms in all. The answers were the same bytes in all three daemons,
+    in both cases.
+  - In Dead or Alive 5 again, at 1024x768, with the owner's launch option and this daemon started
+    by hand on its socket: 5931 frames, none turned down, 15 ms a frame. Seven crop changes at the
+    same field took 17-20 ms and four with the field 22-30 ms, where that run had 77-94 and 75-91.
+    One frame took over 40 ms, against 18 then: the first (129 ms), which makes the network's
+    frame, as in every run. `DOA5LR.ini`'s resolution was put back after, its SHA-256 as before.
+  - `test_image_c.py`'s pipeline check reads two counters the fixture prints now: one network
+    frame a field over its 14 frames, and the weights uploaded once. It fails with a frame made
+    at every change, and with the weights uploaded at every new field.
+- **Checked:**
+  - `make` with no warning;
+  - `make test` 80 of 80, `XMX_STAGING=1 make test-gpu` 46 of 46 (seven suites saying
+    `staging=True`), CTest 79 of 79;
+  - publish_check, claims_check, build_check, knob_doc, `git diff --check`;
+  - GitHub's run 48938186544 of `525dbe1` on `ci`: Linux (gcc 13.3) and Windows (MSVC) built
+    with no warning and passed their CPU checks.
+- **Not run:** Windows, where the C daemon's pipeline is the same code; DOOM or Cyberpunk with the
+  fix.
+
+**Next on Linux:** the C daemon as the Linux release's default (`nr-run`, the archive,
+`test_release`), at the owner's word. **Next on Windows:** `build_win.bat` and `build_xess.bat`;
+`test_image_c.py` and `test_daemon_c.py` on Intel's driver; Mortal Kombat 11's `xmx_serve` with
+`NR_SERVE_C_TRACE=1`, both daemons (the entry of 12-11, later).
 
 ## The letterbox in the GPU path's frame lines, both daemons; Save report counts letterboxed frames; Dead or Alive 5 letterboxed on both daemons (2026-12-12, later, Linux, branch `newnr`)
 
