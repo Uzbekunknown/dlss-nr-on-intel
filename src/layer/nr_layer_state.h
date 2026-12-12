@@ -72,6 +72,7 @@ typedef pthread_mutex_t nr_mutex_t;
 #define MAX_IMAGES 8
 
 struct nr_panel;
+struct nr_gpu_async;
 
 struct device_data {
 	VkDevice device;
@@ -109,6 +110,8 @@ struct device_data {
 	uint64_t nr_network_frames;
 #ifdef NR_GPU_PATH
 	struct nr_gpu_bridge *gpu;
+	struct nr_gpu_async *gpu_async;
+	int gpu_async_failed;
 #ifdef _WIN32
 	HANDLE gpu_peer;
 #else

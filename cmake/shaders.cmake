@@ -60,6 +60,9 @@ nr_shader(half_probe.spv src/engine/shaders/half_probe.comp)
 nr_shader(coopmat_bench8.spv src/engine/shaders/coopmat_bench.comp -DBN=8)
 nr_shader(coopmat_bench16.spv src/engine/shaders/coopmat_bench.comp -DBN=16)
 
+# Layer GPU decoupled async compute pass (vulkan1.0 for Vulkan 1.0-1.4 game compatibility)
+nr_shader_env(vulkan1.0 layer_async.spv src/engine/shaders/layer_async.comp)
+
 if(WIN32)
   # MUST target vulkan1.0 so Vulkan 1.0-1.2 games stay valid (VUID-VkShaderModuleCreateInfo-pCode-08737).
   nr_shader_env(vulkan1.0 menu.spv src/engine/shaders/menu.comp)

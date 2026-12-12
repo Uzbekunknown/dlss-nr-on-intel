@@ -321,7 +321,8 @@ def negative_control():
                              '-I' + str(ROOT / 'work/vulkan-headers/include')]
         if os.environ.get('VULKAN_SDK'):
             command += ['-I' + str(pathlib.Path(os.environ['VULKAN_SDK']) / 'include')]
-        subprocess.run(command + [str(faulty), '-o', str(library), '-lvulkan', '-pthread'], check=True)
+        subprocess.run(command + [str(faulty), str(ROOT / 'src/layer/nr_layer_async.c'),
+                                  '-o', str(library), '-lvulkan', '-pthread'], check=True)
         manifest = json.loads((ROOT / 'src/layer/VkLayer_dlss_nr.json').read_text())
         manifest['layer']['library_path'] = str(library)
         manifest['layer']['library_arch'] = str(struct.calcsize('P') * 8)

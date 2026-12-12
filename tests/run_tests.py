@@ -130,6 +130,7 @@ CHECKS = [
     py("tests/layer/test_ui_mask.py", kind="heavy"),
     py("tests/layer/test_present.py", kind="heavy"),
     py("tests/layer/test_present.py", "--negative-control", kind="heavy"),
+    py("tests/layer/test_gpu_async.py", kind="heavy", system="posix"),
     py("tests/layer/test_temporal.py", kind="heavy"),
     py("tests/layer/test_toggle.py", kind="heavy"),
     py("tests/layer/test_panel.py", kind="alone"),     # reads the process list for daemons

@@ -179,6 +179,8 @@ if(NR_BUILD_LAYER)
   nr_test(layer_present_negative "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/layer/test_present.py" --negative-control)
   set_tests_properties(layer_present_negative PROPERTIES SKIP_RETURN_CODE 77)
+  nr_test(layer_gpu_async "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/layer/test_gpu_async.py")
+  set_tests_properties(layer_gpu_async PROPERTIES SKIP_RETURN_CODE 77)
   if(WIN32)
     nr_test(layer_menu_ui_fixtures "${Python3_EXECUTABLE}"
       "${PROJECT_SOURCE_DIR}/tests/overlay/test_menu_ui_fixtures.py")

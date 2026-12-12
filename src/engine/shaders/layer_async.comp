@@ -1,0 +1,401 @@
+#version 450
+/*
+ * layer_async.comp — Vulkan 1.0 compute passes for GPU-shared decoupled async NR in nr_layer.
+ *
+ * Pure std430 storage buffers + push constants (no BDA, no fp16/int8 extensions, no storage image)
+ * so every Vulkan 1.0-1.4 swapchain format (RGBA8/BGRA8 UNORM/SRGB) stays valid.
+ *
+ * Six modes selected via push constant `pc.mode`:
+ *   0  CAPTURE         Snapshot daemon (ext_in, ext_out) -> (ref_given, ref_edit) with exact
+ *                      3x10-bit signed residual (-255..+255) and optional static-pixel EMA smooth.
+ *   1  DOWNSAMPLE_CUR  4x4 box-averaged Rec.709 luma of cur_buf   -> luma_cur  (W/4 x H/4).
+ *   2  DOWNSAMPLE_REF  4x4 box-averaged Rec.709 luma of ref_given -> luma_ref  (W/4 x H/4).
+ *   3  FLOW            Coarse-to-fine block matching on luma_cur -> luma_ref  (W/16 x H/16).
+ *   4  MEDIAN          3x3 component-wise median filter on flow_raw -> flow_smooth.
+ *   5  APPLY           Warp ref_edit by flow_smooth (optional), validate color consistency against
+ *                      cur_buf's 3x3 neighborhood (with static-HUD rescue), write cur+res -> out_buf.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer CurBuf     { uint v[]; } cur_buf;
+layout(set = 0, binding = 1, std430) readonly buffer ExtIn      { uint v[]; } ext_in;
+layout(set = 0, binding = 2, std430) readonly buffer ExtOut     { uint v[]; } ext_out;
+layout(set = 0, binding = 3, std430) buffer RefGivenBuf         { uint v[]; } ref_given;
+layout(set = 0, binding = 4, std430) buffer RefEditBuf          { uint v[]; } ref_edit;
+layout(set = 0, binding = 5, std430) buffer LumaCurBuf          { float v[]; } luma_cur;
+layout(set = 0, binding = 6, std430) buffer LumaRefBuf          { float v[]; } luma_ref;
+layout(set = 0, binding = 7, std430) buffer FlowRawBuf          { vec2 v[]; } flow_raw;
+layout(set = 0, binding = 8, std430) buffer FlowSmoothBuf       { vec2 v[]; } flow_smooth;
+layout(set = 0, binding = 9, std430) writeonly buffer OutBuf    { uint v[]; } out_buf;
+
+layout(push_constant, std430) uniform Push {
+    uint  mode;
+    uint  width;
+    uint  height;
+    uint  lw;
+    uint  lh;
+    uint  fw;
+    uint  fh;
+    uint  flags;         /* bit 0: bgra, bit 1: use_flow, bit 2: have_prev_ref */
+    float strength;
+    float release_thr;
+    float hold_thr;
+    float smooth_alpha;
+} pc;
+
+const uint MODE_CAPTURE        = 0u;
+const uint MODE_DOWNSAMPLE_CUR = 1u;
+const uint MODE_DOWNSAMPLE_REF = 2u;
+const uint MODE_FLOW           = 3u;
+const uint MODE_MEDIAN         = 4u;
+const uint MODE_APPLY          = 5u;
+
+shared uint s_word[10][10];
+
+vec3 unpack_rgb(uint w)
+{
+    return vec3(float(w & 255u), float((w >> 8u) & 255u), float((w >> 16u) & 255u));
+}
+
+uint pack_rgb(vec3 rgb, uint orig_word)
+{
+    uvec3 u = uvec3(clamp(floor(rgb + 0.5), 0.0, 255.0));
+    return (orig_word & 0xFF000000u) | u.x | (u.y << 8u) | (u.z << 16u);
+}
+
+/* Exact lossless 3x10-bit packing for signed residuals in [-255, +255] biased by +256. */
+uint pack_residual(vec3 d)
+{
+    uvec3 q = uvec3(clamp(ivec3(floor(d + 0.5)) + 256, 0, 511));
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
+
+vec3 unpack_residual(uint p)
+{
+    ivec3 q = ivec3(int(p & 1023u), int((p >> 10u) & 1023u), int((p >> 20u) & 1023u)) - 256;
+    return vec3(q);
+}
+
+float max3(vec3 v)
+{
+    return max(v.x, max(v.y, v.z));
+}
+
+float luma_of(vec3 c)
+{
+    vec3 w = ((pc.flags & 1u) != 0u) ? vec3(0.0722, 0.7152, 0.2126) : vec3(0.2126, 0.7152, 0.0722);
+    return dot(c, w);
+}
+
+float block_sad(float blk[16], int lx0, int ly0, int dx, int dy)
+{
+    float s = 0.0;
+    for (int j = 0; j < 4; ++j) {
+        int ry = clamp(ly0 + j + dy, 0, int(pc.lh) - 1);
+        uint row = uint(ry) * pc.lw;
+        for (int i = 0; i < 4; ++i) {
+            int rx = clamp(lx0 + i + dx, 0, int(pc.lw) - 1);
+            s += abs(blk[j * 4 + i] - luma_ref.v[row + uint(rx)]);
+        }
+    }
+    return s;
+}
+
+float median9(float a[9])
+{
+    for (int i = 1; i < 9; ++i) {
+        float key = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > key) {
+            a[j + 1] = a[j];
+            j -= 1;
+        }
+        a[j + 1] = key;
+    }
+    return a[4];
+}
+
+vec2 sample_flow_bilinear(uint x, uint y)
+{
+    vec2 uv = vec2((float(x) + 0.5) * 0.0625 - 0.5, (float(y) + 0.5) * 0.0625 - 0.5);
+    vec2 clamped = clamp(uv, vec2(0.0), vec2(float(pc.fw) - 1.0, float(pc.fh) - 1.0));
+    ivec2 i0 = ivec2(floor(clamped));
+    ivec2 i1 = min(i0 + 1, ivec2(int(pc.fw) - 1, int(pc.fh) - 1));
+    vec2 f = clamped - vec2(i0);
+    vec2 v00 = flow_smooth.v[uint(i0.y) * pc.fw + uint(i0.x)];
+    vec2 v10 = flow_smooth.v[uint(i0.y) * pc.fw + uint(i1.x)];
+    vec2 v01 = flow_smooth.v[uint(i1.y) * pc.fw + uint(i0.x)];
+    vec2 v11 = flow_smooth.v[uint(i1.y) * pc.fw + uint(i1.x)];
+    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+}
+
+void sample_ref_bilinear(vec2 g, out vec3 out_given, out vec3 out_res)
+{
+    vec2 clamped = clamp(g, vec2(0.0), vec2(float(pc.width) - 1.0, float(pc.height) - 1.0));
+    ivec2 i0 = ivec2(floor(clamped));
+    ivec2 i1 = min(i0 + 1, ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    vec2 f = clamped - vec2(i0);
+    uint idx00 = uint(i0.y) * pc.width + uint(i0.x);
+    uint idx10 = uint(i0.y) * pc.width + uint(i1.x);
+    uint idx01 = uint(i1.y) * pc.width + uint(i0.x);
+    uint idx11 = uint(i1.y) * pc.width + uint(i1.x);
+
+    vec3 g00 = unpack_rgb(ref_given.v[idx00]);
+    vec3 g10 = unpack_rgb(ref_given.v[idx10]);
+    vec3 g01 = unpack_rgb(ref_given.v[idx01]);
+    vec3 g11 = unpack_rgb(ref_given.v[idx11]);
+    out_given = mix(mix(g00, g10, f.x), mix(g01, g11, f.x), f.y);
+
+    vec3 r00 = unpack_residual(ref_edit.v[idx00]);
+    vec3 r10 = unpack_residual(ref_edit.v[idx10]);
+    vec3 r01 = unpack_residual(ref_edit.v[idx01]);
+    vec3 r11 = unpack_residual(ref_edit.v[idx11]);
+    out_res = mix(mix(r00, r10, f.x), mix(r01, r11, f.x), f.y);
+}
+
+void main()
+{
+    if (pc.mode == MODE_CAPTURE) {
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x >= pc.width || y >= pc.height) return;
+        uint idx = y * pc.width + x;
+        uint g = ext_in.v[idx];
+        uint a = ext_out.v[idx];
+        vec3 gv = unpack_rgb(g);
+        vec3 av = unpack_rgb(a);
+        vec3 diff = av - gv;
+        if (((pc.flags & 4u) != 0u) && pc.smooth_alpha < 0.999) {
+            vec3 old_g = unpack_rgb(ref_given.v[idx]);
+            if (max3(abs(gv - old_g)) <= pc.hold_thr) {
+                diff = mix(unpack_residual(ref_edit.v[idx]), diff, pc.smooth_alpha);
+            }
+        }
+        ref_given.v[idx] = g;
+        ref_edit.v[idx] = pack_residual(diff);
+        return;
+    }
+
+    if (pc.mode == MODE_DOWNSAMPLE_CUR || pc.mode == MODE_DOWNSAMPLE_REF) {
+        uint lx = gl_GlobalInvocationID.x;
+        uint ly = gl_GlobalInvocationID.y;
+        if (lx >= pc.lw || ly >= pc.lh) return;
+        uint x0 = lx * 4u;
+        uint y0 = ly * 4u;
+        float sum = 0.0;
+        for (uint dy = 0u; dy < 4u; ++dy) {
+            uint py = min(y0 + dy, pc.height - 1u);
+            uint row = py * pc.width;
+            for (uint dx = 0u; dx < 4u; ++dx) {
+                uint px = min(x0 + dx, pc.width - 1u);
+                uint w = (pc.mode == MODE_DOWNSAMPLE_CUR) ? cur_buf.v[row + px]
+                                                          : ref_given.v[row + px];
+                sum += luma_of(unpack_rgb(w));
+            }
+        }
+        float avg = sum * 0.0625;
+        if (pc.mode == MODE_DOWNSAMPLE_CUR)
+            luma_cur.v[ly * pc.lw + lx] = avg;
+        else
+            luma_ref.v[ly * pc.lw + lx] = avg;
+        return;
+    }
+
+    if (pc.mode == MODE_FLOW) {
+        uint bx = gl_GlobalInvocationID.x;
+        uint by = gl_GlobalInvocationID.y;
+        if (bx >= pc.fw || by >= pc.fh) return;
+        uint bidx = by * pc.fw + bx;
+        int lx0 = int(bx * 4u);
+        int ly0 = int(by * 4u);
+
+        float blk[16];
+        float bmin = 255.0;
+        float bmax = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            int cy = min(ly0 + j, int(pc.lh) - 1);
+            uint row = uint(cy) * pc.lw;
+            for (int i = 0; i < 4; ++i) {
+                int cx = min(lx0 + i, int(pc.lw) - 1);
+                float v = luma_cur.v[row + uint(cx)];
+                blk[j * 4 + i] = v;
+                bmin = min(bmin, v);
+                bmax = max(bmax, v);
+            }
+        }
+        if (bmax - bmin < 5.0) {
+            flow_raw.v[bidx] = vec2(0.0);
+            return;
+        }
+        float sad0 = block_sad(blk, lx0, ly0, 0, 0);
+        if (sad0 <= 24.0) {
+            flow_raw.v[bidx] = vec2(0.0);
+            return;
+        }
+
+        int best_dx = 0;
+        int best_dy = 0;
+        float best_score = sad0;
+        for (int dy = -8; dy <= 8; dy += 2) {
+            for (int dx = -8; dx <= 8; dx += 2) {
+                if (dx == 0 && dy == 0) continue;
+                float s = block_sad(blk, lx0, ly0, dx, dy);
+                float score = s + 4.0 * float(abs(dx) + abs(dy));
+                if (score < best_score) {
+                    best_score = score;
+                    best_dx = dx;
+                    best_dy = dy;
+                }
+            }
+        }
+
+        float grid[9];
+        int rx = best_dx;
+        int ry = best_dy;
+        float best_sad = 1e30;
+        float best_ref_score = 1e30;
+        for (int j = -1; j <= 1; ++j) {
+            for (int i = -1; i <= 1; ++i) {
+                int dx = best_dx + i;
+                int dy = best_dy + j;
+                float s = block_sad(blk, lx0, ly0, dx, dy);
+                grid[(j + 1) * 3 + (i + 1)] = s;
+                float score = s + 4.0 * float(abs(dx) + abs(dy));
+                if (score < best_ref_score) {
+                    best_ref_score = score;
+                    best_sad = s;
+                    rx = dx;
+                    ry = dy;
+                }
+            }
+        }
+
+        if ((rx == 0 && ry == 0) || best_sad > sad0 * 0.80 - 12.0 || best_sad > 672.0) {
+            flow_raw.v[bidx] = vec2(0.0);
+            return;
+        }
+
+        /* Sub-luma parabolic refinement when minimum sits at center of 3x3 refine grid. */
+        float fx = 0.0;
+        float fy = 0.0;
+        if (rx == best_dx && ry == best_dy) {
+            float sc = grid[4];
+            float sl = grid[3];
+            float sr = grid[5];
+            if (sl > sc && sr > sc) {
+                fx = clamp(0.5 * (sl - sr) / max(sl + sr - 2.0 * sc, 1e-3), -0.5, 0.5);
+            }
+            float su = grid[1];
+            float sd = grid[7];
+            if (su > sc && sd > sc) {
+                fy = clamp(0.5 * (su - sd) / max(su + sd - 2.0 * sc, 1e-3), -0.5, 0.5);
+            }
+        }
+        flow_raw.v[bidx] = vec2(float(rx) + fx, float(ry) + fy) * 4.0;
+        return;
+    }
+
+    if (pc.mode == MODE_MEDIAN) {
+        uint bx = gl_GlobalInvocationID.x;
+        uint by = gl_GlobalInvocationID.y;
+        if (bx >= pc.fw || by >= pc.fh) return;
+        float xs[9];
+        float ys[9];
+        int k = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            int cy = clamp(int(by) + dy, 0, int(pc.fh) - 1);
+            uint row = uint(cy) * pc.fw;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int cx = clamp(int(bx) + dx, 0, int(pc.fw) - 1);
+                vec2 mv = flow_raw.v[row + uint(cx)];
+                xs[k] = mv.x;
+                ys[k] = mv.y;
+                k += 1;
+            }
+        }
+        flow_smooth.v[by * pc.fw + bx] = vec2(median9(xs), median9(ys));
+        return;
+    }
+
+    if (pc.mode == MODE_APPLY) {
+        uint tid = gl_LocalInvocationIndex;
+        int base_x = int(gl_WorkGroupID.x * 8u) - 1;
+        int base_y = int(gl_WorkGroupID.y * 8u) - 1;
+        for (uint k = tid; k < 100u; k += 64u) {
+            uint ty = k / 10u;
+            uint tx = k - ty * 10u;
+            int gx = clamp(base_x + int(tx), 0, int(pc.width) - 1);
+            int gy = clamp(base_y + int(ty), 0, int(pc.height) - 1);
+            s_word[ty][tx] = cur_buf.v[uint(gy) * pc.width + uint(gx)];
+        }
+        barrier();
+
+        uint x = gl_GlobalInvocationID.x;
+        uint y = gl_GlobalInvocationID.y;
+        if (x >= pc.width || y >= pc.height) return;
+
+        uint lx = gl_LocalInvocationID.x + 1u;
+        uint ly = gl_LocalInvocationID.y + 1u;
+        uint orig_word = s_word[ly][lx];
+        vec3 c_own = unpack_rgb(orig_word);
+        vec3 c_min = c_own;
+        vec3 c_max = c_own;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec3 nb = unpack_rgb(s_word[int(ly) + dy][int(lx) + dx]);
+                c_min = min(c_min, nb);
+                c_max = max(c_max, nb);
+            }
+        }
+
+        uint idx = y * pc.width + x;
+        bool use_flow = (pc.flags & 2u) != 0u;
+        vec2 mv = use_flow ? sample_flow_bilinear(x, y) : vec2(0.0);
+
+        vec3 ref_g;
+        vec3 res;
+        float err = 0.0;
+        bool in_bounds = true;
+
+        if (!use_flow || dot(mv, mv) < 0.01) {
+            ref_g = unpack_rgb(ref_given.v[idx]);
+            res = unpack_residual(ref_edit.v[idx]);
+            vec3 outside = max(c_min - ref_g, ref_g - c_max);
+            err = max(0.0, max3(outside));
+        } else {
+            vec2 g = vec2(float(x), float(y)) + mv;
+            if (g.x < -0.5 || g.y < -0.5 || g.x > float(pc.width) - 0.5 || g.y > float(pc.height) - 0.5) {
+                in_bounds = false;
+                res = vec3(0.0);
+                err = pc.release_thr + 1.0;
+            } else {
+                sample_ref_bilinear(g, ref_g, res);
+                vec3 outside = max(c_min - ref_g, ref_g - c_max);
+                err = max(0.0, max3(outside));
+            }
+            /* Static HUD/UI rescue: if unwarped pixel matches ref_given closely while warped does not,
+             * keep unwarped so static overlays stay crisp during camera pans. */
+            vec3 ref_g0 = unpack_rgb(ref_given.v[idx]);
+            float err0 = max3(abs(c_own - ref_g0));
+            if (err0 <= 3.0 && (!in_bounds || err > err0 + 6.0)) {
+                in_bounds = true;
+                ref_g = ref_g0;
+                res = unpack_residual(ref_edit.v[idx]);
+                err = err0;
+            }
+        }
+
+        float trust = 0.0;
+        if (in_bounds) {
+            float denom = max(pc.release_thr - pc.hold_thr, 1.0);
+            trust = clamp((pc.release_thr - err) / denom, 0.0, 1.0);
+        }
+
+        if (trust > 0.0 && pc.strength > 0.0) {
+            vec3 out_rgb = clamp(c_own + (pc.strength * trust) * res, 0.0, 255.0);
+            out_buf.v[idx] = pack_rgb(out_rgb, orig_word);
+        } else {
+            out_buf.v[idx] = orig_word;
+        }
+    }
+}

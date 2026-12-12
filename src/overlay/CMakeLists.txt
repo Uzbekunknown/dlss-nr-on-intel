@@ -3,7 +3,8 @@
 
 set(NR_LAYER_SUPPORT
   "${PROJECT_SOURCE_DIR}/src/layer/nr_file.c"
-  "${PROJECT_SOURCE_DIR}/src/layer/nr_focus.c")
+  "${PROJECT_SOURCE_DIR}/src/layer/nr_focus.c"
+  "${PROJECT_SOURCE_DIR}/src/layer/nr_layer_async.c")
 
 if(WIN32)
   add_library(nr_menu_objects OBJECT

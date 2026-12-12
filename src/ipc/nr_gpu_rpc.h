@@ -31,21 +31,21 @@ struct nr_gpu_rpc_io {
 static struct nr_gpu_rpc_io *nr_gpu_rpc_retired;
 static SRWLOCK nr_gpu_rpc_retired_lock = SRWLOCK_INIT;
 
-static void nr_gpu_rpc_dispose(struct nr_gpu_rpc_io *io)
+static inline void nr_gpu_rpc_dispose(struct nr_gpu_rpc_io *io)
 {
     if (io->overlapped.hEvent) CloseHandle(io->overlapped.hEvent);
     if (io->pipe != INVALID_HANDLE_VALUE) CloseHandle(io->pipe);
     free(io);
 }
 
-static int nr_gpu_rpc_completed(struct nr_gpu_rpc_io *io, DWORD *transferred)
+static inline int nr_gpu_rpc_completed(struct nr_gpu_rpc_io *io, DWORD *transferred)
 {
     if (GetOverlappedResult(io->pipe, &io->overlapped, transferred, FALSE)) return 1;
     DWORD error = GetLastError();
     return error != ERROR_IO_INCOMPLETE && error != ERROR_IO_PENDING;
 }
 
-static void nr_gpu_rpc_reap(void)
+static inline void nr_gpu_rpc_reap(void)
 {
     DWORD saved = GetLastError();
     AcquireSRWLockExclusive(&nr_gpu_rpc_retired_lock);
@@ -62,7 +62,7 @@ static void nr_gpu_rpc_reap(void)
     SetLastError(saved);
 }
 
-static void nr_gpu_rpc_close(struct nr_gpu_rpc_io *io)
+static inline void nr_gpu_rpc_close(struct nr_gpu_rpc_io *io)
 {
     DWORD saved = GetLastError();
     if (io->pending) {
@@ -82,13 +82,13 @@ static void nr_gpu_rpc_close(struct nr_gpu_rpc_io *io)
     SetLastError(saved);
 }
 
-static DWORD nr_gpu_rpc_remaining(ULONGLONG deadline)
+static inline DWORD nr_gpu_rpc_remaining(ULONGLONG deadline)
 {
     ULONGLONG now = GetTickCount64();
     return now >= deadline ? 0 : (DWORD)(deadline - now);
 }
 
-static int nr_gpu_rpc_transfer(struct nr_gpu_rpc_io *io, int writing,
+static inline int nr_gpu_rpc_transfer(struct nr_gpu_rpc_io *io, int writing,
                                size_t offset, DWORD length, ULONGLONG deadline)
 {
     while (length) {
@@ -130,7 +130,7 @@ static int nr_gpu_rpc_transfer(struct nr_gpu_rpc_io *io, int writing,
  * peer PID. A transport failure returns 0, clears reply and preserves the Win32
  * error. Losing a reply does not prove the peer stopped using exported buffers;
  * the caller owns RELEASE acknowledgement / peer-exit policy. */
-static int nr_gpu_rpc_peer(const char *socket_path, const struct nr_gpu_packet *packet,
+static inline int nr_gpu_rpc_peer(const char *socket_path, const struct nr_gpu_packet *packet,
                            struct nr_gpu_reply *reply, DWORD *peer_pid)
 {
     nr_gpu_rpc_reap();
@@ -197,7 +197,7 @@ static int nr_gpu_rpc_peer(const char *socket_path, const struct nr_gpu_packet *
     return 1;
 }
 
-static int nr_gpu_rpc(const char *socket_path, const struct nr_gpu_packet *packet,
+static inline int nr_gpu_rpc(const char *socket_path, const struct nr_gpu_packet *packet,
                       struct nr_gpu_reply *reply)
 {
     return nr_gpu_rpc_peer(socket_path, packet, reply, NULL);

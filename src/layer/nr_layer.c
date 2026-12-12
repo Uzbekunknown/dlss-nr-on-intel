@@ -45,6 +45,7 @@
 #include "nr_surface_policy.h"
 #include "nr_gpu_bridge.h"
 #include "nr_gpu_rpc.h"
+#include "nr_layer_async.h"
 /* The in-game settings menu. Windows-only by construction: on Linux the same settings are driven
  * by `nr-panel`, which already exists, so these headers bring their own no-op arm and the layer
  * compiles unchanged on both. */
@@ -208,6 +209,9 @@ static int async_live;
 static const char *socket_path;
 static const char *trigger_path;
 static int ui_mask;
+#ifdef NR_GPU_PATH
+static struct nr_gpu_async_cfg gpu_async_cfg;
+#endif
 
 static int gpu_only_mode(void)
 {
@@ -947,6 +951,14 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateInstance(const VkInstanceCreateInfo *inf
 		if (live_every < 0) live_every = 0;
 		const char *pipelined = getenv("NR_LAYER_ASYNC");
 		async_live = live_every > 0 && pipelined && strcmp(pipelined, "0") != 0;
+#ifdef NR_GPU_PATH
+		nr_gpu_async_read_cfg(&gpu_async_cfg);
+		if (gpu_async_cfg.enabled && live_every == 1)
+			fprintf(stderr, "[nr_layer] gpu-async: decoupled GPU transport enabled "
+				"(flow=%d cadence=%u strength=%.2f release=%.0f smooth=%.2f)\n",
+				gpu_async_cfg.flow, gpu_async_cfg.cadence, gpu_async_cfg.strength,
+				gpu_async_cfg.release_thr, gpu_async_cfg.smooth_alpha);
+#endif
 		if (async_live)
 			fprintf(stderr, "[nr_layer] async: each processed present shows the answer "
 				"for the one before it, and the daemon works while the game draws\n");
@@ -1332,11 +1344,41 @@ static void log_gpu_note(struct device_data *data)
     append_daemon_log(line);
 }
 
+static void layer_self_dir(char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    out[0] = '\0';
+#ifdef _WIN32
+    HMODULE hmod = NULL;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                               | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)(const void *)&layer_self_dir, &hmod)) {
+        WCHAR w[1024];
+        if (GetModuleFileNameW(hmod, w, 1024))
+            WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    }
+#else
+    Dl_info info;
+    if (dladdr((const void *)&layer_self_dir, &info) && info.dli_fname)
+        snprintf(out, cap, "%s", info.dli_fname);
+#endif
+    char *slash = NULL;
+    for (char *p = out; *p; ++p)
+        if (*p == '/' || *p == '\\') slash = p;
+    if (slash) *slash = '\0';
+}
+
 /* The importer acknowledges RELEASE only after its private GPU fences and
  * imported objects are finished. A lost reply never proves that no import
  * happened: retain the export until acknowledgement or authenticated peer exit. */
 static int release_gpu_bridge(struct device_data *data)
 {
+    if (data->gpu_async) {
+        nr_gpu_async_log_summary(data->gpu_async);
+        nr_gpu_async_destroy(data->gpu_async);
+        data->gpu_async = NULL;
+    }
+    data->gpu_async_failed = 0;
     if (!data->gpu) return 1;
     int safe = !data->gpu_exposed;
     if (!safe && socket_path) {
@@ -1468,6 +1510,71 @@ static int process_frame_gpu(struct device_data *data, struct swapchain_data *ch
             bridge->fenced ? "fence" : "semaphore");
     }
     struct nr_gpu_bridge *bridge = data->gpu;
+    if (gpu_async_cfg.enabled && !data->gpu_async_failed) {
+        if (!data->gpu_async) {
+            char dir[1024], reason[160];
+            layer_self_dir(dir, sizeof dir);
+            reason[0] = '\0';
+            PFN_vkGetPhysicalDeviceQueueFamilyProperties qprops =
+                (PFN_vkGetPhysicalDeviceQueueFamilyProperties)next_instance_proc(
+                    layer_instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+            data->gpu_async = nr_gpu_async_create(bridge, &gpu_async_cfg, socket_path,
+                                                  data->get_device_proc, qprops, dir,
+                                                  reason, sizeof reason);
+            if (!data->gpu_async) {
+                data->gpu_async_failed = 1;
+                gpu_say(data, "[nr_layer] gpu-async unavailable (%s); falling back to sync GPU transport\n",
+                        reason[0] ? reason : "init failed");
+            } else {
+                gpu_say(data, "[nr_layer] gpu-async ready: %ux%u flow=%d cadence=%u\n",
+                        bridge->width, bridge->height, gpu_async_cfg.flow, gpu_async_cfg.cadence);
+            }
+        }
+        if (data->gpu_async) {
+            nr_timing_begin(&data->timing, (uint64_t)(uintptr_t)data->device,
+                (uint64_t)chain->swapchain, chain->extent.width, chain->extent.height,
+                data->queue_family, data->frame_counter, 1, 1);
+            VkSemaphore copied = chain->nr_copied[index];
+            if (!copied) {
+                PFN_vkCreateSemaphore create = (PFN_vkCreateSemaphore)
+                    data->get_device_proc(data->device, "vkCreateSemaphore");
+                VkSemaphoreCreateInfo made = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+                if (!create || create(data->device, &made, NULL, &chain->nr_copied[index]) != VK_SUCCESS)
+                    chain->nr_copied[index] = VK_NULL_HANDLE;
+                copied = chain->nr_copied[index];
+            }
+            int consumed = 0, applied = 0;
+            uint32_t net_us = 0;
+            uint64_t began = data->timing.active ? nr_time_us() : 0;
+            int ar = nr_gpu_async_present(data->gpu_async, chain->images[index], queue,
+                                          data->waits_consumed ? 0 : data->present_wait_count,
+                                          data->waits_consumed ? NULL : data->present_wait,
+                                          copied, &consumed, &net_us, &applied);
+            if (data->timing.active) nr_timing_add(&data->timing, NR_TIME_RETURN, nr_time_us() - began);
+            if (consumed) data->waits_consumed = 1;
+            if (ar == 1) {
+                if (copied) {
+                    data->present_wait = &chain->nr_copied[index];
+                    data->present_wait_count = 1;
+                    data->waits_consumed = 0;
+                }
+                if (net_us > 0) {
+                    data->nr_network_us += net_us;
+                    data->nr_network_frames++;
+                }
+                return 2;
+            }
+            if (ar < 0) {
+                data->device_error = VK_ERROR_DEVICE_LOST;
+                data->gpu_blocked = 1;
+                return -1;
+            }
+            gpu_say(data, "[nr_layer] gpu-async failed; releasing bridge and retaining original frame\n");
+            data->gpu_blocked = 1;
+            release_gpu_bridge(data);
+            return -1;
+        }
+    }
     nr_timing_begin(&data->timing, (uint64_t)(uintptr_t)data->device,
         (uint64_t)chain->swapchain, chain->extent.width, chain->extent.height,
         data->queue_family, data->frame_counter, 0, 1);
@@ -1676,7 +1783,7 @@ VKAPI_ATTR void VKAPI_CALL nr_DestroyDevice(VkDevice device,
 	if (next) next(device, allocator);
 }
 
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 /* The copy back's semaphores of a swapchain that goes (`nr_copied`), after the last copy into its
  * images: the bridge's output fence covers it, and is waited for first if it is still pending. */
 static void nr_copied_gone(struct device_data *data, struct swapchain_data *chain)
@@ -1726,7 +1833,7 @@ VKAPI_ATTR void VKAPI_CALL nr_DestroySwapchainKHR(VkDevice device, VkSwapchainKH
 		struct swapchain_data *gone = find_swapchain(swapchain);
 		if (gone && gone->device == device) {
 			nr_menu_layer_swapchain_gone(data, gone);
-#ifdef _WIN32
+#ifdef NR_GPU_PATH
 			nr_copied_gone(data, gone);
 #endif
 		}

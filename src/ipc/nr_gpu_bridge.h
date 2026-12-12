@@ -67,7 +67,7 @@ struct nr_gpu_device_patch {
     int enabled;
 };
 
-static int nr_gpu_extension_present(const char *name, uint32_t count, const char *const *names)
+static inline int nr_gpu_extension_present(const char *name, uint32_t count, const char *const *names)
 {
     for (uint32_t i = 0; i < count; ++i)
         if (names[i] && !strcmp(name, names[i])) return 1;
@@ -78,7 +78,7 @@ static int nr_gpu_extension_present(const char *name, uint32_t count, const char
  * patch after vkCreateDevice returns. A patched creation may be retried with the
  * untouched original on failure. Existing disabled BDA features are intentional
  * app choices: do not replace or edit them. */
-static int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevice physical,
+static inline int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevice physical,
                               const VkDeviceCreateInfo *original,
                               PFN_vkEnumerateDeviceExtensionProperties enumerate,
                               PFN_vkGetPhysicalDeviceFeatures2 features,
@@ -176,7 +176,7 @@ static int nr_gpu_patch_device(struct nr_gpu_device_patch *patch, VkPhysicalDevi
     return 1;
 }
 
-static void nr_gpu_patch_free(struct nr_gpu_device_patch *patch)
+static inline void nr_gpu_patch_free(struct nr_gpu_device_patch *patch)
 {
     free(patch->extensions);
     patch->extensions = NULL;
@@ -244,7 +244,7 @@ struct nr_gpu_bridge {
  * presentations on another queue must release/rebuild it, even if that queue
  * belongs to the same family; its completed capture fence can still be marked
  * pending until the next command begins. This predicate never submits/waits. */
-static int nr_gpu_bridge_compatible(const struct nr_gpu_bridge *b, uint32_t family,
+static inline int nr_gpu_bridge_compatible(const struct nr_gpu_bridge *b, uint32_t family,
                                     VkQueue queue, uint32_t width, uint32_t height, VkFormat format)
 {
     return b && queue && b->family == family && b->width == width && b->height == height
@@ -254,7 +254,7 @@ static int nr_gpu_bridge_compatible(const struct nr_gpu_bridge *b, uint32_t fami
 /* Entry points must come from the layer's next dispatch, never its own loader
  * exports. Family is fixed for this bridge; the caller supplies the corresponding
  * present queue and declines protected queues/swapchains before capture. */
-static VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkPhysicalDevice physical,
+static inline VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkPhysicalDevice physical,
                                   uint32_t family, PFN_vkGetDeviceProcAddr get,
                                   PFN_vkGetPhysicalDeviceProperties2 properties,
                                   PFN_vkGetPhysicalDeviceExternalBufferProperties buffer_properties,
@@ -346,7 +346,7 @@ static VkResult nr_gpu_bridge_init(struct nr_gpu_bridge *b, VkDevice device, VkP
     return VK_SUCCESS;
 }
 
-static void nr_gpu_bridge_packet(const struct nr_gpu_bridge *b, uint32_t action, struct nr_gpu_packet *p)
+static inline void nr_gpu_bridge_packet(const struct nr_gpu_bridge *b, uint32_t action, struct nr_gpu_packet *p)
 {
     memset(p, 0, sizeof *p);
     p->action = action; p->pid = NR_GPU_SELF_PID(); p->width = b->width; p->height = b->height;
@@ -358,7 +358,7 @@ static void nr_gpu_bridge_packet(const struct nr_gpu_bridge *b, uint32_t action,
     memcpy(p->device_uuid, b->device_uuid, VK_UUID_SIZE); memcpy(p->driver_uuid, b->driver_uuid, VK_UUID_SIZE);
 }
 
-static VkResult nr_gpu_bridge_wait(struct nr_gpu_bridge *b, VkFence fence, int *pending)
+static inline VkResult nr_gpu_bridge_wait(struct nr_gpu_bridge *b, VkFence fence, int *pending)
 {
     if (!*pending) return VK_SUCCESS;
     VkResult result = b->WaitForFences(b->device, 1, &fence, VK_TRUE, NR_GPU_WAIT_NS);
@@ -371,7 +371,7 @@ static VkResult nr_gpu_bridge_wait(struct nr_gpu_bridge *b, VkFence fence, int *
  * or shutdown. Export handles may be closed after the peer duplicated them;
  * retaining them for the session makes HELLO retries well-defined. A timeout
  * pins resources instead of freeing memory referenced by an unfinished submit. */
-static VkResult nr_gpu_bridge_close(struct nr_gpu_bridge *b, struct nr_gpu_packet *release)
+static inline VkResult nr_gpu_bridge_close(struct nr_gpu_bridge *b, struct nr_gpu_packet *release)
 {
     if (release) nr_gpu_bridge_packet(b, NR_GPU_RELEASE, release);
     if (!b->initialized) return VK_SUCCESS;
@@ -404,7 +404,7 @@ static VkResult nr_gpu_bridge_close(struct nr_gpu_bridge *b, struct nr_gpu_packe
     return first == VK_ERROR_DEVICE_LOST || last == VK_ERROR_DEVICE_LOST ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
-static VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBuffer *buffer,
+static inline VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBuffer *buffer,
                                            VkDeviceMemory *memory, VkDeviceSize *allocation,
                                            uint32_t *memory_type, nr_gpu_handle *handle)
 {
@@ -454,7 +454,7 @@ static VkResult nr_gpu_bridge_export_buffer(struct nr_gpu_bridge *b, VkBuffer *b
     return r;
 }
 
-static VkResult nr_gpu_bridge_export_semaphore(struct nr_gpu_bridge *b, VkSemaphore *semaphore, nr_gpu_handle *handle)
+static inline VkResult nr_gpu_bridge_export_semaphore(struct nr_gpu_bridge *b, VkSemaphore *semaphore, nr_gpu_handle *handle)
 {
     VkExportSemaphoreCreateInfo external = {.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
         .handleTypes = NR_GPU_SEMAPHORE_TYPE};
@@ -480,7 +480,7 @@ static VkResult nr_gpu_bridge_export_semaphore(struct nr_gpu_bridge *b, VkSemaph
 
 /* Configure a fresh bridge, or an idle/closed bridge after the peer's RELEASE.
  * width/height are the swapchain extent; session must change on every rebuild. */
-static VkResult nr_gpu_bridge_configure(struct nr_gpu_bridge *b, uint32_t width, uint32_t height,
+static inline VkResult nr_gpu_bridge_configure(struct nr_gpu_bridge *b, uint32_t width, uint32_t height,
                                        VkFormat format, uint64_t session, struct nr_gpu_packet *hello)
 {
     if (!b->initialized || b->resources || b->capture_pending || b->output_pending || b->input || b->output)
@@ -539,7 +539,7 @@ static VkResult nr_gpu_bridge_configure(struct nr_gpu_bridge *b, uint32_t width,
     return VK_SUCCESS;
 }
 
-static VkBufferMemoryBarrier nr_gpu_bridge_buffer_barrier(VkBuffer buffer, VkDeviceSize bytes,
+static inline VkBufferMemoryBarrier nr_gpu_bridge_buffer_barrier(VkBuffer buffer, VkDeviceSize bytes,
                                                          uint32_t from, uint32_t to,
                                                          VkAccessFlags source, VkAccessFlags dest)
 {
@@ -549,7 +549,7 @@ static VkBufferMemoryBarrier nr_gpu_bridge_buffer_barrier(VkBuffer buffer, VkDev
     return barrier;
 }
 
-static VkImageMemoryBarrier nr_gpu_bridge_image_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
+static inline VkImageMemoryBarrier nr_gpu_bridge_image_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
                                                        VkAccessFlags source, VkAccessFlags dest)
 {
     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -559,7 +559,7 @@ static VkImageMemoryBarrier nr_gpu_bridge_image_barrier(VkImage image, VkImageLa
     return barrier;
 }
 
-static VkResult nr_gpu_bridge_begin(struct nr_gpu_bridge *b, VkCommandBuffer command, VkFence fence, int *pending)
+static inline VkResult nr_gpu_bridge_begin(struct nr_gpu_bridge *b, VkCommandBuffer command, VkFence fence, int *pending)
 {
     VkResult r = nr_gpu_bridge_wait(b, fence, pending);
     if (r != VK_SUCCESS) return r;
@@ -576,7 +576,7 @@ static VkResult nr_gpu_bridge_begin(struct nr_gpu_bridge *b, VkCommandBuffer com
  * consumed exactly once on successful submit, even if the later daemon fails.
  * The caller must present with waits removed whenever b->waits_consumed is 1.
  * image belongs to this family (or a concurrent swapchain) and is PRESENT_SRC. */
-static VkResult nr_gpu_bridge_capture(struct nr_gpu_bridge *b, VkImage image, VkQueue queue,
+static inline VkResult nr_gpu_bridge_capture(struct nr_gpu_bridge *b, VkImage image, VkQueue queue,
                                      uint32_t wait_count, const VkSemaphore *waits)
 {
     b->waits_consumed = 0;
@@ -649,7 +649,7 @@ static VkResult nr_gpu_bridge_capture(struct nr_gpu_bridge *b, VkImage image, Vk
  * next capture. The wait here was 0.3-0.7 ms of every frame (the light client, 2026-11-26), the
  * copy's own time and the wake-up after it, before the game could go on. `signal` is a binary
  * semaphore of this swapchain image's own, unsignalled; whoever presents must wait on it. */
-static VkResult nr_gpu_bridge_copy_output_signal(struct nr_gpu_bridge *b, VkImage image, VkQueue queue,
+static inline VkResult nr_gpu_bridge_copy_output_signal(struct nr_gpu_bridge *b, VkImage image, VkQueue queue,
                                                  VkSemaphore signal)
 {
     if (!b->resources || !b->captured || b->error != VK_SUCCESS || !image || !queue
@@ -696,7 +696,7 @@ static VkResult nr_gpu_bridge_copy_output_signal(struct nr_gpu_bridge *b, VkImag
 
 /* The copy back with the CPU waiting for it, as before 2026-11-26: for a present with nothing to
  * wait on, and the tests that hold the bridge's states. */
-static VkResult nr_gpu_bridge_copy_output(struct nr_gpu_bridge *b, VkImage image, VkQueue queue)
+static inline VkResult nr_gpu_bridge_copy_output(struct nr_gpu_bridge *b, VkImage image, VkQueue queue)
 {
     return nr_gpu_bridge_copy_output_signal(b, image, queue, VK_NULL_HANDLE);
 }
@@ -705,7 +705,7 @@ static VkResult nr_gpu_bridge_copy_output(struct nr_gpu_bridge *b, VkImage image
 /* HELLO's descriptors, in the order the packet names them: the input's memory, the output's, then
  * the ready and done semaphores where the bridge has them (none with private fences). The bridge
  * keeps its own, for the session, as Windows keeps its handles: a HELLO again sends them again. */
-static unsigned nr_gpu_bridge_fds(const struct nr_gpu_bridge *b, int fds[4])
+static inline unsigned nr_gpu_bridge_fds(const struct nr_gpu_bridge *b, int fds[4])
 {
     unsigned count = 0;
     if (b->input_handle < 0 || b->output_handle < 0) return 0;
