@@ -202,7 +202,39 @@ NR_GPU_TRANSPORT=1 NR_LAYER_GPU_ASYNC=1 XMX_OPENCL=1 XMX_QUEUE_FAMILY=compute nr
   - **720p (`1344x768`, base `80.9 FPS`):** Async Vulkan `80.1 FPS` (`8.2 NR/s`, `avg_net=114.1 ms`) vs **Async OpenCL `79.6 FPS` (`11.9 NR/s`, `avg_net=76.1 ms`, `avg_submit=0.03 ms` — `1.50x` fresher neural updates)**.
   - **1080p (`1920x1152`, base `75.2 FPS`):** Async Vulkan `74.0 FPS` (`4.4 NR/s`, `avg_net=214.5 ms`) vs **Async OpenCL `73.9 FPS` (`6.2 NR/s`, `avg_net=148.1 ms`, `avg_submit=0.05 ms` — `1.45x` fresher neural updates)**.
 
-### 5.4 Remaining Future Work
+### 5.4 Deep Kernel & Graph Fusion Pass (`-29.5%` / `-33.0%` Additional OpenCL Speedup, 100% Bit-Exact)
+
+A follow-up profiling and kernel-engineering pass on `src/engine/opencl/xe2_kernels.cl` and `src/engine/nr_opencl_xe2.c` (`XMX_CL_PROFILE=N` opt-in event profiler, 0 overhead when unset) achieved a further **`1.30–1.50x`** speedup over the initial OpenCL integration while preserving **`max_err = 0.000000` (`100.000%` bit-exact vs Vulkan)** and **0 bytes of register spill (`CL_KERNEL_PRIVATE_MEM_SIZE == 0`)** across all 37 kernels:
+
+- **Per-kernel GRF & occupancy tuning (`USE_256[]`):** Moved 128-GRF-clean kernels (`gemm_residual_fp16`, `gemm_residual_rev_fp16`, `gemm_qkv_vit_e4m3`, `gemm_qkv_win_fp16`, `ffn_fused_stem`, all `mega_*`, `window_block_*`, `ffn_mix_c64/c128`, attention, and unary) to `prog_auto` (`max_wg=1024`, 2x thread occupancy, 0 spills), keeping wide-tile compute GEMMs on `prog_256` (`max_wg=512`, 0 spills).
+- **Wide Xe2 block IO + SLM block reads:** Switched 16-bit weight/activation reads to `transform_16b_16r16x2c` / `read_16b_8r16x2c`, and transposed `slm_K[2][4][8][16]` so every attention & mega kernel reads `K^T` via `intel_sub_group_block_read8` (8 block reads instead of 64 scalar gathers).
+- **2-pass exact graph-liveness peephole fusion (`fuse_c32_graph()`, disable with `XMX_CL_NO_MEGA=1`):** Reduced `1080p rs=0.4` from `177 -> 144` passes and `720p rs=1.0` from `162 -> 130` passes, eliminating intermediate DRAM round-trips across all high-resolution stages:
+  - **C=32 mega-kernels:** `mega_stem_window_pool` (Block 0), `mega_merge_window_head` (Block 70), `mega_ffn_window_c32` (with `hc += 32` `16r16x2c`), `mega_ffn_window_c32_pool` (absorbs E4M3 skip + 2x2 pool), `mega_upsample_ffn_window_c32` (absorbs decoder `upsample_add` + `raw_a`/`cur` elimination).
+  - **C=64 / C=128 fused blocks:** `ffn_mix_c64` (`2.03x`) & `ffn_mix_c128` (`1.43x`) fusing branched FFN + mix GEMM + residual in registers/SLM; `window_block_c64` (`3.1x`) & `window_block_c128` (`2.1x`) plus `_pool` transition variants fusing QKV + window attention + output projection + skip/pool (eliminating Q/K/V/merged DRAM); `unary_publish_pool2_v4` for C=256/512 transitions.
+- **7-op pure 32-bit `unpack_e4m3_vnni8` + `64x32` register-blocked E4M3 GEMMs:** `gemm_e4m3_64x32` (`M >= 64, tiles >= 128`) and `gemm_qkv_vit_e4m3_64x32` (`M >= 128`) execute 16 DPAS per `B` load/unpack (`1.41x` faster on `gemm_e4m3`, `1.33x` on `gemm_qkv_vit_e4m3`).
+- **Hardware 2D-block zero-padding for shifted window borders:** `intel_sub_group_2d_block_read_16b_8r16x1c/x2c` with surface `(row_ptr, C*2, W, C*2)` and coord `(k, wx0)` hardware-zero-pads `wx0 < 0` and `wx0 + 7 >= W` identically to bounds-checked scalar gathers (`0` diffs verified), removing scalar border loops in `gemm_qkv_win_e4m3` (`-41%` at 1080p, `-29%` at 720p), `gemm_qkv_win_fp16`, and `window_block_c64/c128`.
+
+#### Measured Locked-1950 MHz Sync Matrix (`work/nr_daemon` + `work/libnr_layer.so`, GPU-shared, Arc 140V)
+
+| Preset / Resolution / `render_scale` | Vulkan Mesa 26.2 (`p50` / FPS) | OpenCL Xe2 Exact (`p50` / FPS / CL span) | Speedup vs Vulkan | OpenCL Xe2 `fast` (`p50` / FPS / CL span) |
+| --- | --- | --- | --- | --- |
+| **B / 720p** (`1280x720`, `rs=0.4`) | `14.20 ms` (`70.2 FPS`) | **`7.99 ms` (`125.0 FPS`, `6.32 ms` span)** | **`1.78x`** | `7.62 ms` (`131.4 FPS`, `5.79 ms`) |
+| **B / 1080p** (`1920x1080`, `rs=0.4`) | `27.58 ms` (`36.2 FPS`) | **`14.07 ms` (`70.9 FPS`, `11.39 ms` span)** | **`1.96x`** | `12.99 ms` (`77.1 FPS`, `10.11 ms`) |
+| **B / 1080p** (`1920x1080`, `rs=0.3`) | `20.32 ms` (`49.2 FPS`) | **`10.78 ms` (`92.8 FPS`, `8.18 ms` span)** | **`1.88x`** | `9.79 ms` (`101.6 FPS`, `7.21 ms`) |
+| **B / 720p** (`1280x720`, **`rs=1.0`**) | `72.56 ms` (`13.8 FPS`) | **`34.59 ms` (`28.8 FPS`, `31.27 ms` span)** | **`2.10x`** | `30.86 ms` (`32.1 FPS`, `27.46 ms`) |
+| **B / 1080p** (`1920x1080`, **`rs=1.0`**) | `147.96 ms` (`6.7 FPS`) | **`75.11 ms` (`13.3 FPS`, `69.36 ms` span)** | **`1.97x`** | `67.86 ms` (`14.8 FPS`, `61.66 ms`) |
+| **A / 720p** (`1280x720`, `rs=0.4`) | `27.07 ms` (`36.8 FPS`) | **`14.20 ms` (`70.3 FPS`, `11.86 ms` span)** | **`1.91x`** | `13.12 ms` (`76.4 FPS`, `10.67 ms`) |
+| **A / 1080p** (`1920x1080`, `rs=0.4`) | `49.42 ms` (`20.2 FPS`) | **`23.57 ms` (`42.5 FPS`)** | **`2.10x`** | `23.01 ms` (`43.5 FPS`, `19.85 ms`) |
+
+#### Single-Quantum Verification Under 100% GPU Load (`1920x1080`, `stall=1800`, bare game `55.4 FPS` / `18.36 ms`)
+
+- Bringing `1080p B rs=0.4` OpenCL span down from `16.19 ms` to **`11.39 ms`** (`< 12 ms`) eliminated the Intel Xe2 GuC `ccs` preemption penalty under 100% GPU load (`NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute`):
+  - **Async Vulkan (`rs=0.4`):** `avg_net = 89.88 ms` (`3.6x` GuC preemption blowup from `25 ms`).
+  - **Async OpenCL Exact (`rs=0.4`):** **`avg_net = 12.13 ms`** (**`7.4x` lower network latency than Vulkan under 100% GPU load**, essentially zero preemption penalty vs `11.39 ms` idle!).
+  - **Async OpenCL Exact (`rs=0.3`):** **`avg_net = 9.14 ms`**.
+  - **Sync (`rs=0.4`, same 100% load):** Vulkan `21.3 FPS` (`46.89 ms`) -> OpenCL Exact **`30.3 FPS` (`33.00 ms`, `+42%`)**.
+
+### 5.5 Remaining Future Work
 
 - **Windows support:** Implement Win32 NT handle import (`cl_khr_external_memory_win32` or Level Zero `zeMemAllocDevice` NT handles) matching `nr_gpu_bridge`'s existing Win32 external handles and verify on Intel's Windows OpenCL driver.
 - **Discrete Arc B-series measurements:** Benchmark `XMX_OPENCL=1` on Arc B580 / B570 / Pro B70 where `456+ GB/s` GDDR6 lifts the DRAM ceiling.

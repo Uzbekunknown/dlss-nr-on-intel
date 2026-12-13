@@ -41,6 +41,12 @@ typedef uintptr_t cl_properties;
 #define CL_PROGRAM_BUILD_LOG 0x1183
 #define CL_PROGRAM_BINARY_SIZES 0x1165
 #define CL_PROGRAM_BINARIES 0x1166
+#define CL_QUEUE_PROPERTIES 0x1093
+#define CL_QUEUE_PROFILING_ENABLE (1ull << 1)
+#define CL_PROFILING_COMMAND_QUEUED 0x1280
+#define CL_PROFILING_COMMAND_SUBMIT 0x1281
+#define CL_PROFILING_COMMAND_START 0x1282
+#define CL_PROFILING_COMMAND_END 0x1283
 #define CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR 0x2067
 
 typedef cl_int (*pfn_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
@@ -82,28 +88,44 @@ typedef cl_int (*pfn_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uin
 					     const size_t *, const size_t *, cl_uint,
 					     const cl_event *, cl_event *);
 typedef cl_int (*pfn_clFinish)(cl_command_queue);
+typedef cl_int (*pfn_clGetEventProfilingInfo)(cl_event, cl_uint, size_t, void *, size_t *);
+typedef cl_int (*pfn_clReleaseEvent)(cl_event);
 
 enum {
 	K_GEMM_FP16 = 0,
 	K_GEMM_RES_FP16,
 	K_GEMM_RES_REV_FP16,
 	K_GEMM_E4M3,
+	K_GEMM_E4M3_64X32,
 	K_GEMM_E4M3_REV,
 	K_SPLITK_REDUCE,
 	K_QKV_VIT_E4M3,
+	K_QKV_VIT_E4M3_64X32,
 	K_QKV_WIN_FP16,
 	K_QKV_WIN_E4M3,
 	K_FFN_C32,
 	K_FFN_STEM,
 	K_FFN_MERGE,
 	K_FFN_BRANCHED,
+	K_FFN_MIX_C64,
+	K_FFN_MIX_C128,
 	K_WB_REG,
 	K_WB_POOL,
 	K_WB_HEAD,
+	K_MEGA_STEM_POOL,
+	K_MEGA_MERGE_HEAD,
+	K_MEGA_FFN_WB,
+	K_MEGA_FFN_WB_POOL,
+	K_MEGA_UP_FFN_WB,
+	K_WB_C64,
+	K_WB_C128,
+	K_WB_C64_POOL,
+	K_WB_C128_POOL,
 	K_WATTN,
 	K_GATTN,
 	K_UNARY_E4M3_V4,
 	K_UNARY_POOL2_V4,
+	K_UNARY_PUB_POOL2_V4,
 	K_UNARY_UPSAMPLE_ADD_V4,
 	K_UNARY_PAD_END_V4,
 	K_UNARY_OP,
@@ -112,16 +134,18 @@ enum {
 
 static const char *const KERNEL_NAMES[K_COUNT] = {
 	"gemm_fp16", "gemm_residual_fp16", "gemm_residual_rev_fp16",
-	"gemm_e4m3", "gemm_e4m3_rev", "splitk_reduce",
-	"gemm_qkv_vit_e4m3", "gemm_qkv_win_fp16", "gemm_qkv_win_e4m3",
+	"gemm_e4m3", "gemm_e4m3_64x32", "gemm_e4m3_rev", "splitk_reduce",
+	"gemm_qkv_vit_e4m3", "gemm_qkv_vit_e4m3_64x32", "gemm_qkv_win_fp16", "gemm_qkv_win_e4m3",
 	"ffn_fused_c32", "ffn_fused_stem", "ffn_fused_merge", "ffn_fused_branched",
+	"ffn_mix_c64", "ffn_mix_c128",
 	"window_block_c32_reg", "window_block_c32_pool", "window_block_c32_head",
+	"mega_stem_window_pool", "mega_merge_window_head", "mega_ffn_window_c32",
+	"mega_ffn_window_c32_pool", "mega_upsample_ffn_window_c32",
+	"window_block_c64", "window_block_c128", "window_block_c64_pool", "window_block_c128_pool",
 	"window_attention", "global_attention",
-	"unary_e4m3_half_v4", "unary_pool2_v4", "unary_upsample_add_v4", "unary_pad_end_v4",
+	"unary_e4m3_half_v4", "unary_pool2_v4", "unary_publish_pool2_v4", "unary_upsample_add_v4", "unary_pad_end_v4",
 	"unary_op",
 };
-
-#define K_256_COUNT 13 /* indices 0..12 use 256-GRF; 13..22 use auto-large-GRF */
 
 #define MAX_CL_BUFS 8192
 #define MAX_CL_GRAPHS 128
@@ -129,6 +153,8 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 
 struct cl_node {
 	int is_copy;
+	int kid;
+	char tag[40];
 	cl_kernel kern; /* cloned kernel with all args pre-bound */
 	cl_uint dim;
 	size_t gws[3];
@@ -154,10 +180,19 @@ struct cl_arg {
 	} v;
 };
 
+#define MAX_CL_ARGS 24
+struct cl_rec_meta {
+	int nargs;
+	int copy_src_id, copy_dst_id;
+	struct cl_arg args[MAX_CL_ARGS];
+};
+
 static struct {
 	int initialized;
 	int active;
 	int no_e4m3;
+	int profile;
+	int prof_runs;
 	void *dl;
 	cl_device_id dev;
 	cl_context ctx;
@@ -175,6 +210,7 @@ static struct {
 	int recording;
 	int rec_n;
 	struct cl_node rec_nodes[MAX_CL_NODES];
+	struct cl_rec_meta rec_meta[MAX_CL_NODES];
 	char dev_name[128];
 	char drv_ver[128];
 	char err[512];
@@ -203,6 +239,8 @@ static struct {
 	pfn_clEnqueueCopyBuffer EnqueueCopyBuffer;
 	pfn_clEnqueueNDRangeKernel EnqueueNDRangeKernel;
 	pfn_clFinish Finish;
+	pfn_clGetEventProfilingInfo GetEventProfilingInfo;
+	pfn_clReleaseEvent ReleaseEvent;
 } cl;
 
 static void cl_set_err(const char *fmt, ...)
@@ -334,6 +372,8 @@ int nr_cl_init(void)
 	const char *env = getenv("XMX_OPENCL");
 	if (!env || !*env || !strcmp(env, "0")) return 0;
 	if (!strcmp(env, "fast") || !strcmp(env, "no-e4m3")) cl.no_e4m3 = 1;
+	const char *penv = getenv("XMX_CL_PROFILE");
+	if (penv && *penv && strcmp(penv, "0") != 0) cl.profile = atoi(penv) > 0 ? atoi(penv) : 1;
 
 	cl.dl = dlopen("libOpenCL.so.1", RTLD_LAZY);
 	if (!cl.dl) {
@@ -372,6 +412,8 @@ int nr_cl_init(void)
 	LOAD_SYM(EnqueueCopyBuffer, "clEnqueueCopyBuffer");
 	LOAD_SYM(EnqueueNDRangeKernel, "clEnqueueNDRangeKernel");
 	LOAD_SYM(Finish, "clFinish");
+	LOAD_SYM(GetEventProfilingInfo, "clGetEventProfilingInfo");
+	LOAD_SYM(ReleaseEvent, "clReleaseEvent");
 #undef LOAD_SYM
 
 	cl_platform_id plats[16];
@@ -418,7 +460,8 @@ int nr_cl_init(void)
 		fprintf(stderr, "libxmx: clCreateContext failed (%d); using Vulkan\n", err);
 		return 0;
 	}
-	cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, NULL, &err);
+	cl_properties qprops[3] = { CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0 };
+	cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, cl.profile ? qprops : NULL, &err);
 	if (!cl.q || err != CL_SUCCESS) {
 		fprintf(stderr, "libxmx: clCreateCommandQueueWithProperties failed (%d); using Vulkan\n", err);
 		return 0;
@@ -436,8 +479,21 @@ int nr_cl_init(void)
 		return 0;
 	}
 
+	/* Measured per-kernel GRF preference on Intel Xe2: kernels that fit cleanly in 128-GRF
+	 * with higher thread occupancy use prog_auto; wide-tile GEMM/FFN kernels use 256-GRF. */
+	static const unsigned char USE_256[K_COUNT] = {
+		[K_GEMM_FP16] = 1,
+		[K_GEMM_E4M3] = 1,
+		[K_GEMM_E4M3_64X32] = 1,
+		[K_GEMM_E4M3_REV] = 1,
+		[K_QKV_VIT_E4M3_64X32] = 1,
+		[K_QKV_WIN_E4M3] = 1,
+		[K_FFN_C32] = 1,
+		[K_FFN_MERGE] = 1,
+		[K_FFN_BRANCHED] = 1,
+	};
 	for (int i = 0; i < K_COUNT; ++i) {
-		cl_program prog = (i < K_256_COUNT) ? cl.prog_256 : cl.prog_auto;
+		cl_program prog = USE_256[i] ? cl.prog_256 : cl.prog_auto;
 		cl.kerns[i] = cl.CreateKernel(prog, KERNEL_NAMES[i], &err);
 		if (!cl.kerns[i] || err != CL_SUCCESS) {
 			fprintf(stderr, "libxmx: clCreateKernel(%s) failed (%d); using Vulkan\n",
@@ -667,13 +723,36 @@ static int rec_dispatch(int kid, cl_uint dim, size_t g0, size_t g1, size_t g2,
 			return -1;
 		}
 	}
-	struct cl_node *nd = &cl.rec_nodes[cl.rec_n++];
+	int slot = cl.rec_n++;
+	struct cl_node *nd = &cl.rec_nodes[slot];
 	memset(nd, 0, sizeof *nd);
 	nd->is_copy = 0;
+	nd->kid = kid;
 	nd->kern = ck;
 	nd->dim = dim;
 	nd->gws[0] = g0; nd->gws[1] = g1; nd->gws[2] = g2;
 	nd->lws[0] = l0; nd->lws[1] = l1; nd->lws[2] = l2;
+	struct cl_rec_meta *mt = &cl.rec_meta[slot];
+	mt->nargs = nargs <= MAX_CL_ARGS ? nargs : MAX_CL_ARGS;
+	mt->copy_src_id = mt->copy_dst_id = -1;
+	if (mt->nargs > 0) memcpy(mt->args, args, (size_t)mt->nargs * sizeof args[0]);
+	if (cl.profile) {
+		if (kid == K_UNARY_OP && nargs >= 13)
+			snprintf(nd->tag, sizeof nd->tag, "kind=%u n=%u c=%u",
+				 args[12].v.u32 & 0xFFu, args[5].v.u32, args[6].v.u32);
+		else if (kid <= K_GEMM_E4M3_REV && nargs >= 8) {
+			int m_i = (kid == K_GEMM_FP16) ? 3 : 5;
+			snprintf(nd->tag, sizeof nd->tag, "%dx%dx%d",
+				 args[m_i].v.i32, args[m_i + 1].v.i32, args[m_i + 2].v.i32);
+		} else if (kid >= K_QKV_VIT_E4M3 && kid <= K_QKV_WIN_E4M3 && nargs >= 8) {
+			snprintf(nd->tag, sizeof nd->tag, "M=%d C=%d", args[6].v.i32, args[7].v.i32);
+		} else if (kid == K_FFN_BRANCHED && nargs >= 8) {
+			snprintf(nd->tag, sizeof nd->tag, "M=%d C=%d H=%d G=%d",
+				 args[4].v.i32, args[5].v.i32, args[6].v.i32, args[7].v.i32);
+		} else {
+			snprintf(nd->tag, sizeof nd->tag, "g=%zux%zux%zu", g0, g1, g2);
+		}
+	}
 	return 0;
 }
 
@@ -686,7 +765,8 @@ int nr_cl_rec_copy(int src, int dst, uint64_t src_off, uint64_t dst_off, uint64_
 		cl_set_err("nr_cl_rec_copy: invalid buffer");
 		return -1;
 	}
-	struct cl_node *nd = &cl.rec_nodes[cl.rec_n++];
+	int slot = cl.rec_n++;
+	struct cl_node *nd = &cl.rec_nodes[slot];
 	memset(nd, 0, sizeof *nd);
 	nd->is_copy = 1;
 	nd->c_src = cl.bufs[src];
@@ -694,37 +774,608 @@ int nr_cl_rec_copy(int src, int dst, uint64_t src_off, uint64_t dst_off, uint64_
 	nd->c_so = (size_t)src_off;
 	nd->c_do = (size_t)dst_off;
 	nd->c_sz = (size_t)bytes;
+	struct cl_rec_meta *mt = &cl.rec_meta[slot];
+	mt->nargs = 0;
+	mt->copy_src_id = src;
+	mt->copy_dst_id = dst;
 	return 0;
 }
 
 static int run_nodes(const struct cl_node *nodes, int count)
 {
+	cl_event evs[MAX_CL_NODES];
+	int prof = cl.profile && count > 0 && count <= MAX_CL_NODES;
+	if (prof) memset(evs, 0, (size_t)count * sizeof evs[0]);
 	for (int i = 0; i < count; ++i) {
 		cl_int err;
+		cl_event *ep = prof ? &evs[i] : NULL;
 		if (nodes[i].is_copy) {
 			err = cl.EnqueueCopyBuffer(cl.q, nodes[i].c_src, nodes[i].c_dst,
 						   nodes[i].c_so, nodes[i].c_do, nodes[i].c_sz,
-						   0, NULL, NULL);
+						   0, NULL, ep);
 		} else {
 			err = cl.EnqueueNDRangeKernel(cl.q, nodes[i].kern, nodes[i].dim, NULL,
-						      nodes[i].gws, nodes[i].lws, 0, NULL, NULL);
+						      nodes[i].gws, nodes[i].lws, 0, NULL, ep);
 		}
 		if (err != CL_SUCCESS) {
+			if (prof)
+				for (int j = 0; j < i; ++j)
+					if (evs[j]) cl.ReleaseEvent(evs[j]);
 			cl_set_err("OpenCL enqueue failed at node %d (%d)", i, err);
 			return -1;
 		}
 	}
 	cl_int err = cl.Finish(cl.q);
 	if (err != CL_SUCCESS) {
+		if (prof)
+			for (int j = 0; j < count; ++j)
+				if (evs[j]) cl.ReleaseEvent(evs[j]);
 		cl_set_err("clFinish failed (%d)", err);
 		return -1;
 	}
+	if (prof) {
+		cl.prof_runs++;
+		double by_k[K_COUNT + 1] = {0};
+		int hits[K_COUNT + 1] = {0};
+		double sum_ms = 0.0, gap_ms = 0.0;
+		cl_ulong prev_end = 0, first_start = 0, last_end = 0;
+		int dump = (cl.prof_runs == cl.profile);
+		for (int i = 0; i < count; ++i) {
+			cl_ulong s = 0, e = 0;
+			if (evs[i]) {
+				cl.GetEventProfilingInfo(evs[i], CL_PROFILING_COMMAND_START, sizeof s, &s, NULL);
+				cl.GetEventProfilingInfo(evs[i], CL_PROFILING_COMMAND_END, sizeof e, &e, NULL);
+				cl.ReleaseEvent(evs[i]);
+			}
+			double ms = (e >= s) ? (double)(e - s) * 1e-6 : 0.0;
+			int k = nodes[i].is_copy ? K_COUNT : nodes[i].kid;
+			by_k[k] += ms;
+			hits[k]++;
+			sum_ms += ms;
+			if (i == 0) first_start = s;
+			if (prev_end && s > prev_end) gap_ms += (double)(s - prev_end) * 1e-6;
+			prev_end = e;
+			last_end = e;
+			if (dump && ms >= 0.12) {
+				fprintf(stderr, "  [%3d] %-24s %-22s %6.3f ms\n", i,
+					nodes[i].is_copy ? "copy" : KERNEL_NAMES[nodes[i].kid],
+					nodes[i].tag, ms);
+			}
+		}
+		if (dump) {
+			double span_ms = (last_end >= first_start) ? (double)(last_end - first_start) * 1e-6 : 0.0;
+			fprintf(stderr, "[xmx_cl_profile] run=%d nodes=%d sum=%.3f ms gaps=%.3f ms span=%.3f ms\n",
+				cl.prof_runs, count, sum_ms, gap_ms, span_ms);
+			for (int k = 0; k <= K_COUNT; ++k) {
+				if (!hits[k]) continue;
+				fprintf(stderr, "  %-24s %3d calls  %7.3f ms (%4.1f%%)\n",
+					(k == K_COUNT) ? "copy" : KERNEL_NAMES[k],
+					hits[k], by_k[k], sum_ms > 0.0 ? 100.0 * by_k[k] / sum_ms : 0.0);
+			}
+		}
+	}
 	return count;
+}
+
+static int arg_is_write_only(int kid, int idx)
+{
+	switch (kid) {
+	case K_GEMM_FP16:
+	case K_GEMM_RES_FP16:
+	case K_GEMM_RES_REV_FP16:
+	case K_GEMM_E4M3:
+	case K_GEMM_E4M3_64X32:
+	case K_GEMM_E4M3_REV:
+		return idx == 2;
+	case K_SPLITK_REDUCE:
+		return idx == 1;
+	case K_QKV_VIT_E4M3:
+	case K_QKV_VIT_E4M3_64X32:
+	case K_QKV_WIN_FP16:
+	case K_QKV_WIN_E4M3:
+		return idx == 2 || idx == 3 || idx == 4;
+	case K_FFN_C32:
+	case K_FFN_STEM:
+		return idx == 5;
+	case K_FFN_MERGE:
+		return idx == 6;
+	case K_FFN_BRANCHED:
+		return idx == 3;
+	case K_FFN_MIX_C64:
+	case K_FFN_MIX_C128:
+		return idx == 4;
+	case K_WB_REG:
+	case K_WB_HEAD:
+	case K_WB_C64:
+	case K_WB_C128:
+		return idx == 3;
+	case K_WB_POOL:
+	case K_WB_C64_POOL:
+	case K_WB_C128_POOL:
+		return idx == 3 || idx == 7;
+	case K_MEGA_STEM_POOL:
+	case K_MEGA_FFN_WB_POOL:
+		return idx == 7 || idx == 11;
+	case K_MEGA_MERGE_HEAD:
+	case K_MEGA_UP_FFN_WB:
+		return idx == 8;
+	case K_MEGA_FFN_WB:
+		return idx == 7;
+	case K_WATTN:
+		return idx == 4;
+	case K_GATTN:
+		return idx == 3;
+	case K_UNARY_E4M3_V4:
+	case K_UNARY_POOL2_V4:
+	case K_UNARY_PAD_END_V4:
+		return idx == 1;
+	case K_UNARY_PUB_POOL2_V4:
+		return idx == 1 || idx == 2;
+	case K_UNARY_UPSAMPLE_ADD_V4:
+		return idx == 3 || idx == 4;
+	case K_UNARY_OP:
+		return idx == 2 || idx == 4;
+	default:
+		return 0;
+	}
+}
+
+/* Return 1 if `buf_id` is never read again in rec_nodes[start..rec_n-1] before being overwritten. */
+static int buf_dead_after(int start, int buf_id)
+{
+	if (buf_id < 0) return 0;
+	for (int j = start; j < cl.rec_n; ++j) {
+		const struct cl_node *nd = &cl.rec_nodes[j];
+		const struct cl_rec_meta *mt = &cl.rec_meta[j];
+		if (nd->is_copy) {
+			if (mt->copy_src_id == buf_id) return 0;
+			if (mt->copy_dst_id == buf_id) return 1;
+			continue;
+		}
+		int killed = 0;
+		for (int a = 0; a < mt->nargs; ++a) {
+			if (!mt->args[a].is_buf || mt->args[a].buf_id != buf_id) continue;
+			if (!arg_is_write_only(nd->kid, a)) return 0;
+			killed = 1;
+		}
+		if (killed) return 1;
+	}
+	return 1;
+}
+
+static cl_kernel clone_with_args(int kid, int nargs, const struct cl_arg *args)
+{
+	cl_int err = 0;
+	cl_kernel ck = cl.CloneKernel(cl.kerns[kid], &err);
+	if (!ck || err != CL_SUCCESS) return NULL;
+	for (int i = 0; i < nargs; ++i) {
+		if (args[i].is_buf) {
+			int bid = args[i].buf_id >= 0 ? args[i].buf_id : cl.dummy_buf;
+			if (bid < 0 || bid >= MAX_CL_BUFS || !cl.buf_live[bid]) {
+				cl.ReleaseKernel(ck);
+				return NULL;
+			}
+			cl_mem m = cl.bufs[bid];
+			err = cl.SetKernelArg(ck, (cl_uint)i, sizeof(cl_mem), &m);
+		} else {
+			err = cl.SetKernelArg(ck, (cl_uint)i, args[i].size, &args[i].v);
+		}
+		if (err != CL_SUCCESS) {
+			cl.ReleaseKernel(ck);
+			return NULL;
+		}
+	}
+	return ck;
+}
+
+static void emit_fused_node(int *out_n, struct cl_node merged, int nargs, const struct cl_arg *fa)
+{
+	int slot = (*out_n)++;
+	cl.rec_nodes[slot] = merged;
+	struct cl_rec_meta *mt = &cl.rec_meta[slot];
+	mt->nargs = nargs <= MAX_CL_ARGS ? nargs : MAX_CL_ARGS;
+	mt->copy_src_id = mt->copy_dst_id = -1;
+	if (mt->nargs > 0) memcpy(mt->args, fa, (size_t)mt->nargs * sizeof fa[0]);
+}
+
+/* Multi-pass peephole graph fusion: eliminates dead intermediate DRAM round-trips across
+ * C=32 (FFN+WB, Stem+Pool, Merge+Head, Upsample+FFN+WB, FFN+WB+Pool), C=64/128 (FFN+Mix,
+ * Wide WindowBlock + Pool), and C=256/512 (Publish+Pool2). */
+static void fuse_c32_graph(void)
+{
+	const char *disable = getenv("XMX_CL_NO_MEGA");
+	if (disable && *disable && strcmp(disable, "0") != 0) return;
+
+	/* Pass 1: Core block fusions (FFN+WB, FFN+Mix, QKV+Attn+Proj). */
+	int out_n = 0;
+	for (int i = 0; i < cl.rec_n; ++i) {
+		int fused = 0;
+		if (i + 1 < cl.rec_n && !cl.rec_nodes[i].is_copy && !cl.rec_nodes[i + 1].is_copy) {
+			const struct cl_node *n0 = &cl.rec_nodes[i];
+			const struct cl_node *n1 = &cl.rec_nodes[i + 1];
+			const struct cl_rec_meta *m0 = &cl.rec_meta[i];
+			const struct cl_rec_meta *m1 = &cl.rec_meta[i + 1];
+
+			if (n0->kid == K_FFN_STEM && n1->kid == K_WB_POOL &&
+			    m0->nargs == 7 && m1->nargs == 14 &&
+			    m0->args[5].buf_id == m1->args[0].buf_id &&
+			    m0->args[6].v.i32 == m1->args[9].v.i32 * m1->args[10].v.i32 &&
+			    (m1->args[12].v.i32 & 1) == 0 && (m1->args[13].v.i32 & 1) == 0 &&
+			    buf_dead_after(i + 2, m0->args[5].buf_id)) {
+				struct cl_arg fa[18] = {
+					m0->args[0], m0->args[1], m0->args[2], m0->args[3], m0->args[4],
+					m1->args[1], m1->args[2], m1->args[3], m1->args[4], m1->args[5],
+					m1->args[6], m1->args[7],
+					m1->args[8], m1->args[9], m1->args[10], m1->args[11], m1->args[12],
+					m1->args[13],
+				};
+				cl_kernel ck = clone_with_args(K_MEGA_STEM_POOL, 18, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					struct cl_node merged = *n1;
+					merged.kid = K_MEGA_STEM_POOL;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%dx%d stem+pool",
+							 m1->args[9].v.i32, m1->args[10].v.i32);
+					emit_fused_node(&out_n, merged, 18, fa);
+					i++;
+					fused = 1;
+				}
+			} else if (n0->kid == K_FFN_MERGE && n1->kid == K_WB_HEAD &&
+				   m0->nargs == 10 && m1->nargs == 15 &&
+				   m0->args[6].buf_id == m1->args[0].buf_id &&
+				   m0->args[7].v.i32 == m1->args[9].v.i32 &&
+				   m0->args[8].v.i32 == m1->args[10].v.i32 &&
+				   buf_dead_after(i + 2, m0->args[6].buf_id)) {
+				struct cl_arg fa[21] = {
+					m0->args[0], m0->args[1], m0->args[2], m0->args[3], m0->args[4],
+					m0->args[5],
+					m1->args[1], m1->args[2], m1->args[3], m1->args[4], m1->args[5],
+					m1->args[6], m1->args[7],
+					m1->args[8], m1->args[9], m1->args[10], m0->args[9],
+					m1->args[11], m1->args[12], m1->args[13], m1->args[14],
+				};
+				cl_kernel ck = clone_with_args(K_MEGA_MERGE_HEAD, 21, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					struct cl_node merged = *n1;
+					merged.kid = K_MEGA_MERGE_HEAD;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%dx%d merge+head",
+							 m1->args[9].v.i32, m1->args[10].v.i32);
+					emit_fused_node(&out_n, merged, 21, fa);
+					i++;
+					fused = 1;
+				}
+			} else if (n0->kid == K_FFN_C32 && n1->kid == K_WB_REG &&
+				   m0->nargs == 8 && m1->nargs == 14 &&
+				   m0->args[5].buf_id == m1->args[0].buf_id &&
+				   m0->args[6].v.i32 == m1->args[8].v.i32 * m1->args[9].v.i32 &&
+				   buf_dead_after(i + 2, m0->args[5].buf_id)) {
+				struct cl_arg fa[19] = {
+					m0->args[0], m0->args[1], m0->args[2], m0->args[3], m0->args[4],
+					m1->args[1], m1->args[2], m1->args[3], m1->args[4], m1->args[5],
+					m1->args[6],
+					m1->args[7], m1->args[8], m1->args[9], m1->args[10], m1->args[11],
+					m1->args[12], m0->args[7], m1->args[13],
+				};
+				cl_kernel ck = clone_with_args(K_MEGA_FFN_WB, 19, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					struct cl_node merged = *n1;
+					merged.kid = K_MEGA_FFN_WB;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%dx%d ffn+wb",
+							 m1->args[8].v.i32, m1->args[9].v.i32);
+					emit_fused_node(&out_n, merged, 19, fa);
+					i++;
+					fused = 1;
+				}
+			} else if (n0->kid == K_FFN_BRANCHED && n1->kid == K_GEMM_RES_FP16 &&
+				   m0->nargs == 8 && m1->nargs == 10 &&
+				   m0->args[3].buf_id == m1->args[0].buf_id &&
+				   m0->args[0].buf_id == m1->args[3].buf_id &&
+				   m0->args[4].v.i32 == m1->args[5].v.i32 &&
+				   m0->args[5].v.i32 == m1->args[6].v.i32 &&
+				   m0->args[5].v.i32 == m1->args[7].v.i32 &&
+				   m0->args[6].v.i32 == 128 &&
+				   (m1->args[8].v.u32 & 0x60000u) == 0x60000u &&
+				   buf_dead_after(i + 2, m0->args[3].buf_id)) {
+				int C = m0->args[5].v.i32;
+				int G = m0->args[7].v.i32;
+				int M = m0->args[4].v.i32;
+				int mkid = (C == 64 && G == 2) ? K_FFN_MIX_C64
+					 : ((C == 128 && G == 4) ? K_FFN_MIX_C128 : -1);
+				if (mkid >= 0) {
+					struct cl_arg fa[8] = {
+						m0->args[0], m0->args[1], m0->args[2], m1->args[1],
+						m1->args[2], m1->args[4], m0->args[4], m1->args[8],
+					};
+					cl_kernel ck = clone_with_args(mkid, 8, fa);
+					if (ck) {
+						cl.ReleaseKernel(n0->kern);
+						cl.ReleaseKernel(n1->kern);
+						struct cl_node merged;
+						memset(&merged, 0, sizeof merged);
+						merged.is_copy = 0;
+						merged.kid = mkid;
+						merged.kern = ck;
+						merged.dim = 1;
+						size_t lws0 = (C == 64) ? 256u : 512u;
+						size_t groups = ((size_t)M + 63u) / 64u;
+						merged.gws[0] = groups * lws0;
+						merged.gws[1] = 1; merged.gws[2] = 1;
+						merged.lws[0] = lws0;
+						merged.lws[1] = 1; merged.lws[2] = 1;
+						if (cl.profile)
+							snprintf(merged.tag, sizeof merged.tag, "M=%d C=%d ffn+mix", M, C);
+						emit_fused_node(&out_n, merged, 8, fa);
+						i++;
+						fused = 1;
+					}
+				}
+			}
+		}
+		if (!fused && i + 2 < cl.rec_n &&
+		    !cl.rec_nodes[i].is_copy && !cl.rec_nodes[i + 1].is_copy && !cl.rec_nodes[i + 2].is_copy) {
+			const struct cl_node *n0 = &cl.rec_nodes[i];
+			const struct cl_node *n1 = &cl.rec_nodes[i + 1];
+			const struct cl_node *n2 = &cl.rec_nodes[i + 2];
+			const struct cl_rec_meta *m0 = &cl.rec_meta[i];
+			const struct cl_rec_meta *m1 = &cl.rec_meta[i + 1];
+			const struct cl_rec_meta *m2 = &cl.rec_meta[i + 2];
+			if (n0->kid == K_QKV_WIN_FP16 && n1->kid == K_WATTN && n2->kid == K_GEMM_RES_REV_FP16 &&
+			    m0->nargs == 15 && m1->nargs == 9 && m2->nargs == 15) {
+				int C = m0->args[7].v.i32;
+				int heads = m0->args[8].v.i32;
+				int M = m0->args[6].v.i32;
+				int num_win = M / 64;
+				int wide_kid = (C == 64 && heads == 2) ? K_WB_C64
+					     : ((C == 128 && heads == 4) ? K_WB_C128 : -1);
+				if (wide_kid >= 0 && (M % 64) == 0 &&
+				    m0->args[2].buf_id == m1->args[0].buf_id &&
+				    m0->args[3].buf_id == m1->args[1].buf_id &&
+				    m0->args[4].buf_id == m1->args[2].buf_id &&
+				    m1->args[4].buf_id == m2->args[0].buf_id &&
+				    m1->args[5].v.i32 == num_win * heads &&
+				    m1->args[6].v.i32 == heads &&
+				    m1->args[7].v.i32 == 1 && m1->args[8].v.i32 == 1 &&
+				    m0->args[0].buf_id == m2->args[3].buf_id &&
+				    (m2->args[8].v.u32 & 0x40000u) != 0u &&
+				    m2->args[5].v.i32 == M && m2->args[6].v.i32 == C && m2->args[7].v.i32 == C &&
+				    m0->args[9].v.i32 == m2->args[9].v.i32 &&
+				    m0->args[10].v.i32 == m2->args[10].v.i32 &&
+				    m0->args[11].v.i32 == m2->args[11].v.i32 &&
+				    m0->args[12].v.i32 == m2->args[12].v.i32 &&
+				    m0->args[13].v.i32 == m2->args[13].v.i32 &&
+				    buf_dead_after(i + 3, m0->args[2].buf_id) &&
+				    buf_dead_after(i + 3, m0->args[3].buf_id) &&
+				    buf_dead_after(i + 3, m0->args[4].buf_id) &&
+				    buf_dead_after(i + 3, m1->args[4].buf_id)) {
+					struct cl_arg fa[14] = {
+						m0->args[0], m0->args[1], m2->args[1], m2->args[2],
+						m1->args[3], m2->args[4], m0->args[5],
+						{0, -1, 4, {.i32 = num_win}},
+						m0->args[9], m0->args[10], m0->args[11], m0->args[12],
+						m0->args[13], m2->args[8],
+					};
+					cl_kernel ck = clone_with_args(wide_kid, 14, fa);
+					if (ck) {
+						cl.ReleaseKernel(n0->kern);
+						cl.ReleaseKernel(n1->kern);
+						cl.ReleaseKernel(n2->kern);
+						struct cl_node merged;
+						memset(&merged, 0, sizeof merged);
+						merged.is_copy = 0;
+						merged.kid = wide_kid;
+						merged.kern = ck;
+						merged.dim = 1;
+						size_t lws0 = (size_t)heads * 128u;
+						merged.gws[0] = (size_t)num_win * lws0;
+						merged.gws[1] = 1; merged.gws[2] = 1;
+						merged.lws[0] = lws0;
+						merged.lws[1] = 1; merged.lws[2] = 1;
+						if (cl.profile)
+							snprintf(merged.tag, sizeof merged.tag, "%dx%d C=%d",
+								 m0->args[9].v.i32, m0->args[10].v.i32, C);
+						emit_fused_node(&out_n, merged, 14, fa);
+						i += 2;
+						fused = 1;
+					}
+				}
+			}
+		}
+		if (!fused) {
+			if (out_n != i) {
+				cl.rec_nodes[out_n] = cl.rec_nodes[i];
+				cl.rec_meta[out_n] = cl.rec_meta[i];
+			}
+			out_n++;
+		}
+	}
+	cl.rec_n = out_n;
+
+	/* Pass 2: Absorb adjacent transition glue (Skip+Pool2 into WindowBlocks, Upsample+Add into C=32 Mega,
+	 * and remaining E4M3+Pool2 pairs into unary_publish_pool2_v4). */
+	out_n = 0;
+	for (int i = 0; i < cl.rec_n; ++i) {
+		int fused = 0;
+		if (i + 2 < cl.rec_n &&
+		    !cl.rec_nodes[i].is_copy && !cl.rec_nodes[i + 1].is_copy && !cl.rec_nodes[i + 2].is_copy) {
+			const struct cl_node *n0 = &cl.rec_nodes[i];
+			const struct cl_node *n1 = &cl.rec_nodes[i + 1];
+			const struct cl_node *n2 = &cl.rec_nodes[i + 2];
+			const struct cl_rec_meta *m0 = &cl.rec_meta[i];
+			const struct cl_rec_meta *m1 = &cl.rec_meta[i + 1];
+			const struct cl_rec_meta *m2 = &cl.rec_meta[i + 2];
+
+			if (n0->kid == K_MEGA_FFN_WB && n1->kid == K_UNARY_E4M3_V4 && n2->kid == K_UNARY_POOL2_V4 &&
+			    m0->nargs == 19 && m1->nargs == 3 && m2->nargs == 7 &&
+			    (m0->args[18].v.u32 & 0x1F00u) == 0u &&
+			    (m0->args[12].v.i32 & 1) == 0 && (m0->args[13].v.i32 & 1) == 0 &&
+			    (m0->args[15].v.i32 & 1) == 0 && (m0->args[16].v.i32 & 1) == 0 &&
+			    m0->args[7].buf_id == m1->args[0].buf_id &&
+			    m0->args[7].buf_id == m2->args[0].buf_id &&
+			    m1->args[2].v.u32 == (uint32_t)(m0->args[12].v.i32 * m0->args[13].v.i32 * 8) &&
+			    m2->args[2].v.u32 == (uint32_t)(m0->args[12].v.i32 / 2) &&
+			    m2->args[3].v.u32 == (uint32_t)(m0->args[13].v.i32 / 2) &&
+			    m2->args[4].v.u32 == (uint32_t)m0->args[13].v.i32 &&
+			    m2->args[5].v.u32 == 8u && m2->args[6].v.u32 == 0u &&
+			    buf_dead_after(i + 3, m0->args[7].buf_id)) {
+				struct cl_arg fa[19] = {
+					m0->args[0], m0->args[1], m0->args[2], m0->args[3], m0->args[4],
+					m0->args[5], m0->args[6], m1->args[1],
+					m0->args[8], m0->args[9], m0->args[10], m2->args[1],
+					m0->args[11], m0->args[12], m0->args[13], m0->args[14],
+					m0->args[15], m0->args[16], m0->args[17],
+				};
+				cl_kernel ck = clone_with_args(K_MEGA_FFN_WB_POOL, 19, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					cl.ReleaseKernel(n2->kern);
+					struct cl_node merged = *n0;
+					merged.kid = K_MEGA_FFN_WB_POOL;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%dx%d ffn+wb+pool",
+							 m0->args[12].v.i32, m0->args[13].v.i32);
+					emit_fused_node(&out_n, merged, 19, fa);
+					i += 2;
+					fused = 1;
+				}
+			} else if ((n0->kid == K_WB_C64 || n0->kid == K_WB_C128) &&
+				   n1->kid == K_UNARY_E4M3_V4 && n2->kid == K_UNARY_POOL2_V4 &&
+				   m0->nargs == 14 && m1->nargs == 3 && m2->nargs == 7) {
+				int C = (n0->kid == K_WB_C64) ? 64 : 128;
+				int H = m0->args[8].v.i32, W = m0->args[9].v.i32;
+				int pkid = (n0->kid == K_WB_C64) ? K_WB_C64_POOL : K_WB_C128_POOL;
+				if ((m0->args[13].v.u32 & 0x1F00u) == 0u &&
+				    (H & 1) == 0 && (W & 1) == 0 &&
+				    (m0->args[11].v.i32 & 1) == 0 && (m0->args[12].v.i32 & 1) == 0 &&
+				    m0->args[3].buf_id == m1->args[0].buf_id &&
+				    m0->args[3].buf_id == m2->args[0].buf_id &&
+				    m1->args[2].v.u32 == (uint32_t)(H * W * (C / 4)) &&
+				    m2->args[2].v.u32 == (uint32_t)(H / 2) &&
+				    m2->args[3].v.u32 == (uint32_t)(W / 2) &&
+				    m2->args[4].v.u32 == (uint32_t)W &&
+				    m2->args[5].v.u32 == (uint32_t)(C / 4) && m2->args[6].v.u32 == 0u &&
+				    buf_dead_after(i + 3, m0->args[3].buf_id)) {
+					struct cl_arg fa[14] = {
+						m0->args[0], m0->args[1], m0->args[2], m1->args[1],
+						m0->args[4], m0->args[5], m0->args[6], m2->args[1],
+						m0->args[7], m0->args[8], m0->args[9], m0->args[10],
+						m0->args[11], m0->args[12],
+					};
+					cl_kernel ck = clone_with_args(pkid, 14, fa);
+					if (ck) {
+						cl.ReleaseKernel(n0->kern);
+						cl.ReleaseKernel(n1->kern);
+						cl.ReleaseKernel(n2->kern);
+						struct cl_node merged = *n0;
+						merged.kid = pkid;
+						merged.kern = ck;
+						if (cl.profile)
+							snprintf(merged.tag, sizeof merged.tag, "%dx%d C=%d+pool", H, W, C);
+						emit_fused_node(&out_n, merged, 14, fa);
+						i += 2;
+						fused = 1;
+					}
+				}
+			}
+		}
+		if (!fused && i + 1 < cl.rec_n && !cl.rec_nodes[i].is_copy && !cl.rec_nodes[i + 1].is_copy) {
+			const struct cl_node *n0 = &cl.rec_nodes[i];
+			const struct cl_node *n1 = &cl.rec_nodes[i + 1];
+			const struct cl_rec_meta *m0 = &cl.rec_meta[i];
+			const struct cl_rec_meta *m1 = &cl.rec_meta[i + 1];
+
+			if (n0->kid == K_UNARY_UPSAMPLE_ADD_V4 && n1->kid == K_MEGA_FFN_WB &&
+			    m0->nargs == 11 && m1->nargs == 19 &&
+			    m0->args[8].v.u32 == 8u && m0->args[10].v.i32 == 1 &&
+			    (m0->args[9].v.u32 & 0x1F00u) == 0u &&
+			    m1->args[17].v.i32 == 0 &&
+			    m0->args[4].buf_id == m1->args[0].buf_id &&
+			    m0->args[3].buf_id == m1->args[3].buf_id &&
+			    m0->args[5].v.u32 == (uint32_t)m1->args[12].v.i32 &&
+			    m0->args[6].v.u32 == (uint32_t)m1->args[13].v.i32 &&
+			    m1->args[7].buf_id != m0->args[0].buf_id &&
+			    m1->args[7].buf_id != m0->args[1].buf_id &&
+			    (m1->args[7].buf_id == m0->args[4].buf_id ||
+			     buf_dead_after(i + 2, m0->args[4].buf_id)) &&
+			    (m1->args[7].buf_id == m0->args[3].buf_id ||
+			     buf_dead_after(i + 2, m0->args[3].buf_id))) {
+				struct cl_arg fa[21] = {
+					m0->args[0], m0->args[1], m0->args[2],
+					m1->args[1], m1->args[2], m1->args[4],
+					m1->args[5], m1->args[6], m1->args[7],
+					m1->args[8], m1->args[9], m1->args[10],
+					m1->args[11], m1->args[12], m1->args[13],
+					{0, -1, 4, {.i32 = (int32_t)m0->args[7].v.u32}},
+					m1->args[14], m1->args[15], m1->args[16],
+					m0->args[9], m1->args[18],
+				};
+				cl_kernel ck = clone_with_args(K_MEGA_UP_FFN_WB, 21, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					struct cl_node merged = *n1;
+					merged.kid = K_MEGA_UP_FFN_WB;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%dx%d up+ffn+wb",
+							 m1->args[12].v.i32, m1->args[13].v.i32);
+					emit_fused_node(&out_n, merged, 21, fa);
+					i++;
+					fused = 1;
+				}
+			} else if (n0->kid == K_UNARY_E4M3_V4 && n1->kid == K_UNARY_POOL2_V4 &&
+				   m0->nargs == 3 && m1->nargs == 7 &&
+				   m0->args[0].buf_id == m1->args[0].buf_id &&
+				   m1->args[6].v.u32 == 0u &&
+				   m1->args[4].v.u32 == m1->args[3].v.u32 * 2u &&
+				   m0->args[2].v.u32 == m1->args[2].v.u32 * 2u * m1->args[4].v.u32 * m1->args[5].v.u32) {
+				struct cl_arg fa[7] = {
+					m0->args[0], m0->args[1], m1->args[1],
+					m1->args[2], m1->args[3], m1->args[4], m1->args[5],
+				};
+				cl_kernel ck = clone_with_args(K_UNARY_PUB_POOL2_V4, 7, fa);
+				if (ck) {
+					cl.ReleaseKernel(n0->kern);
+					cl.ReleaseKernel(n1->kern);
+					struct cl_node merged = *n1;
+					merged.kid = K_UNARY_PUB_POOL2_V4;
+					merged.kern = ck;
+					if (cl.profile)
+						snprintf(merged.tag, sizeof merged.tag, "%ux%u pub+pool2",
+							 m1->args[2].v.u32, m1->args[3].v.u32);
+					emit_fused_node(&out_n, merged, 7, fa);
+					i++;
+					fused = 1;
+				}
+			}
+		}
+		if (!fused) {
+			if (out_n != i) {
+				cl.rec_nodes[out_n] = cl.rec_nodes[i];
+				cl.rec_meta[out_n] = cl.rec_meta[i];
+			}
+			out_n++;
+		}
+	}
+	cl.rec_n = out_n;
 }
 
 int nr_cl_graph_capture(int *out_passes)
 {
 	if (!cl.recording) { cl_set_err("OpenCL not recording"); return -1; }
+	fuse_c32_graph();
 	int gid = -1;
 	for (int i = 0; i < MAX_CL_GRAPHS; ++i)
 		if (!cl.graphs[i].live) { gid = i; break; }
@@ -820,7 +1471,8 @@ static int rec_e4m3_gemm(int a, int b, int c, int skip, int cos_buf,
 		int partials = ensure_splitk((uint64_t)sk * (uint64_t)M * (uint64_t)N * 4ull);
 		if (partials < 0) return -1;
 		sg_n = 1u;
-		sg_m = (M >= 64u) ? 2u : 1u;
+		unsigned tm = (M + 31u) / 32u;
+		sg_m = (tm >= 2u && tm <= 4u) ? tm : ((M >= 64u) ? 2u : 1u);
 		unsigned gn = (N + 31u) / 32u;
 		unsigned gm = (M + 32u * sg_m - 1u) / (32u * sg_m);
 		struct cl_arg args1[] = {
@@ -838,6 +1490,22 @@ static int rec_e4m3_gemm(int a, int b, int c, int skip, int cos_buf,
 			A_I32((int32_t)M), A_I32((int32_t)(N / 4u)), A_I32((int32_t)sk), A_U32(flags),
 		};
 		return rec_dispatch(K_SPLITK_REDUCE, 1, gws_r, 1, 1, lws_r, 1, 1, 8, args2);
+	}
+
+	if (M >= 64u && ((M + 63u) / 64u) * ((N + 31u) / 32u) >= 128u) {
+		unsigned tn = (N + 31u) / 32u;
+		unsigned tm = (M + 63u) / 64u;
+		sg_n = (tn >= 4u) ? 4u : ((tn >= 2u) ? 2u : 1u);
+		sg_m = (tm >= 2u) ? 2u : 1u;
+		unsigned gn = (N + 32u * sg_n - 1u) / (32u * sg_n);
+		unsigned gm = (M + 64u * sg_m - 1u) / (64u * sg_m);
+		struct cl_arg args[] = {
+			A_BUF(a), A_BUF(b), A_BUF(c), A_BUF(skip), A_BUF(cos_buf),
+			A_I32((int32_t)M), A_I32((int32_t)N), A_I32((int32_t)K), A_U32(flags),
+			A_I32((int32_t)sg_n),
+		};
+		return rec_dispatch(K_GEMM_E4M3_64X32, 2, gn * 16u * sg_n, gm * sg_m, 1,
+				    16u * sg_n, sg_m, 1, 10, args);
 	}
 
 	choose_gemm_wg(M, N, &sg_m, &sg_n);
@@ -930,8 +1598,27 @@ int nr_cl_rec_gemm_qkv(int a, int w, int q, int k, int v, int scale, int w_e4m3,
 	}
 	unsigned N = channels * 3u;
 	unsigned sg_m, sg_n;
+	if (M >= 128u && ((M + 63u) / 64u) * ((N + 31u) / 32u) >= 128u) {
+		unsigned tn = (N + 31u) / 32u;
+		unsigned tm = (M + 63u) / 64u;
+		sg_n = (tn >= 4u) ? 4u : ((tn >= 2u) ? 2u : 1u);
+		sg_m = (tm >= 2u) ? 2u : 1u;
+		unsigned gn = (N + 32u * sg_n - 1u) / (32u * sg_n);
+		unsigned gm = (M + 64u * sg_m - 1u) / (64u * sg_m);
+		struct cl_arg args[] = {
+			A_BUF(a), A_BUF(w), A_BUF(q), A_BUF(k), A_BUF(v), A_BUF(scale),
+			A_I32((int32_t)M), A_I32((int32_t)channels), A_I32((int32_t)heads),
+			A_I32((int32_t)tokens), A_I32((int32_t)sg_n),
+		};
+		return rec_dispatch(K_QKV_VIT_E4M3_64X32, 2, gn * 16u * sg_n, gm * sg_m, 1,
+				    16u * sg_n, sg_m, 1, 11, args);
+	}
 	choose_gemm_wg(M, N, &sg_m, &sg_n);
-	if (M <= 192u) sg_n = 1u;
+	if (M <= 192u) {
+		sg_n = 1u;
+		unsigned tm = (M + 31u) / 32u;
+		sg_m = (tm >= 2u && tm <= 6u) ? tm : sg_m;
+	}
 	unsigned gn = (N + 32u * sg_n - 1u) / (32u * sg_n);
 	unsigned gm = (M + 32u * sg_m - 1u) / (32u * sg_m);
 	struct cl_arg args[] = {
