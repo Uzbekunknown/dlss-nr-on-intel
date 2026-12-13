@@ -167,27 +167,50 @@ int main(int argc, char **argv)
 				break;
 			}
 		}
+	uint32_t copy_family = UINT32_MAX;
+	if (getenv("NR_TEST_CLAIM_COPY_QUEUE")) {
+		uint32_t pure_xfer = UINT32_MAX, comp_xfer = UINT32_MAX;
+		for (uint32_t i = 0; i < families; i++) {
+			if (i == draw_family || i == present_family || !props[i].queueCount) continue;
+			VkQueueFlags f = props[i].queueFlags;
+			if ((f & VK_QUEUE_TRANSFER_BIT) && !(f & VK_QUEUE_GRAPHICS_BIT)) {
+				if (!(f & VK_QUEUE_COMPUTE_BIT) && pure_xfer == UINT32_MAX) pure_xfer = i;
+				else if (comp_xfer == UINT32_MAX) comp_xfer = i;
+			}
+		}
+		copy_family = (pure_xfer != UINT32_MAX) ? pure_xfer : comp_xfer;
+	}
 	free(props);
 	int split = present_family != UINT32_MAX;
 	if (!split) present_family = draw_family;
 
 	float priority = 1.0f;
-	VkDeviceQueueCreateInfo qci[2] = {
-		{ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-		  .queueFamilyIndex = draw_family, .queueCount = 1, .pQueuePriorities = &priority },
-		{ .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-		  .queueFamilyIndex = present_family, .queueCount = 1, .pQueuePriorities = &priority } };
+	VkDeviceQueueCreateInfo qci[3];
+	uint32_t qci_count = 0;
+	qci[qci_count++] = (VkDeviceQueueCreateInfo){
+		.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+		.queueFamilyIndex = draw_family, .queueCount = 1, .pQueuePriorities = &priority };
+	if (split)
+		qci[qci_count++] = (VkDeviceQueueCreateInfo){
+			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+			.queueFamilyIndex = present_family, .queueCount = 1, .pQueuePriorities = &priority };
+	if (copy_family != UINT32_MAX)
+		qci[qci_count++] = (VkDeviceQueueCreateInfo){
+			.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+			.queueFamilyIndex = copy_family, .queueCount = 1, .pQueuePriorities = &priority };
 	const char *device_ext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 	VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-				   .queueCreateInfoCount = split ? 2u : 1u,
+				   .queueCreateInfoCount = qci_count,
 				   .pQueueCreateInfos = qci,
 				   .enabledExtensionCount = 1,
 				   .ppEnabledExtensionNames = device_ext };
 	VkDevice device;
 	CHECK("vkCreateDevice", vkCreateDevice(pd, &dci, NULL, &device));
-	VkQueue draw_queue, present_queue;
+	VkQueue draw_queue, present_queue, copy_queue = VK_NULL_HANDLE;
 	vkGetDeviceQueue(device, draw_family, 0, &draw_queue);
 	vkGetDeviceQueue(device, present_family, 0, &present_queue);
+	if (copy_family != UINT32_MAX)
+		vkGetDeviceQueue(device, copy_family, 0, &copy_queue);
 
 	/* A deliberate, harmless invalid call, so a caller can prove the validation layer is
 	 * actually in the chain rather than assume it from a silent run. Nothing else here
@@ -419,6 +442,8 @@ int main(int argc, char **argv)
 				    .commandBufferCount = 1, .pCommandBuffers = &commands[slot],
 				    .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[index] };
 		CHECK("vkQueueSubmit", vkQueueSubmit(draw_queue, 1, &si, slot_fence[slot]));
+		if (copy_queue)
+			CHECK("vkQueueSubmit(copy)", vkQueueSubmit(copy_queue, 0, NULL, VK_NULL_HANDLE));
 
 		VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
 					.waitSemaphoreCount = 1,
@@ -432,6 +457,7 @@ int main(int argc, char **argv)
 		fflush(stdout);
 	}
 
+	if (copy_queue) CHECK("vkQueueWaitIdle(copy)", vkQueueWaitIdle(copy_queue));
 	vkDeviceWaitIdle(device);
 	if (scratch) vkDestroyImage(device, scratch, NULL);
 	if (scratch_memory) vkFreeMemory(device, scratch_memory, NULL);

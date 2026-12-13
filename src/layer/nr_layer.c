@@ -434,6 +434,93 @@ static void remember_queue(VkDevice device, uint32_t family, VkQueue queue, int 
 	nr_mutex_unlock(&lock);
 }
 
+#ifdef NR_GPU_PATH
+static struct device_data *find_device_for_queue(VkQueue queue)
+{
+	struct queue_data *q = find_queue(queue);
+	if (q) {
+		struct device_data *d = find_device(q->device);
+		if (d) return d;
+	}
+	for (int i = 0; i < 8; i++)
+		if (devices[i].device && devices[i].async_copy_queue == queue) return &devices[i];
+	for (int i = 0; i < 8; i++)
+		if (devices[i].device) return &devices[i];
+	return NULL;
+}
+
+static void async_copy_lock_cb(void *ctx)
+{
+	struct device_data *d = (struct device_data *)ctx;
+	if (d && d->async_copy_lock_ready) nr_mutex_lock(&d->async_copy_lock);
+}
+
+static void async_copy_unlock_cb(void *ctx)
+{
+	struct device_data *d = (struct device_data *)ctx;
+	if (d && d->async_copy_lock_ready) nr_mutex_unlock(&d->async_copy_lock);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL nr_QueueSubmit(VkQueue queue, uint32_t count,
+						     const VkSubmitInfo *submits, VkFence fence)
+{
+	struct device_data *d = find_device_for_queue(queue);
+	if (!d || !d->queue_submit) return VK_ERROR_INITIALIZATION_FAILED;
+	int locked = d->async_copy_shared && d->async_copy_lock_ready && d->async_copy_queue == queue;
+	if (locked) nr_mutex_lock(&d->async_copy_lock);
+	VkResult r = d->queue_submit(queue, count, submits, fence);
+	if (locked) nr_mutex_unlock(&d->async_copy_lock);
+	return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL nr_QueueSubmit2(VkQueue queue, uint32_t count,
+						      const VkSubmitInfo2 *submits, VkFence fence)
+{
+	struct device_data *d = find_device_for_queue(queue);
+	if (!d || !d->queue_submit2) return VK_ERROR_INITIALIZATION_FAILED;
+	int locked = d->async_copy_shared && d->async_copy_lock_ready && d->async_copy_queue == queue;
+	if (locked) nr_mutex_lock(&d->async_copy_lock);
+	VkResult r = d->queue_submit2(queue, count, submits, fence);
+	if (locked) nr_mutex_unlock(&d->async_copy_lock);
+	return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL nr_QueueSubmit2KHR(VkQueue queue, uint32_t count,
+							 const VkSubmitInfo2 *submits, VkFence fence)
+{
+	struct device_data *d = find_device_for_queue(queue);
+	if (!d || !d->queue_submit2_khr) return VK_ERROR_INITIALIZATION_FAILED;
+	int locked = d->async_copy_shared && d->async_copy_lock_ready && d->async_copy_queue == queue;
+	if (locked) nr_mutex_lock(&d->async_copy_lock);
+	VkResult r = d->queue_submit2_khr(queue, count, submits, fence);
+	if (locked) nr_mutex_unlock(&d->async_copy_lock);
+	return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL nr_QueueBindSparse(VkQueue queue, uint32_t count,
+							 const VkBindSparseInfo *binds, VkFence fence)
+{
+	struct device_data *d = find_device_for_queue(queue);
+	if (!d || !d->queue_bind_sparse) return VK_ERROR_INITIALIZATION_FAILED;
+	int locked = d->async_copy_shared && d->async_copy_lock_ready && d->async_copy_queue == queue;
+	if (locked) nr_mutex_lock(&d->async_copy_lock);
+	VkResult r = d->queue_bind_sparse(queue, count, binds, fence);
+	if (locked) nr_mutex_unlock(&d->async_copy_lock);
+	return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL nr_QueueWaitIdle(VkQueue queue)
+{
+	struct device_data *d = find_device_for_queue(queue);
+	if (!d || !d->queue_wait_idle) return VK_ERROR_INITIALIZATION_FAILED;
+	int locked = d->async_copy_shared && d->async_copy_lock_ready && d->async_copy_queue == queue;
+	if (locked) nr_mutex_lock(&d->async_copy_lock);
+	VkResult r = d->queue_wait_idle(queue);
+	if (locked) nr_mutex_unlock(&d->async_copy_lock);
+	return r;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL nr_GetDeviceQueue(VkDevice device, uint32_t family,
 					     uint32_t index, VkQueue *queue)
 {
@@ -1080,15 +1167,131 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 		fprintf(stderr, "[nr_layer] GPU transport fallback: %s\n", gpu_note);
 	}
 	VkLayerDeviceLink *saved_link = link->u.pLayerInfo;
+	/* When GPU-async copy-queue launch is enabled, locate (or append) a non-graphics transfer
+	 * queue (prefer pure transfer bcs, fallback compute+transfer ccs) so completed frames are
+	 * handed to nr_daemon without waiting behind deep game 3D render queues. */
+	uint32_t copy_family = UINT32_MAX;
+	uint32_t copy_q_index = 0;
+	int copy_q_shared = 0;
+	VkDeviceCreateInfo with_copy = *chosen;
+	VkDeviceQueueCreateInfo *copy_qinfos = NULL;
+	float *copy_prios = NULL;
+	static const float copy_default_prio = 0.5f;
+	int added_copy_queue = 0;
+	if (patch.enabled && gpu_async_cfg.enabled && gpu_async_cfg.copy_queue) {
+		PFN_vkGetPhysicalDeviceQueueFamilyProperties qprops_fn =
+			(PFN_vkGetPhysicalDeviceQueueFamilyProperties)
+			next_instance(layer_instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+		uint32_t qcount = 0;
+		if (qprops_fn) qprops_fn(physical, &qcount, NULL);
+		if (qcount > 0 && qcount <= 65536u) {
+			VkQueueFamilyProperties *qprops = (VkQueueFamilyProperties *)calloc(qcount, sizeof *qprops);
+			if (qprops) {
+				qprops_fn(physical, &qcount, qprops);
+				uint32_t primary_fam = chosen->queueCreateInfoCount
+					? chosen->pQueueCreateInfos[0].queueFamilyIndex : 0u;
+				uint32_t pure_xfer = UINT32_MAX, comp_xfer = UINT32_MAX;
+				for (uint32_t i = 0; i < qcount; ++i) {
+					if (i == primary_fam || qprops[i].queueCount == 0) continue;
+					VkQueueFlags f = qprops[i].queueFlags;
+					if ((f & VK_QUEUE_TRANSFER_BIT) && !(f & VK_QUEUE_GRAPHICS_BIT)) {
+						if (!(f & VK_QUEUE_COMPUTE_BIT) && pure_xfer == UINT32_MAX)
+							pure_xfer = i;
+						else if (comp_xfer == UINT32_MAX)
+							comp_xfer = i;
+					}
+				}
+				uint32_t cand = (pure_xfer != UINT32_MAX) ? pure_xfer : comp_xfer;
+				if (cand != UINT32_MAX) {
+					int found_idx = -1;
+					for (uint32_t i = 0; i < chosen->queueCreateInfoCount; ++i) {
+						if (chosen->pQueueCreateInfos[i].queueFamilyIndex == cand) {
+							found_idx = (int)i;
+							break;
+						}
+					}
+					if (found_idx < 0) {
+						copy_qinfos = (VkDeviceQueueCreateInfo *)malloc(
+							(size_t)(chosen->queueCreateInfoCount + 1u) * sizeof *copy_qinfos);
+						if (copy_qinfos) {
+							if (chosen->queueCreateInfoCount)
+								memcpy(copy_qinfos, chosen->pQueueCreateInfos,
+								       (size_t)chosen->queueCreateInfoCount * sizeof *copy_qinfos);
+							VkDeviceQueueCreateInfo *q = &copy_qinfos[chosen->queueCreateInfoCount];
+							memset(q, 0, sizeof *q);
+							q->sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+							q->queueFamilyIndex = cand;
+							q->queueCount = 1;
+							q->pQueuePriorities = &copy_default_prio;
+							with_copy.pQueueCreateInfos = copy_qinfos;
+							with_copy.queueCreateInfoCount = chosen->queueCreateInfoCount + 1u;
+							copy_family = cand;
+							copy_q_index = 0;
+							copy_q_shared = 0;
+							added_copy_queue = 1;
+						}
+					} else if (chosen->pQueueCreateInfos[found_idx].flags == 0
+						   && chosen->pQueueCreateInfos[found_idx].queueCount > 0) {
+						uint32_t req_cnt = chosen->pQueueCreateInfos[found_idx].queueCount;
+						if (req_cnt < qprops[cand].queueCount) {
+							copy_qinfos = (VkDeviceQueueCreateInfo *)malloc(
+								(size_t)chosen->queueCreateInfoCount * sizeof *copy_qinfos);
+							copy_prios = (float *)malloc((size_t)(req_cnt + 1u) * sizeof(float));
+							if (copy_qinfos && copy_prios) {
+								memcpy(copy_qinfos, chosen->pQueueCreateInfos,
+								       (size_t)chosen->queueCreateInfoCount * sizeof *copy_qinfos);
+								memcpy(copy_prios, chosen->pQueueCreateInfos[found_idx].pQueuePriorities,
+								       (size_t)req_cnt * sizeof(float));
+								copy_prios[req_cnt] = copy_default_prio;
+								copy_qinfos[found_idx].queueCount = req_cnt + 1u;
+								copy_qinfos[found_idx].pQueuePriorities = copy_prios;
+								with_copy.pQueueCreateInfos = copy_qinfos;
+								copy_family = cand;
+								copy_q_index = req_cnt;
+								copy_q_shared = 0;
+								added_copy_queue = 1;
+							} else {
+								free(copy_qinfos); copy_qinfos = NULL;
+								free(copy_prios); copy_prios = NULL;
+							}
+						} else {
+							/* Single queue already requested by app (e.g. VKD3D): share via lock. */
+							copy_family = cand;
+							copy_q_index = 0;
+							copy_q_shared = 1;
+						}
+					}
+				}
+				free(qprops);
+			}
+		}
+	}
 #endif
-	VkResult r = create(physical, chosen, allocator, device);
+	VkResult r = create(physical,
 #ifdef NR_GPU_PATH
+			    added_copy_queue ? &with_copy : chosen,
+#else
+			    chosen,
+#endif
+			    allocator, device);
+#ifdef NR_GPU_PATH
+	if (r != VK_SUCCESS && added_copy_queue) {
+		link->u.pLayerInfo = saved_link;
+		r = create(physical, chosen, allocator, device);
+		copy_family = UINT32_MAX;
+		copy_q_shared = 0;
+		added_copy_queue = 0;
+	}
+	free(copy_qinfos);
+	free(copy_prios);
 	if (r != VK_SUCCESS && patch.enabled) {
 		snprintf(gpu_note, sizeof gpu_note, "patched device creation failed (%d)", r);
 		fprintf(stderr, "[nr_layer] GPU transport fallback: %s\n", gpu_note);
 		link->u.pLayerInfo = saved_link;
 		r = create(physical, info, allocator, device);
 		patch.enabled = 0;
+		copy_family = UINT32_MAX;
+		copy_q_shared = 0;
 	}
 	int gpu_enabled = patch.enabled && r == VK_SUCCESS;
 	nr_gpu_patch_free(&patch);
@@ -1108,6 +1311,12 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 #ifdef NR_GPU_PATH
 		data->gpu_enabled = gpu_enabled;
 		memcpy(data->gpu_note, gpu_note, sizeof data->gpu_note);
+		data->async_copy_family = UINT32_MAX;
+		data->queue_submit = (PFN_vkQueueSubmit)next_device(*device, "vkQueueSubmit");
+		data->queue_submit2 = (PFN_vkQueueSubmit2)next_device(*device, "vkQueueSubmit2");
+		data->queue_submit2_khr = (PFN_vkQueueSubmit2)next_device(*device, "vkQueueSubmit2KHR");
+		data->queue_bind_sparse = (PFN_vkQueueBindSparse)next_device(*device, "vkQueueBindSparse");
+		data->queue_wait_idle = (PFN_vkQueueWaitIdle)next_device(*device, "vkQueueWaitIdle");
 #ifndef _WIN32
 		data->gpu_peer = -1;
 #endif
@@ -1141,6 +1350,20 @@ VKAPI_ATTR VkResult VKAPI_CALL nr_CreateDevice(VkPhysicalDevice physical,
 				data->ui_queue_family = info->pQueueCreateInfos[i].queueFamilyIndex;
 				break;
 			}
+#ifdef NR_GPU_PATH
+		if (gpu_enabled && copy_family != UINT32_MAX && data->get_device_queue) {
+			VkQueue cq = VK_NULL_HANDLE;
+			data->get_device_queue(*device, copy_family, copy_q_index, &cq);
+			if (cq) {
+				if (data->set_loader_data) data->set_loader_data(*device, cq);
+				data->async_copy_queue = cq;
+				data->async_copy_family = copy_family;
+				data->async_copy_shared = copy_q_shared;
+				nr_mutex_init(&data->async_copy_lock, NULL);
+				data->async_copy_lock_ready = 1;
+			}
+		}
+#endif
 	}
 	nr_mutex_unlock(&lock);
 	return r;
@@ -1519,16 +1742,28 @@ static int process_frame_gpu(struct device_data *data, struct swapchain_data *ch
             PFN_vkGetPhysicalDeviceQueueFamilyProperties qprops =
                 (PFN_vkGetPhysicalDeviceQueueFamilyProperties)next_instance_proc(
                     layer_instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+            struct nr_gpu_async_copy_queue copy_q = {
+                .queue = data->async_copy_queue,
+                .family = data->async_copy_family,
+                .shared = data->async_copy_shared,
+                .lock = data->async_copy_shared ? async_copy_lock_cb : NULL,
+                .unlock = data->async_copy_shared ? async_copy_unlock_cb : NULL,
+                .lock_ctx = data,
+            };
             data->gpu_async = nr_gpu_async_create(bridge, &gpu_async_cfg, socket_path,
-                                                  data->get_device_proc, qprops, dir,
+                                                  data->get_device_proc, qprops,
+                                                  copy_q.queue ? &copy_q : NULL, dir,
                                                   reason, sizeof reason);
             if (!data->gpu_async) {
                 data->gpu_async_failed = 1;
                 gpu_say(data, "[nr_layer] gpu-async unavailable (%s); falling back to sync GPU transport\n",
                         reason[0] ? reason : "init failed");
             } else {
-                gpu_say(data, "[nr_layer] gpu-async ready: %ux%u flow=%d cadence=%u\n",
-                        bridge->width, bridge->height, gpu_async_cfg.flow, gpu_async_cfg.cadence);
+                gpu_say(data, "[nr_layer] gpu-async ready: %ux%u flow=%d cadence=%u copy_q=%d%s\n",
+                        bridge->width, bridge->height, gpu_async_cfg.flow, gpu_async_cfg.cadence,
+                        nr_gpu_async_copy_family(data->gpu_async),
+                        (nr_gpu_async_copy_family(data->gpu_async) >= 0 && data->async_copy_shared)
+                            ? "(shared)" : "");
             }
         }
         if (data->gpu_async) {
@@ -1779,6 +2014,12 @@ VKAPI_ATTR void VKAPI_CALL nr_DestroyDevice(VkDevice device,
 		 * reads its rows through it - plus the pool and the fence. It must run before the memset
 		 * below, which would otherwise drop the pointers and leak everything. */
 		nr_menu_layer_destroy(data);
+#ifdef NR_GPU_PATH
+		if (data->async_copy_lock_ready) {
+			nr_mutex_destroy(&data->async_copy_lock);
+			data->async_copy_lock_ready = 0;
+		}
+#endif
 		memset(data, 0, sizeof *data);
 	}
 	if (next) next(device, allocator);
@@ -2617,6 +2858,20 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL nr_GetDeviceProcAddr(VkDevice device,
 	INTERCEPT(GetDeviceQueue);
 	INTERCEPT(GetDeviceQueue2);
 	struct device_data *data = find_device(device);
+#ifdef NR_GPU_PATH
+	if (data && data->async_copy_shared) {
+		if (!strcmp(pName, "vkQueueSubmit") && data->queue_submit)
+			return (PFN_vkVoidFunction)nr_QueueSubmit;
+		if (!strcmp(pName, "vkQueueSubmit2") && data->queue_submit2)
+			return (PFN_vkVoidFunction)nr_QueueSubmit2;
+		if (!strcmp(pName, "vkQueueSubmit2KHR") && data->queue_submit2_khr)
+			return (PFN_vkVoidFunction)nr_QueueSubmit2KHR;
+		if (!strcmp(pName, "vkQueueBindSparse") && data->queue_bind_sparse)
+			return (PFN_vkVoidFunction)nr_QueueBindSparse;
+		if (!strcmp(pName, "vkQueueWaitIdle") && data->queue_wait_idle)
+			return (PFN_vkVoidFunction)nr_QueueWaitIdle;
+	}
+#endif
 	return data ? data->get_device_proc(device, pName) : NULL;
 }
 

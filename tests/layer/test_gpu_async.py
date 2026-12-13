@@ -34,7 +34,7 @@ VALIDATION_LAYER = "VK_LAYER_KHRONOS_validation"
 SUMMARY_RE = re.compile(
     r"\[nr_layer\] gpu-async summary: (\d+)x(\d+) flow=(\d+) cadence=(\d+) "
     r"interval=(\d+)ms presents=(\d+) applied=(\d+) launches=(\d+) harvests=(\d+) "
-    r"avg_submit=([0-9.]+) ms avg_net=([0-9.]+) ms"
+    r"avg_submit=([0-9.]+) ms avg_net=([0-9.]+) ms(?: copy_q=(-?\d+))?"
 )
 FAILURES = []
 
@@ -90,7 +90,8 @@ def run_present(sock, rounds, extent="640x360", stall=40, extra=None, validate=F
                NR_TEST_PRESENT_QUEUE="same")
     for k in ("NR_LAYER_TRIGGER", "NR_TEST_NO_LAYER", "NR_LAYER_ASYNC",
               "NR_LAYER_GPU_ASYNC", "NR_LAYER_GPU_ASYNC_CADENCE",
-              "NR_LAYER_GPU_ASYNC_INTERVAL_MS", "NR_LAYER_GPU_ASYNC_FLOW"):
+              "NR_LAYER_GPU_ASYNC_INTERVAL_MS", "NR_LAYER_GPU_ASYNC_FLOW",
+              "NR_LAYER_GPU_ASYNC_COPY_QUEUE", "NR_TEST_CLAIM_COPY_QUEUE"):
         env.pop(k, None)
     if extra:
         env.update(extra)
@@ -116,6 +117,7 @@ def parse_summary(stderr):
         "presents": int(m.group(6)), "applied": int(m.group(7)),
         "launches": int(m.group(8)), "harvests": int(m.group(9)),
         "avg_submit": float(m.group(10)), "avg_net": float(m.group(11)),
+        "copy_q": int(m.group(12)) if m.group(12) is not None else -1,
     }
 
 
@@ -166,25 +168,44 @@ def main():
                 check("Khronos validation + sync validation (flow=1): 0 issues",
                       len(issues) == 0, str(issues) if issues else "clean")
 
-            # 3. Async without flow (flow=0, interval=30ms) + validation.
+            # 3. Shared copy queue (app claims sole transfer queue, like VKD3D-Proton) + validation.
+            r_sh = run_present(
+                sock, rounds=20, stall=200,
+                extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "1",
+                       "NR_LAYER_GPU_ASYNC_CADENCE": "1", "NR_TEST_CLAIM_COPY_QUEUE": "1"},
+                validate=(vdir is not None and os.environ.get("NR_TEST_VALIDATION", "1") != "0"),
+            )
+            ssh = parse_summary(r_sh.stderr)
+            check("async shared copy queue (VKD3D-like) runs and harvests",
+                  r_sh.returncode == 0 and ssh is not None
+                  and ssh["harvests"] >= 2 and ssh["applied"] >= 5,
+                  f"rc={r_sh.returncode} copy_q={ssh['copy_q'] if ssh else '?'} "
+                  f"shared={'(shared)' in (r_sh.stderr or '')}")
+            if vdir and os.environ.get("NR_TEST_VALIDATION", "1") != "0":
+                issues_sh = validation_issues(r_sh.stderr)
+                check("Khronos validation + sync validation (shared copy_q): 0 issues",
+                      len(issues_sh) == 0, str(issues_sh) if issues_sh else "clean")
+
+            # 4. Async without flow and with copy_queue disabled (flow=0, interval=30ms, copy_q=-1) + validation.
             r_f0 = run_present(
                 sock, rounds=20, stall=200,
                 extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "0",
-                       "NR_LAYER_GPU_ASYNC_CADENCE": "1", "NR_LAYER_GPU_ASYNC_INTERVAL_MS": "30"},
+                       "NR_LAYER_GPU_ASYNC_CADENCE": "1", "NR_LAYER_GPU_ASYNC_INTERVAL_MS": "30",
+                       "NR_LAYER_GPU_ASYNC_COPY_QUEUE": "0"},
                 validate=(vdir is not None and os.environ.get("NR_TEST_VALIDATION", "1") != "0"),
             )
             s0 = parse_summary(r_f0.stderr)
-            check("async flow=0 + interval=30ms runs and harvests",
+            check("async flow=0 + interval=30ms + copy_q=-1 runs and harvests",
                   r_f0.returncode == 0 and s0 is not None
-                  and s0["flow"] == 0 and s0["interval_ms"] == 30
+                  and s0["flow"] == 0 and s0["interval_ms"] == 30 and s0["copy_q"] == -1
                   and s0["harvests"] >= 1 and s0["applied"] >= 1,
                   f"rc={r_f0.returncode} summary={s0}")
             if vdir and os.environ.get("NR_TEST_VALIDATION", "1") != "0":
                 issues0 = validation_issues(r_f0.stderr)
-                check("Khronos validation + sync validation (flow=0): 0 issues",
+                check("Khronos validation + sync validation (flow=0, copy_q=-1): 0 issues",
                       len(issues0) == 0, str(issues0) if issues0 else "clean")
 
-            # 4. Short burst teardown while background RPC is in flight.
+            # 5. Short burst teardown while background RPC is in flight.
             r_short = run_present(
                 sock, rounds=2, stall=0,
                 extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "1",

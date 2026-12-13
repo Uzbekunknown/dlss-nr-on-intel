@@ -29,14 +29,27 @@ struct nr_gpu_async_cfg {
     float interval_ms;     /* NR_LAYER_GPU_ASYNC_INTERVAL_MS (min ms between launches, default 0) */
     int flow;              /* NR_LAYER_GPU_ASYNC_FLOW (0 or 1, default 1) */
     float strength;        /* NR_LAYER_GPU_ASYNC_STRENGTH (default 1.0) */
-    float release_thr;     /* NR_LAYER_GPU_ASYNC_RELEASE (levels of 255, default 24.0) */
-    float hold_thr;        /* NR_LAYER_GPU_ASYNC_HOLD (levels of 255, default 4.0) */
-    float smooth_alpha;    /* NR_LAYER_GPU_ASYNC_SMOOTH (0.05..1.0, default 0.65) */
+    float release_thr;     /* NR_LAYER_GPU_ASYNC_RELEASE (levels of 255, default 18.0) */
+    float hold_thr;        /* NR_LAYER_GPU_ASYNC_HOLD (levels of 255, default 3.0) */
+    float smooth_alpha;    /* NR_LAYER_GPU_ASYNC_SMOOTH (0.05..1.0, default 0.80) */
+    int copy_queue;        /* NR_LAYER_GPU_ASYNC_COPY_QUEUE (0 or 1, default 1) */
+};
+
+/* Optional non-graphics transfer/compute queue used to copy already-completed frames into
+ * bridge->input without waiting behind deep game 3D render queues. */
+struct nr_gpu_async_copy_queue {
+    VkQueue queue;
+    uint32_t family;
+    int shared;            /* 1 = game also submits to `queue`; wrap QueueSubmit with lock/unlock */
+    void (*lock)(void *ctx);
+    void (*unlock)(void *ctx);
+    void *lock_ctx;
 };
 
 void nr_gpu_async_read_cfg(struct nr_gpu_async_cfg *cfg);
 
 /* Create local compute pipeline, buffers, command ring, and background RPC worker for `bridge`.
+ * `copy_q` may be NULL or have `copy_q->queue == VK_NULL_HANDLE` to use single-queue mode.
  * Returns NULL on failure (caller falls back to synchronous GPU transport) and writes a short
  * diagnostic into `reason` when non-NULL. */
 struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
@@ -44,8 +57,12 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
                                          const char *socket_path,
                                          PFN_vkGetDeviceProcAddr get_device_proc,
                                          PFN_vkGetPhysicalDeviceQueueFamilyProperties queue_props,
+                                         const struct nr_gpu_async_copy_queue *copy_q,
                                          const char *layer_dir,
                                          char *reason, size_t reason_cap);
+
+/* Returns the copy queue family index in use, or -1 if single-queue fallback is active. */
+int nr_gpu_async_copy_family(const struct nr_gpu_async *a);
 
 /* Stop worker thread (waiting for any in-flight RPC), drain local fences, and free all resources.
  * Safe to call with NULL. */

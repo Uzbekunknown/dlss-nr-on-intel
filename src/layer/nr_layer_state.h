@@ -112,6 +112,16 @@ struct device_data {
 	struct nr_gpu_bridge *gpu;
 	struct nr_gpu_async *gpu_async;
 	int gpu_async_failed;
+	VkQueue async_copy_queue;
+	uint32_t async_copy_family;
+	int async_copy_shared;
+	int async_copy_lock_ready;
+	nr_mutex_t async_copy_lock;
+	PFN_vkQueueSubmit queue_submit;
+	PFN_vkQueueSubmit2 queue_submit2;
+	PFN_vkQueueSubmit2 queue_submit2_khr;
+	PFN_vkQueueBindSparse queue_bind_sparse;
+	PFN_vkQueueWaitIdle queue_wait_idle;
 #ifdef _WIN32
 	HANDLE gpu_peer;
 #else

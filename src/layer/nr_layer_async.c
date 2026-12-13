@@ -27,7 +27,8 @@
 #include "nr_gpu_rpc.h"
 #include "nr_layer_async.h"
 
-#define NR_ASYNC_SLOTS 4u
+#define NR_ASYNC_SLOTS 5u
+#define NR_ASYNC_HARVEST_SLOTS 2u
 #define NR_ASYNC_BUF_COUNT 10u
 #define NR_ASYNC_MAX_ERRORS 4u
 
@@ -56,6 +57,7 @@ enum {
     NR_MODE_FLOW           = 3u,
     NR_MODE_MEDIAN         = 4u,
     NR_MODE_APPLY          = 5u,
+    NR_MODE_GLOBAL_FLOW    = 6u,
 };
 
 enum {
@@ -81,8 +83,12 @@ struct nr_gpu_async {
     uint32_t fw, fh;
     int is_bgra;
 
-    /* Local DEVICE_LOCAL buffers (bindings 0, 3..9; bindings 1 & 2 are bridge->input/output). */
-    struct nr_local_buf cur_buf;
+    /* Local DEVICE_LOCAL buffers (bindings 0, 3..9; bindings 1 & 2 are bridge->input/output
+     * in single-queue mode or harvest_in/harvest_out in copy-queue mode). */
+    struct nr_local_buf cur_bufs[NR_ASYNC_SLOTS];
+    struct nr_local_buf ref_in_flight;
+    struct nr_local_buf harvest_in[NR_ASYNC_HARVEST_SLOTS];
+    struct nr_local_buf harvest_out[NR_ASYNC_HARVEST_SLOTS];
     struct nr_local_buf ref_given;
     struct nr_local_buf ref_edit;
     struct nr_local_buf luma_cur;
@@ -95,16 +101,30 @@ struct nr_gpu_async {
     VkShaderModule shader;
     VkDescriptorSetLayout ds_layout;
     VkDescriptorPool ds_pool;
-    VkDescriptorSet ds;
+    VkDescriptorSet ds_grid[NR_ASYNC_SLOTS][NR_ASYNC_HARVEST_SLOTS];
     VkPipelineLayout pipe_layout;
     VkPipeline pipeline;
 
-    /* Command buffer ring (per-frame non-blocking submissions). */
+    /* Present-queue command buffer ring (per-frame non-blocking submissions). */
     VkCommandPool pool;
     VkCommandBuffer cmds[NR_ASYNC_SLOTS];
     VkFence fences[NR_ASYNC_SLOTS];
     int fence_pending[NR_ASYNC_SLOTS];
+    uint64_t slot_seq[NR_ASYNC_SLOTS];
+    uint64_t seq_counter;
     uint32_t slot_next;
+
+    /* Optional dedicated/shared non-graphics copy queue (bcs/ccs) for completed-frame launch. */
+    int use_copy_queue;
+    struct nr_gpu_async_copy_queue copy_q;
+    VkCommandPool copy_pool;
+    VkCommandBuffer copy_cmd;
+    VkFence copy_fence;
+    int copy_fence_pending;
+    int copy_read_slot;
+    VkSemaphore harvest_sems[NR_ASYNC_HARVEST_SLOTS];
+    int harvest_present_slot[NR_ASYNC_HARVEST_SLOTS];
+    uint32_t harvest_next;
 
     /* Frame state (owned exclusively by present thread under device present_lock). */
     int have_ref;
@@ -173,6 +193,9 @@ struct nr_gpu_async {
     PFN_vkDestroyFence DestroyFence;
     PFN_vkResetFences ResetFences;
     PFN_vkWaitForFences WaitForFences;
+    PFN_vkGetFenceStatus GetFenceStatus;
+    PFN_vkCreateSemaphore CreateSemaphore;
+    PFN_vkDestroySemaphore DestroySemaphore;
     PFN_vkQueueSubmit QueueSubmit;
 };
 
@@ -259,15 +282,16 @@ void nr_gpu_async_read_cfg(struct nr_gpu_async_cfg *cfg)
     cfg->strength = parse_env_float("NR_LAYER_GPU_ASYNC_STRENGTH", 1.0f);
     if (cfg->strength < 0.0f) cfg->strength = 0.0f;
     if (cfg->strength > 2.0f) cfg->strength = 2.0f;
-    cfg->release_thr = parse_env_float("NR_LAYER_GPU_ASYNC_RELEASE", 24.0f);
+    cfg->release_thr = parse_env_float("NR_LAYER_GPU_ASYNC_RELEASE", 18.0f);
     if (cfg->release_thr < 2.0f) cfg->release_thr = 2.0f;
     if (cfg->release_thr > 255.0f) cfg->release_thr = 255.0f;
-    cfg->hold_thr = parse_env_float("NR_LAYER_GPU_ASYNC_HOLD", 4.0f);
+    cfg->hold_thr = parse_env_float("NR_LAYER_GPU_ASYNC_HOLD", 3.0f);
     if (cfg->hold_thr < 0.0f) cfg->hold_thr = 0.0f;
     if (cfg->hold_thr >= cfg->release_thr) cfg->hold_thr = cfg->release_thr - 1.0f;
-    cfg->smooth_alpha = parse_env_float("NR_LAYER_GPU_ASYNC_SMOOTH", 0.65f);
+    cfg->smooth_alpha = parse_env_float("NR_LAYER_GPU_ASYNC_SMOOTH", 0.80f);
     if (cfg->smooth_alpha < 0.05f) cfg->smooth_alpha = 0.05f;
     if (cfg->smooth_alpha > 1.0f) cfg->smooth_alpha = 1.0f;
+    cfg->copy_queue = parse_env_int("NR_LAYER_GPU_ASYNC_COPY_QUEUE", 1) != 0;
 }
 
 static void set_reason(char *reason, size_t cap, const char *msg)
@@ -288,15 +312,19 @@ static uint32_t find_device_local_type(const VkPhysicalDeviceMemoryProperties *m
     return UINT32_MAX;
 }
 
-static VkResult create_local_buf(struct nr_gpu_async *a, struct nr_local_buf *out,
-                                 VkDeviceSize size, VkBufferUsageFlags usage)
+static VkResult create_local_buf_ex(struct nr_gpu_async *a, struct nr_local_buf *out,
+                                    VkDeviceSize size, VkBufferUsageFlags usage, int concurrent)
 {
     VkDevice dev = a->bridge->device;
+    uint32_t qfams[2] = { a->bridge->family, a->copy_q.family };
     VkBufferCreateInfo bi = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = (concurrent && a->use_copy_queue)
+            ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = (concurrent && a->use_copy_queue) ? 2u : 0u,
+        .pQueueFamilyIndices = (concurrent && a->use_copy_queue) ? qfams : NULL,
     };
     VkResult r = a->CreateBuffer(dev, &bi, NULL, &out->buf);
     if (r != VK_SUCCESS) return r;
@@ -315,6 +343,12 @@ static VkResult create_local_buf(struct nr_gpu_async *a, struct nr_local_buf *ou
     if (r != VK_SUCCESS) return r;
     out->size = size;
     return VK_SUCCESS;
+}
+
+static VkResult create_local_buf(struct nr_gpu_async *a, struct nr_local_buf *out,
+                                 VkDeviceSize size, VkBufferUsageFlags usage)
+{
+    return create_local_buf_ex(a, out, size, usage, 0);
 }
 
 static void destroy_local_buf(struct nr_gpu_async *a, struct nr_local_buf *b)
@@ -404,12 +438,45 @@ static void *async_worker_main(void *arg)
 #endif
 }
 
+static void clear_harvest_slot_ref(struct nr_gpu_async *a, uint32_t slot)
+{
+    for (uint32_t i = 0; i < NR_ASYNC_HARVEST_SLOTS; ++i)
+        if (a->harvest_present_slot[i] == (int)slot) a->harvest_present_slot[i] = -1;
+}
+
 static void wait_slot_fence(struct nr_gpu_async *a, uint32_t slot)
 {
     if (!a->fence_pending[slot]) return;
     VkResult r = a->WaitForFences(a->bridge->device, 1, &a->fences[slot], VK_TRUE, NR_GPU_WAIT_NS);
-    if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST) a->fence_pending[slot] = 0;
+    if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST) {
+        a->fence_pending[slot] = 0;
+        clear_harvest_slot_ref(a, slot);
+    }
     if (r != VK_SUCCESS) a->bridge->error = r;
+}
+
+static void wait_copy_fence(struct nr_gpu_async *a)
+{
+    if (!a->copy_fence_pending) return;
+    VkResult r = a->WaitForFences(a->bridge->device, 1, &a->copy_fence, VK_TRUE, NR_GPU_WAIT_NS);
+    if (r == VK_SUCCESS || r == VK_ERROR_DEVICE_LOST) {
+        a->copy_fence_pending = 0;
+        a->copy_read_slot = -1;
+    }
+    if (r != VK_SUCCESS) a->bridge->error = r;
+}
+
+static VkResult submit_copy_queue(struct nr_gpu_async *a, const VkSubmitInfo *si, VkFence fence)
+{
+    if (a->copy_q.shared && a->copy_q.lock) a->copy_q.lock(a->copy_q.lock_ctx);
+    VkResult r = a->QueueSubmit(a->copy_q.queue, 1, si, fence);
+    if (a->copy_q.shared && a->copy_q.unlock) a->copy_q.unlock(a->copy_q.lock_ctx);
+    return r;
+}
+
+int nr_gpu_async_copy_family(const struct nr_gpu_async *a)
+{
+    return (a && a->use_copy_queue) ? (int)a->copy_q.family : -1;
 }
 
 struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
@@ -417,6 +484,7 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
                                          const char *socket_path,
                                          PFN_vkGetDeviceProcAddr get_device_proc,
                                          PFN_vkGetPhysicalDeviceQueueFamilyProperties queue_props,
+                                         const struct nr_gpu_async_copy_queue *copy_q,
                                          const char *layer_dir,
                                          char *reason, size_t reason_cap)
 {
@@ -436,6 +504,10 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
     if (!qf) { set_reason(reason, reason_cap, "OOM querying queue families"); return NULL; }
     queue_props(bridge->physical, &qcount, qf);
     int has_compute = (qf[bridge->family].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+    int copy_ok = (cfg->copy_queue && copy_q && copy_q->queue
+                   && copy_q->family != bridge->family && copy_q->family < qcount
+                   && (qf[copy_q->family].queueFlags
+                       & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) != 0);
     free(qf);
     if (!has_compute) {
         set_reason(reason, reason_cap, "present queue family lacks VK_QUEUE_COMPUTE_BIT");
@@ -457,6 +529,12 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
                   || bridge->format == VK_FORMAT_B8G8R8A8_SRGB);
     a->frames_since_launch = cfg->cadence - 1u; /* increments to cadence on frame 0 -> immediate launch */
     a->last_launch_ms = -1e9;
+    a->copy_read_slot = -1;
+    for (uint32_t i = 0; i < NR_ASYNC_HARVEST_SLOTS; ++i) a->harvest_present_slot[i] = -1;
+    if (copy_ok) {
+        a->use_copy_queue = 1;
+        a->copy_q = *copy_q;
+    }
 
 #ifdef _WIN32
     InitializeSRWLock(&a->lock);
@@ -506,6 +584,9 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
     LOAD(DestroyFence, DestroyFence);
     LOAD(ResetFences, ResetFences);
     LOAD(WaitForFences, WaitForFences);
+    LOAD(GetFenceStatus, GetFenceStatus);
+    LOAD(CreateSemaphore, CreateSemaphore);
+    LOAD(DestroySemaphore, DestroySemaphore);
     LOAD(QueueSubmit, QueueSubmit);
 #undef LOAD
 
@@ -533,7 +614,7 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
 
     VkDeviceSize px_bytes = (VkDeviceSize)a->width * a->height * 4u;
     VkDeviceSize luma_bytes = (VkDeviceSize)a->lw * a->lh * sizeof(float);
-    VkDeviceSize flow_bytes = (VkDeviceSize)a->fw * a->fh * 2u * sizeof(float);
+    VkDeviceSize flow_bytes = (VkDeviceSize)(a->fw * a->fh + 1u) * 2u * sizeof(float);
     if (luma_bytes < 16u) luma_bytes = 16u;
     if (flow_bytes < 16u) flow_bytes = 16u;
 
@@ -542,8 +623,32 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
                                | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     VkBufferUsageFlags rw_only = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
-    if ((r = create_local_buf(a, &a->cur_buf, px_bytes, rw_xfer)) != VK_SUCCESS
-        || (r = create_local_buf(a, &a->ref_given, px_bytes, rw_only)) != VK_SUCCESS
+    uint32_t cur_count = a->use_copy_queue ? NR_ASYNC_SLOTS : 1u;
+    for (uint32_t i = 0; i < cur_count; ++i) {
+        if ((r = create_local_buf_ex(a, &a->cur_bufs[i], px_bytes, rw_xfer, a->use_copy_queue)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "cur_buf allocation failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+    }
+    if (a->use_copy_queue) {
+        if ((r = create_local_buf_ex(a, &a->ref_in_flight, px_bytes,
+                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "ref_in_flight allocation failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+        for (uint32_t h = 0; h < NR_ASYNC_HARVEST_SLOTS; ++h) {
+            if ((r = create_local_buf_ex(a, &a->harvest_in[h], px_bytes, rw_xfer, 1)) != VK_SUCCESS
+                || (r = create_local_buf_ex(a, &a->harvest_out[h], px_bytes, rw_xfer, 1)) != VK_SUCCESS) {
+                set_reason(reason, reason_cap, "harvest buffer allocation failed");
+                nr_gpu_async_destroy(a);
+                return NULL;
+            }
+        }
+    }
+
+    if ((r = create_local_buf(a, &a->ref_given, px_bytes, rw_only)) != VK_SUCCESS
         || (r = create_local_buf(a, &a->ref_edit, px_bytes, rw_only)) != VK_SUCCESS
         || (r = create_local_buf(a, &a->luma_cur, luma_bytes, rw_only)) != VK_SUCCESS
         || (r = create_local_buf(a, &a->luma_ref, luma_bytes, rw_only)) != VK_SUCCESS
@@ -574,13 +679,15 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
         return NULL;
     }
 
+    uint32_t h_count = a->use_copy_queue ? NR_ASYNC_HARVEST_SLOTS : 1u;
+    uint32_t total_sets = cur_count * h_count;
     VkDescriptorPoolSize pool_size = {
         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        .descriptorCount = NR_ASYNC_BUF_COUNT,
+        .descriptorCount = NR_ASYNC_BUF_COUNT * total_sets,
     };
     VkDescriptorPoolCreateInfo dp_ci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1,
+        .maxSets = total_sets,
         .poolSizeCount = 1,
         .pPoolSizes = &pool_size,
     };
@@ -590,41 +697,44 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
         return NULL;
     }
 
-    VkDescriptorSetAllocateInfo ds_ai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = a->ds_pool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &a->ds_layout,
-    };
-    if ((r = a->AllocateDescriptorSets(dev, &ds_ai, &a->ds)) != VK_SUCCESS) {
-        set_reason(reason, reason_cap, "AllocateDescriptorSets failed");
-        nr_gpu_async_destroy(a);
-        return NULL;
+    for (uint32_t s = 0; s < cur_count; ++s) {
+        for (uint32_t h = 0; h < h_count; ++h) {
+            VkDescriptorSetAllocateInfo ds_ai = {
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = a->ds_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &a->ds_layout,
+            };
+            if ((r = a->AllocateDescriptorSets(dev, &ds_ai, &a->ds_grid[s][h])) != VK_SUCCESS) {
+                set_reason(reason, reason_cap, "AllocateDescriptorSets failed");
+                nr_gpu_async_destroy(a);
+                return NULL;
+            }
+            VkDescriptorBufferInfo dbis[NR_ASYNC_BUF_COUNT] = {
+                { a->cur_bufs[s].buf, 0, a->cur_bufs[s].size },
+                { a->use_copy_queue ? a->harvest_in[h].buf  : bridge->input,  0, bridge->bytes },
+                { a->use_copy_queue ? a->harvest_out[h].buf : bridge->output, 0, bridge->bytes },
+                { a->ref_given.buf,   0, a->ref_given.size },
+                { a->ref_edit.buf,    0, a->ref_edit.size },
+                { a->luma_cur.buf,    0, a->luma_cur.size },
+                { a->luma_ref.buf,    0, a->luma_ref.size },
+                { a->flow_raw.buf,    0, a->flow_raw.size },
+                { a->flow_smooth.buf, 0, a->flow_smooth.size },
+                { a->out_buf.buf,     0, a->out_buf.size },
+            };
+            VkWriteDescriptorSet writes[NR_ASYNC_BUF_COUNT];
+            for (uint32_t i = 0; i < NR_ASYNC_BUF_COUNT; ++i) {
+                memset(&writes[i], 0, sizeof writes[i]);
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = a->ds_grid[s][h];
+                writes[i].dstBinding = i;
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo = &dbis[i];
+            }
+            a->UpdateDescriptorSets(dev, NR_ASYNC_BUF_COUNT, writes, 0, NULL);
+        }
     }
-
-    VkDescriptorBufferInfo dbis[NR_ASYNC_BUF_COUNT] = {
-        { a->cur_buf.buf,     0, a->cur_buf.size },
-        { bridge->input,      0, bridge->bytes },
-        { bridge->output,     0, bridge->bytes },
-        { a->ref_given.buf,   0, a->ref_given.size },
-        { a->ref_edit.buf,    0, a->ref_edit.size },
-        { a->luma_cur.buf,    0, a->luma_cur.size },
-        { a->luma_ref.buf,    0, a->luma_ref.size },
-        { a->flow_raw.buf,    0, a->flow_raw.size },
-        { a->flow_smooth.buf, 0, a->flow_smooth.size },
-        { a->out_buf.buf,     0, a->out_buf.size },
-    };
-    VkWriteDescriptorSet writes[NR_ASYNC_BUF_COUNT];
-    for (uint32_t i = 0; i < NR_ASYNC_BUF_COUNT; ++i) {
-        memset(&writes[i], 0, sizeof writes[i]);
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = a->ds;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].pBufferInfo = &dbis[i];
-    }
-    a->UpdateDescriptorSets(dev, NR_ASYNC_BUF_COUNT, writes, 0, NULL);
 
     VkPushConstantRange pcr = {
         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
@@ -699,6 +809,49 @@ struct nr_gpu_async *nr_gpu_async_create(struct nr_gpu_bridge *bridge,
         }
     }
 
+    if (a->use_copy_queue) {
+        VkCommandPoolCreateInfo cp_copy = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = a->copy_q.family,
+        };
+        if ((r = a->CreateCommandPool(dev, &cp_copy, NULL, &a->copy_pool)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "CreateCommandPool(copy) failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+        VkCommandBufferAllocateInfo cb_copy = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = a->copy_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        if ((r = a->AllocateCommandBuffers(dev, &cb_copy, &a->copy_cmd)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "AllocateCommandBuffers(copy) failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+        if (bridge->set_loader_data
+            && (r = bridge->set_loader_data(dev, a->copy_cmd)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "set_loader_data(copy_cmd) failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+        if ((r = a->CreateFence(dev, &fci, NULL, &a->copy_fence)) != VK_SUCCESS) {
+            set_reason(reason, reason_cap, "CreateFence(copy) failed");
+            nr_gpu_async_destroy(a);
+            return NULL;
+        }
+        VkSemaphoreCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        for (uint32_t h = 0; h < NR_ASYNC_HARVEST_SLOTS; ++h) {
+            if ((r = a->CreateSemaphore(dev, &sci, NULL, &a->harvest_sems[h])) != VK_SUCCESS) {
+                set_reason(reason, reason_cap, "CreateSemaphore(harvest) failed");
+                nr_gpu_async_destroy(a);
+                return NULL;
+            }
+        }
+    }
+
 #ifdef _WIN32
     a->worker = CreateThread(NULL, 0, async_worker_main, a, 0, NULL);
     if (!a->worker) {
@@ -724,11 +877,11 @@ void nr_gpu_async_log_summary(const struct nr_gpu_async *a)
     double mean_net = a->harvests ? (double)a->total_net_us / (1000.0 * (double)a->harvests) : 0.0;
     fprintf(stderr,
             "[nr_layer] gpu-async summary: %ux%u flow=%d cadence=%u interval=%.0fms presents=%llu applied=%llu "
-            "launches=%llu harvests=%llu avg_submit=%.2f ms avg_net=%.2f ms\n",
+            "launches=%llu harvests=%llu avg_submit=%.2f ms avg_net=%.2f ms copy_q=%d\n",
             a->width, a->height, a->cfg.flow, a->cfg.cadence, (double)a->cfg.interval_ms,
             (unsigned long long)a->presents, (unsigned long long)a->applied_frames,
             (unsigned long long)a->launches, (unsigned long long)a->harvests,
-            mean_submit, mean_net);
+            mean_submit, mean_net, a->use_copy_queue ? (int)a->copy_q.family : -1);
 }
 
 void nr_gpu_async_destroy(struct nr_gpu_async *a)
@@ -750,8 +903,14 @@ void nr_gpu_async_destroy(struct nr_gpu_async *a)
     }
     VkDevice dev = a->bridge ? a->bridge->device : VK_NULL_HANDLE;
     if (dev) {
+        wait_copy_fence(a);
         for (uint32_t i = 0; i < NR_ASYNC_SLOTS; ++i)
             wait_slot_fence(a, i);
+        for (uint32_t h = 0; h < NR_ASYNC_HARVEST_SLOTS; ++h)
+            if (a->harvest_sems[h] && a->DestroySemaphore)
+                a->DestroySemaphore(dev, a->harvest_sems[h], NULL);
+        if (a->copy_fence && a->DestroyFence) a->DestroyFence(dev, a->copy_fence, NULL);
+        if (a->copy_pool && a->DestroyCommandPool) a->DestroyCommandPool(dev, a->copy_pool, NULL);
         for (uint32_t i = 0; i < NR_ASYNC_SLOTS; ++i)
             if (a->fences[i] && a->DestroyFence) a->DestroyFence(dev, a->fences[i], NULL);
         if (a->pool && a->DestroyCommandPool) a->DestroyCommandPool(dev, a->pool, NULL);
@@ -767,7 +926,13 @@ void nr_gpu_async_destroy(struct nr_gpu_async *a)
         destroy_local_buf(a, &a->luma_cur);
         destroy_local_buf(a, &a->ref_edit);
         destroy_local_buf(a, &a->ref_given);
-        destroy_local_buf(a, &a->cur_buf);
+        for (uint32_t h = 0; h < NR_ASYNC_HARVEST_SLOTS; ++h) {
+            destroy_local_buf(a, &a->harvest_out[h]);
+            destroy_local_buf(a, &a->harvest_in[h]);
+        }
+        destroy_local_buf(a, &a->ref_in_flight);
+        for (uint32_t i = 0; i < NR_ASYNC_SLOTS; ++i)
+            destroy_local_buf(a, &a->cur_bufs[i]);
     }
 #ifndef _WIN32
     pthread_cond_destroy(&a->cond);
@@ -794,6 +959,162 @@ static void rec_dispatch(struct nr_gpu_async *a, VkCommandBuffer cb,
     pc->mode = mode;
     a->CmdPushConstants(cb, a->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *pc, pc);
     a->CmdDispatch(cb, (w + 7u) >> 3u, (h + 7u) >> 3u, 1u);
+}
+
+static void rec_dispatch_global(struct nr_gpu_async *a, VkCommandBuffer cb,
+                                struct nr_async_push *pc)
+{
+    pc->mode = NR_MODE_GLOBAL_FLOW;
+    a->CmdPushConstants(cb, a->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof *pc, pc);
+    a->CmdDispatch(cb, 1u, 1u, 1u);
+}
+
+/* Poll present-queue fences (non-blocking) to find the newest already-completed cur_buf slot
+ * other than `exclude_slot`. Returns -1 if none is completed yet. */
+static int find_completed_cur_slot(struct nr_gpu_async *a, uint32_t exclude_slot)
+{
+    VkDevice dev = a->bridge->device;
+    int best = -1;
+    uint64_t best_seq = 0;
+    for (uint32_t j = 0; j < NR_ASYNC_SLOTS; ++j) {
+        if (j == exclude_slot || a->slot_seq[j] == 0) continue;
+        if (a->fence_pending[j]) {
+            VkResult st = a->GetFenceStatus(dev, a->fences[j]);
+            if (st != VK_SUCCESS) continue;
+            a->fence_pending[j] = 0;
+            clear_harvest_slot_ref(a, j);
+        }
+        if (a->slot_seq[j] > best_seq) {
+            best_seq = a->slot_seq[j];
+            best = (int)j;
+        }
+    }
+    return best;
+}
+
+/* Execute harvest and/or completed-frame launch on the non-graphics copy queue (bcs/ccs).
+ * Returns 1 on success, 0 on recoverable error, -1 on DEVICE_LOST. */
+static int run_copy_queue_step(struct nr_gpu_async *a, int harvest, int do_launch,
+                               int src_slot, uint32_t h_idx, int wait_before_present)
+{
+    struct nr_gpu_bridge *b = a->bridge;
+    VkDevice dev = b->device;
+
+    wait_copy_fence(a);
+    if (b->error != VK_SUCCESS)
+        return (b->error == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+
+    if (harvest && a->harvest_present_slot[h_idx] >= 0) {
+        wait_slot_fence(a, (uint32_t)a->harvest_present_slot[h_idx]);
+        if (b->error != VK_SUCCESS)
+            return (b->error == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+    }
+
+    VkCommandBuffer ccb = a->copy_cmd;
+    VkResult r = a->ResetCommandBuffer(ccb, 0);
+    if (r == VK_SUCCESS) r = a->ResetFences(dev, 1, &a->copy_fence);
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (r == VK_SUCCESS) r = a->BeginCommandBuffer(ccb, &bi);
+    if (r != VK_SUCCESS) { b->error = r; return (r == VK_ERROR_DEVICE_LOST) ? -1 : 0; }
+
+    uint32_t cf = a->copy_q.family;
+    VkBufferCopy bc = { .srcOffset = 0, .dstOffset = 0, .size = b->bytes };
+
+    /* 1. Harvest: acquire daemon output and snapshot into local harvest_in/out[h_idx]. */
+    if (harvest) {
+        VkBufferMemoryBarrier acq[2];
+        uint32_t acq_n = 0;
+        acq[acq_n++] = nr_gpu_bridge_buffer_barrier(b->output, b->bytes,
+            VK_QUEUE_FAMILY_EXTERNAL, cf, 0, VK_ACCESS_TRANSFER_READ_BIT);
+        if (do_launch) {
+            acq[acq_n++] = nr_gpu_bridge_buffer_barrier(b->input, b->bytes,
+                VK_QUEUE_FAMILY_EXTERNAL, cf, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        a->CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, acq_n, acq, 0, NULL);
+
+        a->CmdCopyBuffer(ccb, b->output, a->harvest_out[h_idx].buf, 1, &bc);
+        a->CmdCopyBuffer(ccb, a->ref_in_flight.buf, a->harvest_in[h_idx].buf, 1, &bc);
+
+        if (do_launch) {
+            VkBufferMemoryBarrier rif_b = nr_gpu_bridge_buffer_barrier(
+                a->ref_in_flight.buf, a->ref_in_flight.size,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            a->CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &rif_b, 0, NULL);
+        }
+    } else if (do_launch && b->input_external) {
+        VkBufferMemoryBarrier acq_in = nr_gpu_bridge_buffer_barrier(b->input, b->bytes,
+            VK_QUEUE_FAMILY_EXTERNAL, cf, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        a->CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &acq_in, 0, NULL);
+    }
+
+    /* 2. Launch: copy already-completed cur_bufs[src_slot] -> bridge->input + ref_in_flight. */
+    if (do_launch) {
+        a->CmdCopyBuffer(ccb, a->cur_bufs[src_slot].buf, b->input, 1, &bc);
+        a->CmdCopyBuffer(ccb, a->cur_bufs[src_slot].buf, a->ref_in_flight.buf, 1, &bc);
+
+        VkBufferMemoryBarrier rel[2];
+        uint32_t rel_n = 0;
+        rel[rel_n++] = nr_gpu_bridge_buffer_barrier(b->input, b->bytes,
+            cf, VK_QUEUE_FAMILY_EXTERNAL, VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+        if (harvest) {
+            rel[rel_n++] = nr_gpu_bridge_buffer_barrier(b->output, b->bytes,
+                cf, VK_QUEUE_FAMILY_EXTERNAL, VK_ACCESS_TRANSFER_READ_BIT, 0);
+        } else if (!b->output_external) {
+            rel[rel_n++] = nr_gpu_bridge_buffer_barrier(b->output, b->bytes,
+                cf, VK_QUEUE_FAMILY_EXTERNAL, 0, 0);
+        }
+        a->CmdPipelineBarrier(ccb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, rel_n, rel, 0, NULL);
+    }
+
+    r = a->EndCommandBuffer(ccb);
+    if (r != VK_SUCCESS) { b->error = r; return (r == VK_ERROR_DEVICE_LOST) ? -1 : 0; }
+
+    VkSemaphore w_sem = VK_NULL_HANDLE;
+    VkPipelineStageFlags w_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    uint32_t w_cnt = 0;
+    if (harvest && !b->fenced) {
+        w_sem = b->done;
+        w_cnt = 1;
+    }
+
+    VkSemaphore s_sems[2];
+    uint32_t s_cnt = 0;
+    if (harvest) s_sems[s_cnt++] = a->harvest_sems[h_idx];
+    if (do_launch && !b->fenced) s_sems[s_cnt++] = b->ready;
+
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .waitSemaphoreCount = w_cnt,
+        .pWaitSemaphores = w_cnt ? &w_sem : NULL,
+        .pWaitDstStageMask = w_cnt ? &w_stage : NULL,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &ccb,
+        .signalSemaphoreCount = s_cnt,
+        .pSignalSemaphores = s_cnt ? s_sems : NULL,
+    };
+    r = submit_copy_queue(a, &si, a->copy_fence);
+    if (r != VK_SUCCESS) {
+        b->error = r;
+        return (r == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+    }
+
+    a->copy_fence_pending = 1;
+    a->copy_read_slot = do_launch ? src_slot : -1;
+
+    if (wait_before_present || (do_launch && b->fenced)) {
+        wait_copy_fence(a);
+        if (b->error != VK_SUCCESS)
+            return (b->error == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+    }
+    return 1;
 }
 
 int nr_gpu_async_present(struct nr_gpu_async *a,
@@ -845,9 +1166,9 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
     a->frames_since_launch++;
     int interval_ok = (a->cfg.interval_ms <= 0.0f)
                    || ((t_start - a->last_launch_ms) >= (double)a->cfg.interval_ms);
-    int can_launch = (state == NR_ASYNC_IDLE || harvest)
-                  && (a->frames_since_launch >= a->cfg.cadence)
-                  && interval_ok;
+    int want_launch = (state == NR_ASYNC_IDLE || harvest)
+                   && (a->frames_since_launch >= a->cfg.cadence)
+                   && interval_ok;
 
     /* Pick next command buffer slot in ring and ensure its previous submit finished. */
     uint32_t slot = a->slot_next;
@@ -855,6 +1176,57 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
     wait_slot_fence(a, slot);
     if (b->error != VK_SUCCESS)
         return (b->error == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+    if (a->use_copy_queue && a->copy_fence_pending && a->copy_read_slot == (int)slot) {
+        wait_copy_fence(a);
+        if (b->error != VK_SUCCESS)
+            return (b->error == VK_ERROR_DEVICE_LOST) ? -1 : 0;
+    }
+
+    uint32_t h_idx = 0;
+    int do_launch = want_launch;
+    int copy_launched = 0;
+
+    if (a->use_copy_queue) {
+        int best = -1;
+        int wait_copy = 0;
+        if (want_launch) {
+            best = find_completed_cur_slot(a, slot);
+            if (best < 0 && a->slot_seq[slot] > 0) {
+                /* All other slots are still in flight on rcs, but `slot` just retired above. */
+                best = (int)slot;
+                wait_copy = 1;
+            }
+        }
+        do_launch = (want_launch && best >= 0);
+        if (harvest) {
+            h_idx = a->harvest_next;
+            a->harvest_next = (a->harvest_next + 1u) % NR_ASYNC_HARVEST_SLOTS;
+        }
+        if (harvest || do_launch) {
+            int cr = run_copy_queue_step(a, harvest, do_launch, best, h_idx, wait_copy);
+            if (cr <= 0) return cr;
+            copy_launched = do_launch;
+            if (do_launch) {
+                b->input_external = 1;
+                b->output_external = 1;
+                b->captured = 1;
+                lock_state(a);
+                nr_gpu_bridge_packet(b, NR_GPU_FRAME, &a->pending_pkt);
+                a->state = NR_ASYNC_RUNNING;
+                signal_worker(a);
+                unlock_state(a);
+                a->launches++;
+                a->frames_since_launch = 0;
+                a->last_launch_ms = t_start;
+            } else if (harvest) {
+                /* b->output was acquired on copy_family; b->input stays external until next launch. */
+                b->output_external = 0;
+                lock_state(a);
+                a->state = NR_ASYNC_IDLE;
+                unlock_state(a);
+            }
+        }
+    }
 
     VkCommandBuffer cb = a->cmds[slot];
     VkFence fence = a->fences[slot];
@@ -896,19 +1268,23 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
         .smooth_alpha = a->cfg.smooth_alpha,
     };
 
+    uint32_t cur_idx = a->use_copy_queue ? slot : 0u;
+    VkDescriptorSet ds = a->ds_grid[cur_idx][a->use_copy_queue ? h_idx : 0u];
     a->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, a->pipeline);
     a->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, a->pipe_layout,
-                             0, 1, &a->ds, 0, NULL);
+                             0, 1, &ds, 0, NULL);
 
     /* 1. Harvest completed daemon result into local ref_given + ref_edit (+ luma_ref). */
     if (harvest) {
-        VkBufferMemoryBarrier acq[2];
-        acq[0] = nr_gpu_bridge_buffer_barrier(b->input, b->bytes,
-            VK_QUEUE_FAMILY_EXTERNAL, b->family, 0, VK_ACCESS_SHADER_READ_BIT);
-        acq[1] = nr_gpu_bridge_buffer_barrier(b->output, b->bytes,
-            VK_QUEUE_FAMILY_EXTERNAL, b->family, 0, VK_ACCESS_SHADER_READ_BIT);
-        a->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 2, acq, 0, NULL);
+        if (!a->use_copy_queue) {
+            VkBufferMemoryBarrier acq[2];
+            acq[0] = nr_gpu_bridge_buffer_barrier(b->input, b->bytes,
+                VK_QUEUE_FAMILY_EXTERNAL, b->family, 0, VK_ACCESS_SHADER_READ_BIT);
+            acq[1] = nr_gpu_bridge_buffer_barrier(b->output, b->bytes,
+                VK_QUEUE_FAMILY_EXTERNAL, b->family, 0, VK_ACCESS_SHADER_READ_BIT);
+            a->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 2, acq, 0, NULL);
+        }
 
         rec_dispatch(a, cb, &pc, NR_MODE_CAPTURE, a->width, a->height);
         rec_compute_barrier(a, cb,
@@ -927,8 +1303,9 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
 
     int will_have_ref = a->have_ref || harvest;
 
-    /* 2. Copy current swapchain image -> local cur_buf (always, when launching or applying). */
-    int need_cur = can_launch || will_have_ref;
+    /* 2. Copy current swapchain image -> local cur_bufs[cur_idx].
+     * Always capture in copy_queue mode so completed slots stay fresh for bcs launches. */
+    int need_cur = a->use_copy_queue || do_launch || will_have_ref;
     if (need_cur) {
         VkImageMemoryBarrier img_in = nr_gpu_bridge_image_barrier(
             image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -941,19 +1318,19 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
             .imageExtent = { a->width, a->height, 1 },
         };
         a->CmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                a->cur_buf.buf, 1, &region);
+                                a->cur_bufs[cur_idx].buf, 1, &region);
 
         VkBufferMemoryBarrier cur_rdy = nr_gpu_bridge_buffer_barrier(
-            a->cur_buf.buf, a->cur_buf.size, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            a->cur_bufs[cur_idx].buf, a->cur_bufs[cur_idx].size,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
         a->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 0, NULL, 1, &cur_rdy, 0, NULL);
     }
 
-    /* 3. Launch next background daemon job: copy cur_buf -> bridge->input and hand off ownership. */
-    if (can_launch) {
-        /* If bridge->input is still marked external (e.g. after error), acquire before overwrite. */
+    /* 3. Single-queue fallback launch: copy cur_bufs[0] -> bridge->input on present queue. */
+    if (!a->use_copy_queue && do_launch) {
         int cur_in_ext = harvest ? 0 : b->input_external;
         int cur_out_ext = harvest ? 0 : b->output_external;
         if (cur_in_ext) {
@@ -963,7 +1340,7 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &acq_in, 0, NULL);
         }
         VkBufferCopy bc = { .srcOffset = 0, .dstOffset = 0, .size = b->bytes };
-        a->CmdCopyBuffer(cb, a->cur_buf.buf, b->input, 1, &bc);
+        a->CmdCopyBuffer(cb, a->cur_bufs[0].buf, b->input, 1, &bc);
 
         VkBufferMemoryBarrier rel[2];
         uint32_t rel_n = 0;
@@ -977,10 +1354,15 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, rel_n, rel, 0, NULL);
     }
 
-    /* 4. Apply cached NR residual to current frame (with optional coarse block-matching flow). */
+    /* 4. Apply cached NR residual to current frame (global camera pan + local block flow). */
     if (will_have_ref) {
         if (a->cfg.flow) {
             rec_dispatch(a, cb, &pc, NR_MODE_DOWNSAMPLE_CUR, a->lw, a->lh);
+            rec_compute_barrier(a, cb,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+
+            rec_dispatch_global(a, cb, &pc);
             rec_compute_barrier(a, cb,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1031,8 +1413,9 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
     r = a->EndCommandBuffer(cb);
     if (r != VK_SUCCESS) { b->error = r; return (r == VK_ERROR_DEVICE_LOST) ? -1 : 0; }
 
-    /* Build wait/signal semaphore arrays. */
-    uint32_t total_waits = wait_count + ((harvest && !b->fenced) ? 1u : 0u);
+    /* Build wait/signal semaphore arrays for present queue. */
+    int extra_wait = a->use_copy_queue ? harvest : (harvest && !b->fenced);
+    uint32_t total_waits = wait_count + (extra_wait ? 1u : 0u);
     VkSemaphore stack_waits[8];
     VkPipelineStageFlags stack_stages[8];
     VkSemaphore *w_sems = stack_waits;
@@ -1046,15 +1429,15 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
         w_sems[i] = waits[i];
         w_stages[i] = VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
-    if (harvest && !b->fenced) {
-        w_sems[wait_count] = b->done;
+    if (extra_wait) {
+        w_sems[wait_count] = a->use_copy_queue ? a->harvest_sems[h_idx] : b->done;
         w_stages[wait_count] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
 
     VkSemaphore s_sems[2];
     uint32_t s_count = 0;
     if (signal) s_sems[s_count++] = signal;
-    if (can_launch && !b->fenced) s_sems[s_count++] = b->ready;
+    if (!a->use_copy_queue && do_launch && !b->fenced) s_sems[s_count++] = b->ready;
 
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1075,6 +1458,10 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
 
     a->fence_pending[slot] = 1;
     a->submitted_any = 1;
+    if (a->use_copy_queue) {
+        a->slot_seq[slot] = ++a->seq_counter;
+        if (harvest) a->harvest_present_slot[h_idx] = (int)slot;
+    }
     b->bound_queue = queue;
     if (waits_consumed_out) *waits_consumed_out = 1;
 
@@ -1084,22 +1471,21 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
         a->total_net_us += net_us;
         if (out_net_us) *out_net_us = net_us;
     }
-    if (can_launch) {
-        b->input_external = 1;
-        b->output_external = 1;
-        b->captured = 1;
-        /* Legacy fenced protocol 2 needs GPU copy finished before RPC FRAME is sent. */
-        if (b->fenced) wait_slot_fence(a, slot);
-        lock_state(a);
-        nr_gpu_bridge_packet(b, NR_GPU_FRAME, &a->pending_pkt);
-        a->state = NR_ASYNC_RUNNING;
-        signal_worker(a);
-        unlock_state(a);
-        a->launches++;
-        a->frames_since_launch = 0;
-        a->last_launch_ms = t_start;
-    } else {
-        if (harvest) {
+    if (!a->use_copy_queue) {
+        if (do_launch) {
+            b->input_external = 1;
+            b->output_external = 1;
+            b->captured = 1;
+            if (b->fenced) wait_slot_fence(a, slot);
+            lock_state(a);
+            nr_gpu_bridge_packet(b, NR_GPU_FRAME, &a->pending_pkt);
+            a->state = NR_ASYNC_RUNNING;
+            signal_worker(a);
+            unlock_state(a);
+            a->launches++;
+            a->frames_since_launch = 0;
+            a->last_launch_ms = t_start;
+        } else if (harvest) {
             b->input_external = 0;
             b->output_external = 0;
             lock_state(a);
@@ -1107,6 +1493,7 @@ int nr_gpu_async_present(struct nr_gpu_async *a,
             unlock_state(a);
         }
     }
+    (void)copy_launched;
 
     if (!signal) {
         wait_slot_fence(a, slot);

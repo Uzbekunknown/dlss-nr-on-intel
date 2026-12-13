@@ -57,7 +57,32 @@ Measured via `tests/layer/test_gpu_async.py` (headless swapchain with realistic 
     1. `force_vk_vendor=-1` (`0xffffffff`) on Cyberpunk 2077 (and Witcher 3, RDR2, Spider-Man, Silent Hill 2, etc.) -> accept `VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA` / `VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS` alongside `0x8086`.
     2. `anv_fake_image_compression_control_xe2_plus=false` for `engine_name_match="vkd3d|DXVK"` made compressed `mt[0]` usable in the game (`bits=0x7`) while non-vkd3d `nr_daemon` rejected `mt[0]` (`bits=0x6`, `VK_ERROR_INVALID_EXTERNAL_HANDLE`) -> prefer uncompressed `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (`mt[1]`, heap `>= 512 MiB`) on Linux export.
   - With both fixes: **9,116 / 9,116 presents** in `mode=async, transport=gpu` (`0` fallbacks, `0` errors), layer **`request p50 = 0.057 ms`** (`p95 = 0.110 ms`) vs **`24.7–42.1 ms`** in sync host sessions (markedly smoother frame pacing).
-  - Under 100% 1080p iGPU saturation in-world, daemon cycle was **`129 ms` p50** (`prep = 65.0 ms` waiting on Cyberpunk's deep 2–3-frame `rcs` render queue + `net = 61.0 ms` sharing Xe2 cores/LPDDR5X + `compose = 1.15 ms`, ~7.8 NR updates/s), causing noticeable NR lag on fast first-person camera turns (next target: launch daemon from most recently completed `cur_buf` slot to eliminate the 65 ms `rcs` wait and widen optical-flow / global camera-pan search beyond `±32 px`).
+  - Under 100% 1080p iGPU saturation in-world, daemon cycle was **`129 ms` p50** (`prep = 65.0 ms` waiting on Cyberpunk's deep 2–3-frame `rcs` render queue + `net = 61.0 ms` sharing Xe2 cores/LPDDR5X + `compose = 1.15 ms`, ~7.8 NR updates/s), causing noticeable NR lag on fast first-person camera turns.
+
+### Lag-Reduction Pass: Completed-Frame Copy-Queue (`bcs`) Launch + Global Camera-Pan Flow
+
+1. **Non-graphics copy-queue (`bcs`/`ccs`) completed-frame launch** (`nr_layer_async.{h,c}`, `nr_layer.c`, `NR_LAYER_GPU_ASYNC_COPY_QUEUE=1` default):
+   - Expanded `cur_bufs` ring to 5 `CONCURRENT` slots + double-buffered `harvest_in/out` slots.
+   - Harvests completed daemon outputs and launches new daemon jobs from the most recently retired `cur_buf` slot on a non-graphics transfer queue (`bcs` family 2 preferred; falls back to `ccs` family 1, or single-queue path when unavailable / disabled via `NR_LAYER_GPU_ASYNC_COPY_QUEUE=0`).
+   - When the game itself claims the sole `bcs` queue (as VKD3D-Proton / Cyberpunk 2077 does), `nr_CreateDevice` shares `(cand, 0)` safely via a per-queue mutex wrapped around `vkQueueSubmit`, `vkQueueSubmit2{,KHR}`, `vkQueueBindSparse`, and `vkQueueWaitIdle` (`copy_q=2(shared)`).
+   - Verified with **0 issues** under Khronos Validation + Synchronization Validation in both private and VKD3D-like shared modes (`tests/layer/test_gpu_async.py` 10/10 pass).
+2. **Global camera-pan estimation + wider local optical flow + tighter release** (`src/engine/shaders/layer_async.comp`):
+   - Added `MODE_GLOBAL_FLOW` (1 workgroup, 64 threads, interior 16×10 grid avoiding perimeter HUD) estimating global camera pan up to **`±144×±80 px`**.
+   - `MODE_FLOW` seeds local `±32 px` search around the global pan vector (total reach **`±176×±112 px`**) while still probing `(0,0)` for static HUD/foreground; `MODE_APPLY` adds `0.55 * max3(|c_own - ref_g|)` and tighter defaults (`release_thr=18.0`, `hold_thr=3.0`, `smooth_alpha=0.80`) for clean release on disoccluded/fast-changing edges.
+   - **Quantitative 96×24 px fast camera-pan + static HUD test** (`1280×720`, Preset B `rs=0.4`, no new daemon launch after pan):
+     - Overlap scene region: `flow=0` **`34.48 dB`**, `edit_corr=+0.102` vs new `flow=1` **`45.11 dB` (`+10.6 dB`)**, **`edit_corr=+0.956`** (`99.4%` of NR residual preserved).
+     - Static HUD box during 96 px pan: **`44.84 dB`**, **`edit_corr=+0.986`** (locked crisp, no warping smear).
+     - Newly disoccluded 96 px edge: **`0.09 / 255`** mean diff from raw (clean release, zero ghosting).
+3. **Intel Xe2 (Lunar Lake Arc 140V) GuC `rcs ↔ ccs` scheduling characterization** (`1920×1080`, 100%-GPU saturated synthetic 60 FPS load, 210 presents, Preset B):
+   - Intel `xe` DRM configures `timeslice_duration_us = 1000` (1 ms) for same-engine preemption (`rcs ↔ rcs`), while cross-engine `rcs ↔ ccs` transitions wait ~60 ms for `rcs` pipeline drain.
+
+| Mode (`1920×1080`, 100% GPU load, 210 presents) | Game FPS | NR Harvests | NR Rate | `avg_submit` | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `XMX_OPENCL=1`, `ccs`, `rs=0.4`, `copy_q=2` | **60.6** | 20 | 5.8 NR/s | 0.02 ms | `net` preempted mid-pass (`84.3 ms`) |
+| **`XMX_OPENCL=1`, `ccs`, `rs=0.3`, `copy_q=2`** | **57.6** | **38 (+90%)** | **10.4 NR/s** | 0.03 ms | `net` fits in 1 GuC quantum (`11.8 ms`) |
+| Vulkan `rcs`, `rs=0.4`, `copy_q=-1` (old) | 48.2 | 42 | 9.6 NR/s | 0.03 ms | `prep = 29.6 ms` waiting behind `rcs` |
+| **Vulkan `rcs`, `rs=0.4`, `copy_q=2` (new)** | 42.7 | **57 (+36%)** | **11.6 NR/s** | 0.03 ms | **`prep = 3.8 ms` (`7.8x` lower)** |
+| **Vulkan `rcs`, `rs=0.3`, `copy_q=2` (new)** | 41.0 | **85 (+102%)** | **16.6 NR/s** | 0.03 ms | Every 2.5 game frames |
 
 ---
 
