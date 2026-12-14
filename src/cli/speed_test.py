@@ -392,6 +392,7 @@ def run_pipe(root, args, result):
             time.sleep(0.2)
         result["daemon_ready_s"] = round(time.perf_counter() - started, 1)
         text = tail(log, 1 << 16)
+        result["backend"] = "opencl" if "OpenCL Xe2 backend active" in text else "vulkan"
         ready = re.search(r"model ready in ([0-9.]+)s on (.+)", text)
         if ready:
             result["model_ready_s"], result["device"] = float(ready.group(1)), ready.group(2).strip()

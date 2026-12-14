@@ -2400,7 +2400,7 @@ class WizardFixture(unittest.TestCase):
         case = {"width": 640, "height": 360, "render_scale": 0.4, "network": [320, 320],
                 "network_ms": 23, "network_fps": 43.5, "round_trip_ms": 26.9,
                 "round_trip_min_ms": 25.0, "round_trip_max_ms": 29.0, "round_trip_fps": 37.2}
-        asked, paths = [], []
+        asked, paths, choices = [], [], []
 
         def run(command, timeout=10, env=None, emit=None, cwd=None):
             command = [str(part) for part in command]
@@ -2408,6 +2408,9 @@ class WizardFixture(unittest.TestCase):
             self.assertEqual(command[command.index("--root") + 1], str(self.root))
             asked.append(command[command.index("--preset") + 1])
             paths.append(command[command.index("--path") + 1])
+            choices.append((env["XMX_OPENCL"], env["XMX_PREFER_TILED"], env["NR_DAEMON_NATIVE"]))
+            self.assertNotIn("VK_INSTANCE_LAYERS", env)
+            self.assertNotIn("NR_LAYER_SPAWN", env)
             target = Path(command[command.index("--json") + 1])
             target.write_text(json.dumps({"ok": True, "error": None, "device": "Fixture GPU", "model_ready_s": 1.0,
                                           "preset": asked[-1], "blocks": 71 if asked[-1] == "A" else 31,
@@ -2450,7 +2453,14 @@ class WizardFixture(unittest.TestCase):
             paths.clear()
             with patch.object(core, "_run", side_effect=run), \
                     patch.object(core, "_system_metadata", return_value={}):
-                self.assertTrue(core.speed_test(replace(self.profile, gpu_image_path=gpu), preset="A")["ok"])
+                profile = replace(self.profile, gpu_image_path=gpu, opencl_xe2=True, prefer_tiled=True)
+                with patch.dict(os.environ, NR_DAEMON_NATIVE="0", XMX_OPENCL="fast"):
+                    result = core.speed_test(profile, preset="A")
+                self.assertTrue(result["ok"])
+                self.assertEqual(choices[-1], ("1", "1", "0"))
+                self.assertTrue(result["speed_test"]["opencl_requested"])
+                if gpu:
+                    self.assertEqual(result["speed_test"]["networks"][0]["backend"], "vulkan")
             self.assertEqual(paths, [path])
 
     def test_the_speed_test_reads_the_network_off_the_daemons_line(self):

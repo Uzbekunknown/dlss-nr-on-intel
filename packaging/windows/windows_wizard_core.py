@@ -3142,6 +3142,11 @@ def speed_test(profile, emit=None, preset=None):
         return {"ok": False, "error": "NR's daemon still runs for a game that is closing; try again in a moment"}
     run = profile.root / "work/windows-wizard/speed-test-run.json"
     runs, cases = [], []
+    # Benchmark the profile's kernel choices without enabling any game layers or proxies.
+    choices = layer_environment(profile)
+    env = _clean_environment()
+    for key in ("XMX_OPENCL", "XMX_PREFER_TILED", "NR_DAEMON_NATIVE"):
+        env[key] = choices[key]
     for name in wanted:
         if emit:
             emit(f"Measuring NR's network {name} on this GPU, without a game\n")
@@ -3150,7 +3155,7 @@ def speed_test(profile, emit=None, preset=None):
         # (layer_environment), over the daemon's pipe where it is off.
         got = _run(_python_tool(profile.python, script, "--root", profile.root, "--json", run,
                                 "--preset", name, "--path", "gpu" if profile.gpu_image_path else "pipe"),
-                   timeout=900, emit=emit, cwd=profile.root)
+                   timeout=900, emit=emit, cwd=profile.root, env=env)
         try:
             measured = _read_json(run, limit=256 * 1024)
         except (OSError, ValueError):
@@ -3160,6 +3165,9 @@ def speed_test(profile, emit=None, preset=None):
                                             else got["output"].strip()[-300:] or f"exit code {got['returncode']}")
             return {"ok": False, "error": f"The speed test of network {name} did not finish: " + why,
                     "speed_test": measured or None}
+        # A driver can fall back to Vulkan even when OpenCL was requested.
+        if profile.gpu_image_path:
+            measured["backend"] = "opencl" if "OpenCL Xe2 backend active" in got["stderr"] else "vulkan"
         runs.append(measured)
         cases += [dict(case, preset=name) for case in measured.get("cases", [])]
     try:
@@ -3170,11 +3178,12 @@ def speed_test(profile, emit=None, preset=None):
     # stopped reaching it, which is how a report would come to name the wrong network.
     networks = [{"preset": name, "reported": measured.get("preset"), "blocks": measured.get("blocks"),
                  "model_ready_s": measured.get("model_ready_s"), "memory": measured.get("memory"),
-                 "warm": measured.get("warm")}
+                 "warm": measured.get("warm"), "backend": measured.get("backend")}
                 for name, measured in zip(wanted, runs)]
     result = dict(runs[0], preset=", ".join(wanted), cases=cases, networks=networks,
                   schema_version=SCHEMA_VERSION, created_utc=datetime.now(timezone.utc).isoformat(),
-                  release=release, system=_system_metadata())
+                  release=release, system=_system_metadata(), opencl_requested=profile.opencl_xe2,
+                  prefer_tiled=profile.prefer_tiled)
     _atomic_json(profile.root / SPEED_TEST, result)
     return {"ok": True, "error": None, "speed_test": result}
 
