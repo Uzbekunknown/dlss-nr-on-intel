@@ -49,6 +49,7 @@ class Log:
         self.seconds = collections.deque(maxlen=keep)
         self.last = {}
         self.lines = 0
+        self.backend = ""
 
     def poll(self):
         try:
@@ -67,6 +68,12 @@ class Log:
         except OSError:
             return
         for line in fresh.splitlines():
+            if line.startswith("daemon session "):
+                self.backend = ""
+                continue
+            if "OpenCL Xe2 backend active" in line:
+                self.backend = "OpenCL fast" if "fast/no-e4m3" in line else "OpenCL Xe2"
+                continue
             # Both, not just the seconds: `model ready in 0.3s` is also "in ... s", and it
             # was being averaged into the frame rate, so the readout lied for the first
             # half-minute after every daemon start. A frame line begins with its extent.
@@ -203,6 +210,8 @@ def draw(window, panel):
     rate = panel.log.rate()
     if rate:
         header += f"   {rate[0]:.0f} ms, {rate[1]:.1f} fps"
+    if panel.log.backend:
+        header += f"   [{panel.log.backend}]"
     put(window, 0, max(19, width - len(header) - 2), header, bold if on else dim)
 
     top = 2

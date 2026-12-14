@@ -5,6 +5,8 @@
     ./nr-setup                                    again: checks and repairs; the weights stay
     ./nr-setup --preset A                         run network A rather than B
     ./nr-setup --daemon python                    run the Python daemon rather than the one in C
+    ./nr-setup --backend opencl                   enable the Intel Xe2 OpenCL backend (bit-exact)
+    ./nr-setup --async                            enable decoupled async GPU presentation
     ./nr-setup --check                            say what is ready and change nothing
 
 In order:
@@ -263,6 +265,15 @@ def main():
                         help="the network to run: B is about twice as fast, A is NVIDIA's first")
     parser.add_argument("--daemon", choices=("c", "python"),
                         help="the daemon nr-run starts: the one in C (the default) or the Python one")
+    parser.add_argument("--backend", choices=("vulkan", "opencl", "opencl-fast"),
+                        help="neural network backend: vulkan (default), opencl (bit-exact Intel Xe2 "
+                             "2D-Block-IO + DPAS), or opencl-fast (no-e4m3)")
+    present_mode = parser.add_mutually_exclusive_group()
+    present_mode.add_argument("--async", dest="gpu_async", action="store_true", default=None,
+                              help="enable decoupled async GPU presentation (NR_LAYER_GPU_ASYNC=1, "
+                                   "XMX_QUEUE_FAMILY=compute)")
+    present_mode.add_argument("--sync", dest="gpu_async", action="store_false",
+                              help="use synchronous frame-by-frame presentation (default)")
     parser.add_argument("--python", help="the Python for the weights, the controls and the Python "
                                          "daemon (with NumPy and safetensors)")
     parser.add_argument("--check", action="store_true", help="say what is ready, change nothing")
@@ -285,13 +296,39 @@ def main():
     if present and preset not in present:
         sys.exit(f"[5/5] network {preset} has no weights here; extract them from a DLL that has it, "
                  f"or choose {' or '.join(present)}.")
+    if args.backend == "vulkan":
+        env.pop("XMX_OPENCL", None)
+    elif args.backend == "opencl":
+        env["XMX_OPENCL"] = "1"
+    elif args.backend == "opencl-fast":
+        env["XMX_OPENCL"] = "fast"
+    if args.gpu_async is True:
+        env["NR_LAYER_GPU_ASYNC"] = "1"
+        env.setdefault("XMX_QUEUE_FAMILY", "compute")
+    elif args.gpu_async is False:
+        env.pop("NR_LAYER_GPU_ASYNC", None)
+        if env.get("XMX_QUEUE_FAMILY") == "compute":
+            env.pop("XMX_QUEUE_FAMILY", None)
+
+    cl_val = env.get("XMX_OPENCL", "")
+    backend_desc = ("OpenCL Xe2 (fast/no-e4m3)" if cl_val in ("fast", "no-e4m3")
+                    else "OpenCL Xe2 (exact)" if cl_val and cl_val != "0"
+                    else "Vulkan")
+    async_on = env.get("NR_LAYER_GPU_ASYNC") == "1"
+    extras = []
+    if backend_desc != "Vulkan":
+        extras.append(backend_desc)
+    if async_on:
+        extras.append("async present")
+    extra_text = f" [{', '.join(extras)}]" if extras else ""
+
     daemon = f"the daemon in C ({DAEMON})" if native else f"the Python daemon on {python}"
     if args.check:
-        say(f"[5/5] network {preset}, on {daemon}: nothing written (--check)")
+        say(f"[5/5] network {preset}, on {daemon}{extra_text}: nothing written (--check)")
     else:
         env.update(NR_PYTHON=str(python), NR_PRESET=preset, NR_DAEMON_NATIVE="1" if native else "0")
         write_env(env)
-        say(f"[5/5] network {preset}, on {daemon}: written to {ENV_FILE}")
+        say(f"[5/5] network {preset}, on {daemon}{extra_text}: written to {ENV_FILE}")
 
     ready = bool(python and present and written and gpu_ok)
     say()
@@ -303,6 +340,11 @@ def main():
     say()
     say(f"    {run} %command%")
     say()
+    if backend_desc == "Vulkan" or not async_on:
+        say("Optional performance modes (Intel Xe2 OpenCL backend / decoupled async present):")
+        say(f"    {shlex.quote(str(ROOT / 'nr-setup'))} --backend opencl --async")
+        say(f"    or per game: {run} --opencl --async %command%")
+        say()
     say("Lutris, Heroic or a script: put the same nr-run in front of the game's command.")
     say("NR is on from the first frame. To switch it while you play, bind this to a key in the")
     say("desktop's settings (System Settings > Shortcuts > Add Command on KDE):")

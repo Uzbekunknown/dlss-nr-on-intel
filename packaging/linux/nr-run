@@ -2,7 +2,16 @@
 # nr-run - start a game with DLSS-NR on Linux.
 #
 #   Steam, a game's Properties > Launch Options:   "/path/to/dlss-nr/nr-run" %command%
-#   Lutris, Heroic, a script:                       /path/to/dlss-nr/nr-run <game command> [args]
+#   With Intel Xe2 OpenCL + decoupled async:       "/path/to/dlss-nr/nr-run" --opencl --async %command%
+#   Lutris, Heroic, a script:                       /path/to/dlss-nr/nr-run [options] <game command> [args]
+#
+# Options (before <game command>; override work/nr-linux.env and environment):
+#   --opencl        Use the bit-exact Intel Xe2 OpenCL backend (XMX_OPENCL=1; falls back to Vulkan)
+#   --opencl-fast   Use the faster no-e4m3 Intel Xe2 OpenCL backend (XMX_OPENCL=fast)
+#   --vulkan        Force the Vulkan compute backend (XMX_OPENCL=0)
+#   --async         Decoupled non-blocking GPU present (NR_LAYER_GPU_ASYNC=1, XMX_QUEUE_FAMILY=compute)
+#   --sync          Synchronous present (NR_LAYER_GPU_ASYNC=0)
+#   --              End of nr-run options
 #
 # Steam runs what stands before %command% on the host, before its own container starts the game.
 # So NR's daemon starts here, on the host, and not inside the Steam Linux Runtime. The game gets
@@ -23,8 +32,42 @@ set -u
 here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 root="$here"
 [ -f "$root/src/daemon/nr_daemon.py" ] || root="$(dirname "$(dirname "$here")")"   # packaging/linux/ in a checkout
+
+usage() {
+  cat >&2 <<EOF
+usage: nr-run [options] <game command> [args]
+       (in Steam: "$root/nr-run" [options] %command%)
+
+options (before <game command>):
+  --opencl        bit-exact Intel Xe2 OpenCL backend (XMX_OPENCL=1)
+  --opencl-fast   faster no-e4m3 Intel Xe2 OpenCL backend (XMX_OPENCL=fast)
+  --vulkan        force Vulkan compute backend (XMX_OPENCL=0)
+  --async         decoupled async GPU present (NR_LAYER_GPU_ASYNC=1, compute queue)
+  --sync          synchronous frame-by-frame present (NR_LAYER_GPU_ASYNC=0)
+  --              stop parsing nr-run options
+EOF
+}
+
+opt_opencl=""
+opt_async=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --opencl)      opt_opencl="1" ;;
+    --opencl-fast) opt_opencl="fast" ;;
+    --vulkan)      opt_opencl="0" ;;
+    --async)       opt_async="1" ;;
+    --sync)        opt_async="0" ;;
+    -h|--help)     usage; exit 0 ;;
+    --)            shift; break ;;
+    -*)            echo "nr-run: unknown option '$1' (use -- before a command starting with -)" >&2
+                   usage; exit 2 ;;
+    *)             break ;;
+  esac
+  shift
+done
+
 if [ "$#" -eq 0 ]; then
-  echo "usage: nr-run <game command> [args]    (in Steam: \"$root/nr-run\" %command%)" >&2
+  usage
   exit 2
 fi
 config="$root/work/nr-linux.env"
@@ -35,7 +78,7 @@ if [ ! -f "$root/src/daemon/nr_daemon.py" ] || [ ! -f "$config" ]; then
 fi
 
 # What nr-setup chose: the network (NR_PRESET) and the Python it prepared (NR_PYTHON), as
-# KEY=VALUE lines. The environment the game was started with wins over the file.
+# KEY=VALUE lines. Explicit nr-run flags win over the environment, which wins over the file.
 if [ -f "$config" ]; then
   while IFS='=' read -r key value; do
     case "$key" in
@@ -43,6 +86,12 @@ if [ -f "$config" ]; then
         if [ -z "${!key:-}" ]; then export "$key=$value"; fi ;;
     esac
   done < <(grep -E '^[A-Z_]+=' "$config")
+fi
+if [ -n "$opt_opencl" ]; then export XMX_OPENCL="$opt_opencl"; fi
+if [ -n "$opt_async" ]; then export NR_LAYER_GPU_ASYNC="$opt_async"; fi
+# Keep daemon Vulkan prep/compose off the game's 3D RCS queue when GPU-async is active.
+if [ "${NR_LAYER_GPU_ASYNC:-0}" = "1" ] && [ -z "${XMX_QUEUE_FAMILY:-}" ]; then
+  export XMX_QUEUE_FAMILY=compute
 fi
 
 python="${NR_PYTHON:-}"
@@ -84,6 +133,7 @@ started=""
 stop_daemon() {
   if [ -n "$started" ] && kill -0 "$started" 2>/dev/null; then
     kill "$started" 2>/dev/null
+    wait "$started" 2>/dev/null || true
   fi
 }
 if ! listening; then

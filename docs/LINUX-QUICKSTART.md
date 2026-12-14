@@ -36,7 +36,9 @@ cd dlss-nr-linux-*/
 network's weights into `work/mlxw`, writes the layer's manifests into `work/layer`, and prints
 the launch option. Run it again at any time: it checks and repairs, and keeps the weights.
 `./nr-setup --preset A` switches to network A; `./nr-setup --daemon python` to the Python daemon,
-and `--daemon c` back; `./nr-setup --check` changes nothing.
+and `--daemon c` back; `./nr-setup --backend opencl --async` saves the optional Xe2 OpenCL and
+decoupled async modes into `work/nr-linux.env` (`--backend vulkan --sync` switches back);
+`./nr-setup --check` changes nothing.
 
 ## Run a game
 
@@ -76,22 +78,34 @@ NR's network runs every frame, so its time sets the frame rate. On the Arc 140V 
 The release starts at render scale 0.4. A lower scale is faster and draws a different picture,
 not only a coarser one; a smaller game window is the other lever.
 
-### Optional performance modes (Xe2 / Linux)
+### Optional performance modes (Intel Xe2 / Linux)
 
-Two opt-in environment variables can be placed in front of `nr-run` (or written into
-`work/nr-linux.env`):
+Both modes are opt-in (Vulkan synchronous presentation remains the default) and can be enabled
+globally via `nr-setup`, per game via `nr-run` flags, or with environment variables:
 
-- **`XMX_OPENCL=1`** (Intel Xe2 with Intel NEO OpenCL runtime): runs the neural network through
-  OpenCL 2D-Block-IO + XMX DPAS with zero-copy DMA-BUF sharing and bit-exact output (`1.5–1.9x`
-  faster network inference; automatically falls back to Vulkan if unavailable).
-- **`NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute`**: decouples neural inference from the game's
-  `vkQueuePresentKHR` so the game runs near native frame rate while the daemon refreshes the NR
-  residual asynchronously on the compute queue (`~0.1 ms` present-thread overhead).
+- **Intel Xe2 OpenCL backend (`--opencl` / `nr-setup --backend opencl` / `XMX_OPENCL=1`):** runs
+  the neural network through Intel NEO OpenCL 2D-Block-IO + XMX DPAS with zero-copy DMA-BUF
+  sharing and bit-exact output vs Vulkan (`1.8–2.1x` faster network inference on Arc 140V: e.g.
+  `720p B@0.4` `14.2 -> 8.0 ms`, `1080p B@0.4` `27.6 -> 14.1 ms`, `720p B@1.0` `72.6 -> 34.6 ms`;
+  automatically falls back to Vulkan if OpenCL NEO or Xe2 extensions are absent). Use
+  `--opencl-fast` (`XMX_OPENCL=fast`) for the slightly faster `no-e4m3` variant, or `--vulkan`
+  (`XMX_OPENCL=0`) to force Vulkan for one game.
+- **Decoupled async presentation (`--async` / `nr-setup --async` / `NR_LAYER_GPU_ASYNC=1`):**
+  decouples neural inference from the game's `vkQueuePresentKHR` so the game runs near native
+  frame rate (`~0.1 ms` present-thread overhead) while the daemon refreshes the NR residual on the
+  compute queue (`nr-run` automatically sets `XMX_QUEUE_FAMILY=compute` when async is enabled).
+  Use `--sync` (`NR_LAYER_GPU_ASYNC=0`) to force synchronous presentation for one game.
 
-Combined example in Steam Launch Options:
+Enable globally for all games using this folder:
+
+```sh
+./nr-setup --backend opencl --async
+```
+
+Or enable per game in Steam **Properties > Launch Options**:
 
 ```
-XMX_OPENCL=1 NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute "/path/to/nr-run" %command%
+"/path/to/nr-run" --opencl --async %command%
 ```
 
 ## When something is wrong

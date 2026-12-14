@@ -134,8 +134,12 @@ def report(lines=8):
     # Logs append across restarts. Do not combine an old device/config with new frames.
     starts = [i for i, line in enumerate(text) if line.startswith("model ready")]
     if starts:
-        text = text[starts[-1]:]
-    device = [l for l in text if l.startswith(("model ready", "buffers in", "runtime options"))]
+        # Keep backend init lines printed immediately before `model ready` (e.g. OpenCL Xe2).
+        lo = starts[-1]
+        while lo > 0 and text[lo - 1].startswith(("libxmx:", "ATTENTION:", "daemon session")):
+            lo -= 1
+        text = text[lo:]
+    device = [l for l in text if l.startswith(("libxmx:", "model ready", "buffers in", "runtime options"))]
     frames = [l for l in text if FIELDS_EXTENT.match(l)]
     refused = [l for l in text if "rejected/failed" in l or "GPU lost" in l]
     print("  log       %s  (%d frames, %d refused)" % (log, len(frames), len(refused)))

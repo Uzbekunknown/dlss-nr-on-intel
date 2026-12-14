@@ -121,6 +121,7 @@ def report_checks(control, paths, scratch):
     log.write_text(
         "model ready in 1s on OLD_DEVICE\n"
         "100x100 old frame\n"
+        "libxmx: OpenCL Xe2 backend active (Intel(R) Arc(TM) Graphics, exact/e4m3, cache=hit)\n"
         "model ready in 0.4s on Intel(R) Graphics (LNL)\n"
         "buffers in shared memory (one pool): type 2, heap 11.5 GiB\n"
         "runtime options NR_FUSE_GLUE=0 NR_BATCH_FFN=1\n"
@@ -132,9 +133,10 @@ def report_checks(control, paths, scratch):
     with contextlib.redirect_stdout(spoken):
         control.report()
     said = spoken.getvalue()
-    check("report preserves real geometry and runtime options",
-          'network 704x448 scale 0.55' in said and 'NR_FUSE_GLUE=0' in said,
-          'long frame lines are not truncated')
+    check("report preserves real geometry, backend and runtime options",
+          'network 704x448 scale 0.55' in said and 'NR_FUSE_GLUE=0' in said
+          and 'OpenCL Xe2 backend active' in said,
+          'long frame lines and libxmx backend line are preserved')
     check("report uses only the latest daemon session", 'OLD_DEVICE' not in said and '100x100' not in said)
     # The report prints its paths, all in the scratch folder, whose random name holds "7x"
     # about one run in 200: look for the guesses in what the report says around them.

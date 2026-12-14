@@ -523,7 +523,8 @@ class ReleaseTests(unittest.TestCase):
             "    good = '8192' if probe == 'pass' else '17'\n"
             "    print('matrix shape: float16 8x16x16 into float32 exact on ' + good + ' of 8192 values')\n"
             "    sys.exit(0 if probe == 'pass' else 1)\n"
-            "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD', 'NR_GPU_TRANSPORT')\n"
+            "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD', 'NR_GPU_TRANSPORT',\n"
+            "        'NR_LAYER_GPU_ASYNC', 'XMX_QUEUE_FAMILY', 'XMX_OPENCL')\n"
             "open(report + '.daemon', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
             "time.sleep(60)\n")
@@ -641,7 +642,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse((target / "work/nr-linux.env").exists())
         self.assertFalse((target / "work/layer").exists())
 
-    def run_nr_run(self, *game, listening=False, extra=None):
+    def run_nr_run(self, *game, listening=False, extra=None, launcher_args=()):
         python = self.fake_python(listening)
         game_script = self.base / "game (fixture).py"
         game_script.write_text(
@@ -654,17 +655,17 @@ class ReleaseTests(unittest.TestCase):
             "    time.sleep(0.05)\n"
             "keys = ('VK_LAYER_PATH', 'VK_INSTANCE_LAYERS', 'ENABLE_NR_LAYER', 'NR_LAYER_LIVE',\n"
             "        'NR_LAYER_SOCKET', 'NR_LAYER_TRIGGER', 'NR_SETTINGS', 'NR_ROOT', 'LD_PRELOAD',\n"
-            "        'NR_GPU_TRANSPORT')\n"
+            "        'NR_GPU_TRANSPORT', 'NR_LAYER_GPU_ASYNC', 'XMX_QUEUE_FAMILY', 'XMX_OPENCL')\n"
             "open(os.environ['NR_TEST_REPORT'] + '.game', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv[1:], **{k: os.environ.get(k) for k in keys}}))\n"
             "sys.exit(7)\n")
         game_script.chmod(0o755)
         environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("NR_", "VK_"))}
+                       if not key.startswith(("NR_", "VK_", "XMX_"))}
         environment.update(NR_PYTHON=str(python), NR_TEST_REPORT=str(self.base / "report"),
                            NR_LAYER_TRIGGER=str(self.base / "trigger"),
                            NR_LAYER_SOCKET=str(self.base / "nr.sock"), **(extra or {}))
-        return subprocess.run([str(self.target / "nr-run"), str(game_script), *game],
+        return subprocess.run([str(self.target / "nr-run"), *launcher_args, str(game_script), *game],
                               capture_output=True, text=True, timeout=60, env=environment)
 
     def set_up_release_for_nr_run(self):
@@ -808,6 +809,76 @@ class ReleaseTests(unittest.TestCase):
         game = json.loads((self.base / "report.game").read_text())
         self.assertIsNone(game["ENABLE_NR_LAYER"])
         self.assertFalse((self.base / "report.daemon").exists())
+
+    @unittest.skipIf(os.name == "nt", "Linux's setup")
+    def test_linux_setup_backend_and_async_flags(self):
+        target = self.linux_release()
+        self.weights_fixture(target)
+        self.fake_daemon("pass")
+        python = self.fake_python()
+        got = self.run_setup("--backend", "opencl", "--async", python=python)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        env = self.env_of(target)
+        self.assertEqual(env["XMX_OPENCL"], "1")
+        self.assertEqual(env["NR_LAYER_GPU_ASYNC"], "1")
+        self.assertEqual(env["XMX_QUEUE_FAMILY"], "compute")
+        self.assertIn("OpenCL Xe2 (exact), async present", got.stdout)
+        # Re-running nr-setup without those flags preserves them.
+        again = self.run_setup(python=python)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self.env_of(target)["XMX_OPENCL"], "1")
+        self.assertEqual(self.env_of(target)["NR_LAYER_GPU_ASYNC"], "1")
+        # Switching to opencl-fast updates XMX_OPENCL.
+        fast = self.run_setup("--backend", "opencl-fast", python=python)
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        self.assertEqual(self.env_of(target)["XMX_OPENCL"], "fast")
+        # Returning to Vulkan + sync removes the optional keys cleanly.
+        back = self.run_setup("--backend", "vulkan", "--sync", python=python)
+        self.assertEqual(back.returncode, 0, back.stdout + back.stderr)
+        env_back = self.env_of(target)
+        self.assertNotIn("XMX_OPENCL", env_back)
+        self.assertNotIn("NR_LAYER_GPU_ASYNC", env_back)
+        self.assertNotIn("XMX_QUEUE_FAMILY", env_back)
+
+    @unittest.skipIf(os.name == "nt", "Linux's launcher")
+    def test_nr_run_opencl_and_async_flags_and_overrides(self):
+        target = self.set_up_release_for_nr_run()
+        # Explicit --opencl --async sets XMX_OPENCL=1, NR_LAYER_GPU_ASYNC=1, XMX_QUEUE_FAMILY=compute
+        # without touching game arguments after the game executable.
+        got = self.run_nr_run("--fullscreen", extra={"NR_TEST_EXPECT_DAEMON": "1"},
+                              launcher_args=("--opencl", "--async"))
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual(game["argv"], ["--fullscreen"])
+        self.assertEqual((game["XMX_OPENCL"], daemon["XMX_OPENCL"]), ("1", "1"))
+        self.assertEqual((game["NR_LAYER_GPU_ASYNC"], daemon["NR_LAYER_GPU_ASYNC"]), ("1", "1"))
+        self.assertEqual((game["XMX_QUEUE_FAMILY"], daemon["XMX_QUEUE_FAMILY"]), ("compute", "compute"))
+        # Explicit --vulkan --sync overrides OpenCL + async saved in work/nr-linux.env.
+        (self.base / "report.daemon").unlink()
+        (target / "work/nr-linux.env").write_text(
+            "NR_PRESET=B\nXMX_OPENCL=1\nNR_LAYER_GPU_ASYNC=1\nXMX_QUEUE_FAMILY=compute\n")
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1"},
+                              launcher_args=("--vulkan", "--sync"))
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        game = json.loads((self.base / "report.game").read_text())
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual((game["XMX_OPENCL"], daemon["XMX_OPENCL"]), ("0", "0"))
+        self.assertEqual((game["NR_LAYER_GPU_ASYNC"], daemon["NR_LAYER_GPU_ASYNC"]), ("0", "0"))
+        # NR_LAYER_GPU_ASYNC=1 via environment automatically defaults XMX_QUEUE_FAMILY=compute.
+        (self.base / "report.daemon").unlink()
+        (target / "work/nr-linux.env").write_text("NR_PRESET=B\n")
+        got = self.run_nr_run(extra={"NR_TEST_EXPECT_DAEMON": "1", "NR_LAYER_GPU_ASYNC": "1"})
+        self.assertEqual(got.returncode, 7, got.stdout + got.stderr)
+        daemon = json.loads((self.base / "report.daemon").read_text())
+        self.assertEqual(daemon["XMX_QUEUE_FAMILY"], "compute")
+        # --help exits 0; unknown option before game command exits 2.
+        h = subprocess.run([str(target / "nr-run"), "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(h.returncode, 0, h.stdout + h.stderr)
+        self.assertIn("--opencl", h.stderr)
+        bad = subprocess.run([str(target / "nr-run"), "--bogus-flag", "true"],
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":

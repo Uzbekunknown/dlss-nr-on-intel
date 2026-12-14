@@ -145,7 +145,7 @@ def main():
             # 2. Async with optical flow (flow=1, cadence=2) + Khronos sync validation if present.
             vdir = validation_dir()
             r_f1 = run_present(
-                sock, rounds=25, stall=250,
+                sock, rounds=25, stall=1500,
                 extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "1",
                        "NR_LAYER_GPU_ASYNC_CADENCE": "2"},
                 validate=(vdir is not None and os.environ.get("NR_TEST_VALIDATION", "1") != "0"),
@@ -170,7 +170,7 @@ def main():
 
             # 3. Shared copy queue (app claims sole transfer queue, like VKD3D-Proton) + validation.
             r_sh = run_present(
-                sock, rounds=20, stall=200,
+                sock, rounds=20, stall=1500,
                 extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "1",
                        "NR_LAYER_GPU_ASYNC_CADENCE": "1", "NR_TEST_CLAIM_COPY_QUEUE": "1"},
                 validate=(vdir is not None and os.environ.get("NR_TEST_VALIDATION", "1") != "0"),
@@ -188,7 +188,7 @@ def main():
 
             # 4. Async without flow and with copy_queue disabled (flow=0, interval=30ms, copy_q=-1) + validation.
             r_f0 = run_present(
-                sock, rounds=20, stall=200,
+                sock, rounds=20, stall=1500,
                 extra={"NR_LAYER_GPU_ASYNC": "1", "NR_LAYER_GPU_ASYNC_FLOW": "0",
                        "NR_LAYER_GPU_ASYNC_CADENCE": "1", "NR_LAYER_GPU_ASYNC_INTERVAL_MS": "30",
                        "NR_LAYER_GPU_ASYNC_COPY_QUEUE": "0"},
