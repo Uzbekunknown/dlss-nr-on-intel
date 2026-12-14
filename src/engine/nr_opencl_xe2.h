@@ -2,9 +2,10 @@
  * nr_opencl_xe2.h — Optional Intel Xe2 OpenCL 3.0 backend (2D-Block-IO + SG16 DPAS)
  * for libxmx. Opt-in via XMX_OPENCL=1 (bit-exact E4M3) or XMX_OPENCL=fast (no-e4m3).
  *
- * Uses dlopen("libOpenCL.so.1") at runtime (no build-time OpenCL SDK dependency) and
- * zero-copy Vulkan DMA-BUF import (CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR = 0x2067).
- * On non-Linux platforms, compiles to clean no-op stubs.
+ * Loads libOpenCL.so.1 (Linux) or OpenCL.dll (Windows) dynamically at runtime with no
+ * build-time OpenCL SDK dependency. Uses zero-copy Vulkan external memory import
+ * (DMA-BUF on Linux, OPAQUE_WIN32 NT/KMT handles on Windows) with automatic mapped
+ * shadow fallback when external memory import is unavailable.
  */
 #ifndef NR_OPENCL_XE2_H
 #define NR_OPENCL_XE2_H
@@ -16,14 +17,21 @@
 extern "C" {
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 
 int nr_cl_init(void);
 int nr_cl_active(void);
+/* External memory import mode: 0 = none (shadow fallback), 1 = primary (DMA-BUF / Win32 NT),
+ * 2 = secondary (Win32 KMT). */
+int nr_cl_has_ext_mem(void);
 const char *nr_cl_error(void);
 
 int nr_cl_buf_create(uint64_t bytes);
+#ifdef _WIN32
+int nr_cl_buf_import_win32(void *handle, uint64_t bytes);
+#else
 int nr_cl_buf_import_fd(int fd, uint64_t bytes);
+#endif
 void nr_cl_buf_destroy(int cl_buf);
 int nr_cl_buf_zero(int cl_buf, uint64_t bytes);
 int nr_cl_buf_upload(int cl_buf, const void *src, uint64_t off, uint64_t bytes);
@@ -73,11 +81,12 @@ int nr_cl_rec_ffn_merge(int src, int skip, int sincos, int expand, int proj, int
 int nr_cl_rec_ffn_stem(int features, int adapter, int expand, int proj, int out, int cos_buf,
 		       unsigned M, unsigned flags);
 
-#else /* !_linux__ */
+#else /* !__linux__ && !_WIN32 */
 
 static inline int nr_cl_init(void) { return 0; }
 static inline int nr_cl_active(void) { return 0; }
-static inline const char *nr_cl_error(void) { return "OpenCL Xe2 backend is Linux-only"; }
+static inline int nr_cl_has_ext_mem(void) { return 0; }
+static inline const char *nr_cl_error(void) { return "OpenCL Xe2 backend unsupported on this OS"; }
 static inline int nr_cl_buf_create(uint64_t bytes) { (void)bytes; return -1; }
 static inline int nr_cl_buf_import_fd(int fd, uint64_t bytes) { (void)fd; (void)bytes; return -1; }
 static inline void nr_cl_buf_destroy(int cl_buf) { (void)cl_buf; }

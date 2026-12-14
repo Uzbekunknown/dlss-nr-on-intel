@@ -2,7 +2,7 @@
 
 *Authoritative snapshot of what works today, active priorities, and platform traps. Keep under 150 lines; update in place rather than appending logs. Historical logs live in `notes/archive/handoff/`.*
 
-## Platform Status (as of 2026-12-13)
+## Platform Status (as of 2026-12-14)
 
 ### Linux
 - **Daemon:** Native C daemon (`work/nr_daemon`) is the default in `nr-run` and Linux releases (`NR_DAEMON_NATIVE=0` falls back to Python daemon on systems with glibc < 2.38). Byte-identical to the Python daemon; `libnr_image` and `nr_daemon` avoid glibc 2.43 `sqrtf` symbol dependency via `-fno-math-errno`.
@@ -19,6 +19,7 @@
 - **DX12 proxies:** XeSS proxy (`nr_xess.dll`) and FSR 3.1 / OptiScaler custom upscaler proxy (`nr_ffx.dll`) + DXGI present probe (`nr_present_probe.exe`).
 - **In-game overlay:** Dear ImGui 1.93.0 (vendored pristine in `third_party/imgui/`) rendered via Vulkan (`menu.spv` / `menu_rgb10a2.spv`) or D3D12 (`nr_menu_ui_d3d12.hlsl`), 4 languages (EN/ZH/RU/ES).
 - **GPU shared transport:** Win32 opaque handles + semaphores, enabled by default.
+- **OpenCL Xe2 backend (opt-in `XMX_OPENCL=1` / Setup checkbox):** Ported into `libxmx.dll` (`src/engine/nr_opencl_xe2.{h,c}`, `src/engine/libxmx.c`) via dynamic `LoadLibraryA("OpenCL.dll")` (zero build-time OpenCL SDK dependency), 16-byte-wrapped embedded OpenCL source (`cmake/embed_text.cmake`), `%TEMP%` ISA binary cache, and a two-tier Vulkan↔OpenCL bridge: zero-copy `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32` (`win32-nt` / `win32-kmt`) primary with automatic bidirectional shadow-sync fallback (`host-shadow`, verified bit-exact via `XMX_OPENCL_NO_EXTMEM=1` on Linux: `test_opencl_xe2`, `test_net_c` 8/8, `test_image_c` 26 frames). Exposed as an opt-in checkbox (`opencl_xe2` → `XMX_OPENCL=1`) in `windows-wizard.ps1` / `windows_wizard_core.py` (EN/RU/ES/ZH, tested in `test_windows_wizard.py`). Awaiting Windows MSVC CI build confirmation and live Windows Intel Xe2 hardware verification/benchmarks.
 - **Daemon & setup:** Shipped Windows releases still launch the Python daemon (`NR-Setup.exe` + `windows-wizard.ps1` + bundled embeddable Python + DXVK). Native `nr_daemon.exe` compiles cleanly under MSVC and passes CPU tests; awaiting live Windows GPU/game validation before switching Windows default.
 
 ### CI (`.github/workflows/checks.yml`)
@@ -36,9 +37,9 @@
 
 ## Active Priorities / Open Work
 
-1. **OpenCL Xe2 portability & discrete GPU measurements:** Benchmark `XMX_OPENCL=1` on discrete Arc B580/B570 (`456+ GB/s` GDDR6), explore moving/fusing resize+RGBA↔FP16 `prep`/`post` into OpenCL if beneficial, and port DMA-BUF interop to Win32 NT handles for Windows OpenCL.
-2. **Windows C daemon & async layer validation:** Run `nr_daemon.exe` GPU/parity/game tests and `NR_LAYER_GPU_ASYNC=1` on Intel Windows driver (`test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 game), then make C daemon default on Windows releases.
-3. **Windows UX & optional toggles:** Expose matching OpenCL/async controls on Windows once the Windows C daemon and Win32 OpenCL interop are validated.
+1. **Windows OpenCL Xe2 & C daemon live hardware validation:** Verify the Windows OpenCL Xe2 backend (`XMX_OPENCL=1`, `win32-nt` / `win32-kmt` zero-copy vs `host-shadow`) and `nr_daemon.exe` on a live Windows Intel Xe2 GPU (`test_opencl_xe2.py`, `test_image_c.py`, `test_daemon_c.py`, live Vulkan & DX12 games), then switch Windows releases to C daemon default.
+2. **Discrete GPU & pipeline profiling:** Benchmark `XMX_OPENCL=1` on discrete Arc B580/B570 (`456+ GB/s` GDDR6) and explore moving/fusing resize+RGBA↔FP16 `prep`/`post` into OpenCL if beneficial.
+3. **Windows async layer validation:** Test `NR_LAYER_GPU_ASYNC=1` on Intel Windows driver (`test_gpu_async.py` / live Vulkan games) and expose optional toggle if beneficial.
 4. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.
 5. **Hardware breadth:** Track Arc A-series reports via `nr_gpu_probe` (`coopmat_probe`).
 

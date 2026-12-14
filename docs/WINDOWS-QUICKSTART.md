@@ -197,6 +197,27 @@ is started ([RELEASE-QUICKSTART.md](RELEASE-QUICKSTART.md)).
 Turning NR on/off uses the same trigger commands as the cube. Use the reported
 frame timings and refusal messages to confirm it is active, not only a change in FPS.
 
+### Optional: Intel Xe2 OpenCL 3.0 backend (`XMX_OPENCL=1`)
+
+On Intel Xe2 GPUs (Arc B-series and Core Ultra 200V / Arc 130V–140V), `libxmx.dll`
+includes an opt-in OpenCL 3.0 backend using `cl_intel_subgroup_2d_block_io` and
+`cl_intel_subgroup_matrix_multiply_accumulate` (DPAS). No OpenCL SDK is required at
+build time: the backend loads `OpenCL.dll` dynamically at runtime, caches compiled
+binaries in `%TEMP%`, and uses zero-copy Win32 external memory import with an
+automatic host-shadow fallback if the driver does not expose Win32 external memory
+import. If the GPU or OpenCL runtime does not support these extensions, `libxmx.dll`
+falls back to Vulkan compute automatically.
+
+- From Command Prompt: set `set "XMX_OPENCL=1"` (bit-exact E4M3) or
+  `set "XMX_OPENCL=fast"` (skips E4M3 quantization) before starting the game/daemon.
+- From the Windows Setup window (`NR-Setup.exe`): enable **Experimental: OpenCL Xe2
+  backend (Arc B-series & Core Ultra)** on the **Controls** tab (writes `XMX_OPENCL=1`
+  into `nr-env.txt` for the next game start).
+- Check `work\nr_daemon.log` for `libxmx: OpenCL Xe2 backend active (...)` (which also
+  reports `interop=win32-nt`, `win32-kmt`, or `host-shadow`). Windows GPU timings have
+  not been measured on live Windows Xe2 hardware yet; keep the default Vulkan backend
+  if you hit a driver issue.
+
 ### What about DirectX games?
 
 The layer intercepts Vulkan presents. A DirectX game does not become compatible

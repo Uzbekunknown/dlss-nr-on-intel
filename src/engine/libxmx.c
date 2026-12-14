@@ -111,7 +111,11 @@ static struct {
 	struct buf stage;
 	int cl_active;
 	int rec_cl;
-#ifndef _WIN32
+	int cl_shadow_count;
+	int cl_fallback_logged;
+#ifdef _WIN32
+	PFN_vkGetMemoryWin32HandleKHR get_mem_win32;
+#else
 	PFN_vkGetMemoryFdKHR get_mem_fd;
 #endif
 } g;
@@ -156,25 +160,118 @@ struct rbuf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress addr;
 		 int e4m3;   /* E4M3 bytes, a GEMM's B only (xmx_buf_mark_e4m3) */
 		 int by_column;   /* N x K, a GEMM's B only (xmx_buf_mark_by_column) */
 		 int cl_buf_plus1;   /* 0 = none, id+1 = OpenCL buffer id */
-		 int cl_exportable;  /* 1 = Vulkan memory exported via OPAQUE_FD */
-		 int cl_shadow;      /* 1 = OpenCL shadow synced to mapped HOST_CACHED p */
+		 int cl_exportable;  /* 1 = Vulkan memory exported via OPAQUE_FD / OPAQUE_WIN32 */
+		 int cl_shadow;      /* 1 = OpenCL shadow synced with Vulkan buffer */
+		 int cl_shadow_in;   /* 1 = upload Vulkan -> OpenCL before OpenCL execution */
+		 int cl_shadow_out;  /* 1 = download OpenCL -> Vulkan after OpenCL execution */
 		 int cl_vnni_ready;  /* 1 = E4M3 bytes repacked to Pre-VNNI */ };
 static struct rbuf rbufs[MAX_RBUF];
 
-static void cl_sync_shadows(void)
+static int begin_transfer(void);
+static int submit_transfer(void);
+static int ensure_stage(VkDeviceSize size);
+
+static int cl_upload_from_rbuf(int id, int cid)
 {
-	for (int i = 0; i < MAX_RBUF; i++) {
-		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].mapped && rbufs[i].cl_buf_plus1 > 0)
-			nr_cl_buf_download(rbufs[i].cl_buf_plus1 - 1, rbufs[i].p, 0, (uint64_t)rbufs[i].size);
+	if (rbufs[id].mapped && rbufs[id].p) {
+		if (nr_cl_buf_upload(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		return 0;
 	}
+	if (rbufs[id].b) {
+		if (ensure_stage(rbufs[id].size)) return -1;
+		if (begin_transfer()) return -1;
+		VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = rbufs[id].size };
+		vkCmdCopyBuffer(g.tcb, rbufs[id].b, g.stage.b, 1, &region);
+		if (submit_transfer()) return -1;
+		if (nr_cl_buf_upload(cid, g.stage.p, 0, (uint64_t)rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		return 0;
+	}
+	return 0;
 }
 
-static int cl_buf_of(int id)
+static int cl_download_to_rbuf(int id, int cid)
+{
+	if (rbufs[id].mapped && rbufs[id].p) {
+		if (nr_cl_buf_download(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		return 0;
+	}
+	if (rbufs[id].b) {
+		if (ensure_stage(rbufs[id].size)) return -1;
+		if (nr_cl_buf_download(cid, g.stage.p, 0, (uint64_t)rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		if (begin_transfer()) return -1;
+		VkBufferCopy region = { .srcOffset = 0, .dstOffset = 0, .size = rbufs[id].size };
+		vkCmdCopyBuffer(g.tcb, g.stage.b, rbufs[id].b, 1, &region);
+		if (submit_transfer()) return -1;
+		return 0;
+	}
+	return 0;
+}
+
+static int cl_sync_shadows_in(void)
+{
+	if (!g.cl_shadow_count) return 0;
+	for (int i = 0; i < MAX_RBUF; i++) {
+		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].cl_shadow_in
+		    && !rbufs[i].e4m3 && rbufs[i].cl_buf_plus1 > 0) {
+			if (cl_upload_from_rbuf(i, rbufs[i].cl_buf_plus1 - 1) != 0) return -1;
+		}
+	}
+	return 0;
+}
+
+static int cl_sync_shadows_out(void)
+{
+	if (!g.cl_shadow_count) return 0;
+	for (int i = 0; i < MAX_RBUF; i++) {
+		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].cl_shadow_out
+		    && rbufs[i].cl_buf_plus1 > 0) {
+			if (cl_download_to_rbuf(i, rbufs[i].cl_buf_plus1 - 1) != 0) return -1;
+		}
+	}
+	return 0;
+}
+
+static int cl_buf_of_rw(int id, int is_write)
 {
 	if (id < 0) return -1;
 	if (id >= MAX_RBUF || !rbufs[id].live) return -1;
-	if (rbufs[id].cl_buf_plus1 > 0) return rbufs[id].cl_buf_plus1 - 1;
-#ifndef _WIN32
+	if (rbufs[id].cl_buf_plus1 > 0) {
+		if (rbufs[id].cl_shadow) {
+			if (is_write) rbufs[id].cl_shadow_out = 1;
+			else rbufs[id].cl_shadow_in = 1;
+		}
+		return rbufs[id].cl_buf_plus1 - 1;
+	}
+#ifdef _WIN32
+	if (rbufs[id].cl_exportable && g.get_mem_win32) {
+		int mode = nr_cl_has_ext_mem();
+		VkMemoryGetWin32HandleInfoKHR ghi = {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+			.memory = rbufs[id].m,
+			.handleType = (mode == 2)
+				? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
+				: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+		};
+		HANDLE h = NULL;
+		if (g.get_mem_win32(g.dev, &ghi, &h) == VK_SUCCESS && h != NULL) {
+			int cid = nr_cl_buf_import_win32((void *)h, (uint64_t)rbufs[id].size);
+			if (mode == 1) CloseHandle(h);
+			if (cid >= 0) {
+				rbufs[id].cl_buf_plus1 = cid + 1;
+				return cid;
+			}
+		}
+		if (!g.cl_fallback_logged) {
+			g.cl_fallback_logged = 1;
+			fprintf(stderr, "libxmx: OpenCL Win32 zero-copy import unavailable (%s); using shadow sync\n",
+				nr_cl_error());
+		}
+	}
+#else
 	if (rbufs[id].cl_exportable && g.get_mem_fd) {
 		VkMemoryGetFdInfoKHR gfi = {
 			.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
@@ -182,32 +279,48 @@ static int cl_buf_of(int id)
 			.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
 		};
 		int fd = -1;
-		if (g.get_mem_fd(g.dev, &gfi, &fd) != VK_SUCCESS || fd < 0) return -1;
-		int cid = nr_cl_buf_import_fd(fd, (uint64_t)rbufs[id].size);
-		close(fd);
-		if (cid < 0) return -1;
-		rbufs[id].cl_buf_plus1 = cid + 1;
-		return cid;
-	}
-	/* Non-exportable HOST_CACHED readback buffer (kind == 1): keep CPU-cached in Vulkan
-	 * and use a dedicated OpenCL shadow synced into rb->p after OpenCL execution. */
-	if (g.cl_active && rbufs[id].mapped) {
-		int cid = nr_cl_buf_create((uint64_t)rbufs[id].size);
-		if (cid < 0) return -1;
-		rbufs[id].cl_buf_plus1 = cid + 1;
-		rbufs[id].cl_shadow = 1;
-		return cid;
+		if (g.get_mem_fd(g.dev, &gfi, &fd) == VK_SUCCESS && fd >= 0) {
+			int cid = nr_cl_buf_import_fd(fd, (uint64_t)rbufs[id].size);
+			close(fd);
+			if (cid >= 0) {
+				rbufs[id].cl_buf_plus1 = cid + 1;
+				return cid;
+			}
+		}
+		if (!g.cl_fallback_logged) {
+			g.cl_fallback_logged = 1;
+			fprintf(stderr, "libxmx: OpenCL DMA-BUF zero-copy import unavailable (%s); using shadow sync\n",
+				nr_cl_error());
+		}
 	}
 #endif
+	/* Shadow fallback: keep HOST_CACHED (kind==1) or non-imported Vulkan buffers on Vulkan
+	 * and sync through a dedicated OpenCL shadow before/after OpenCL execution. */
+	if (g.cl_active && (rbufs[id].mapped || rbufs[id].b)) {
+		int cid = nr_cl_buf_create((uint64_t)rbufs[id].size);
+		if (cid < 0) return -1;
+		if (is_write && rbufs[id].mapped && rbufs[id].p)
+			nr_cl_buf_upload(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size);
+		rbufs[id].cl_buf_plus1 = cid + 1;
+		rbufs[id].cl_shadow = 1;
+		g.cl_shadow_count++;
+		if (is_write) rbufs[id].cl_shadow_out = 1;
+		else rbufs[id].cl_shadow_in = 1;
+		return cid;
+	}
 	return -1;
 }
 
+static int cl_buf_in(int id) { return cl_buf_of_rw(id, 0); }
+static int cl_buf_out(int id) { return cl_buf_of_rw(id, 1); }
+
 static int cl_weight_of(int id, unsigned K, unsigned N, int *is_e4m3)
 {
-	int cid = cl_buf_of(id);
+	int cid = cl_buf_in(id);
 	if (cid < 0) return -1;
 	*is_e4m3 = rbufs[id].e4m3;
 	if (rbufs[id].e4m3 && !rbufs[id].cl_vnni_ready) {
+		if (rbufs[id].cl_shadow && cl_upload_from_rbuf(id, cid) != 0) return -1;
 		if (nr_cl_repack_e4m3_to_vnni(cid, K, N) != 0) return -1;
 		rbufs[id].cl_vnni_ready = 1;
 	}
@@ -1791,20 +1904,24 @@ int xmx_res_init(const char *gemm_spv, const char *unary_spv, const char *row_sp
 	if ((r = vkCreateFence(g.dev, &fi, NULL, &g.rfence))) FAIL("resident fence", r);
 	if ((r = vkCreateFence(g.dev, &fi, NULL, &g.tfence))) FAIL("transfer fence", r);
 	g.unmapped = want_unmapped();
-#ifndef _WIN32
-	if (unary_spv && !strstr(unary_spv, "half_probe") && g.external && nr_cl_init() > 0) {
-		g.get_mem_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(g.dev, "vkGetMemoryFdKHR");
-		if (g.get_mem_fd) {
-			g.cl_active = 1;
-			g.weights_by_column = 0;
-			g.fused_by_column = 0;
-			g.e4m3_weights = 1;
-			g.staged_window_packed = 1;
-			g.ffn_in_regs = 1;
-			g.ffn_direct_epi = 1;
-		}
-	}
+	if (unary_spv && !strstr(unary_spv, "half_probe") && nr_cl_init() > 0) {
+#ifdef _WIN32
+		if (g.external && nr_cl_has_ext_mem())
+			g.get_mem_win32 = (PFN_vkGetMemoryWin32HandleKHR)
+				vkGetDeviceProcAddr(g.dev, "vkGetMemoryWin32HandleKHR");
+#else
+		if (g.external && nr_cl_has_ext_mem())
+			g.get_mem_fd = (PFN_vkGetMemoryFdKHR)
+				vkGetDeviceProcAddr(g.dev, "vkGetMemoryFdKHR");
 #endif
+		g.cl_active = 1;
+		g.weights_by_column = 0;
+		g.fused_by_column = 0;
+		g.e4m3_weights = 1;
+		g.staged_window_packed = 1;
+		g.ffn_in_regs = 1;
+		g.ffn_direct_epi = 1;
+	}
 	g.rready = 1;
 	return 0;
 }
@@ -1838,16 +1955,25 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 				  .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 					   | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
 					   | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
-#ifndef _WIN32
+#ifdef _WIN32
+	VkExternalMemoryHandleTypeFlags ext_ht = (nr_cl_has_ext_mem() == 2)
+		? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
+		: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+	int want_export = g.cl_active && g.external && g.get_mem_win32 != NULL
+		&& nr_cl_has_ext_mem() && kind != 1;
+#else
+	VkExternalMemoryHandleTypeFlags ext_ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+	int want_export = g.cl_active && g.external && g.get_mem_fd != NULL
+		&& nr_cl_has_ext_mem() && kind != 1;
+#endif
 	VkExternalMemoryBufferCreateInfo emb = {
 		.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		.handleTypes = ext_ht,
 	};
-	/* Export DEVICE (kind==3) and HOST_WRITE (kind==2) buffers for zero-copy DMA-BUF
-	 * import; keep HOST_READ (kind==1) non-exportable so Intel ANV preserves HOST_CACHED. */
-	int want_export = g.cl_active && g.external && g.get_mem_fd != NULL && kind != 1;
+	/* Export DEVICE (kind==3) and HOST_WRITE (kind==2) buffers for zero-copy
+	 * DMA-BUF / Win32 handle import; keep HOST_READ (kind==1) non-exportable
+	 * so Vulkan preserves HOST_CACHED. */
 	if (want_export) bi.pNext = &emb;
-#endif
 	VkResult r = vkCreateBuffer(g.dev, &bi, NULL, &rb->b);
 	if (r) FAIL("vkCreateBuffer (resident)", r);
 	VkMemoryRequirements mr;
@@ -1862,10 +1988,9 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 	if (mt == UINT32_MAX) goto failed_kind;
 	VkMemoryAllocateFlagsInfo fl = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
 					 .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
-#ifndef _WIN32
 	VkExportMemoryAllocateInfo exp_ai = {
 		.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-		.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
+		.handleTypes = ext_ht,
 	};
 	VkMemoryDedicatedAllocateInfo ded_ai = {
 		.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
@@ -1873,7 +1998,6 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 		.buffer = rb->b,
 	};
 	if (want_export) fl.pNext = &ded_ai;
-#endif
 	VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
 				    .allocationSize = mr.size, .memoryTypeIndex = mt };
 	failure = "vkAllocateMemory (resident)";
@@ -1885,9 +2009,7 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 		if ((r = vkMapMemory(g.dev, rb->m, 0, VK_WHOLE_SIZE, 0, &rb->p))) goto failed_kind;
 	}
 	rb->mapped = !unmapped;
-#ifndef _WIN32
 	if (want_export) rb->cl_exportable = 1;
-#endif
 	VkBufferDeviceAddressInfo ai2 = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = rb->b };
 	rb->addr = vkGetBufferDeviceAddress(g.dev, &ai2);
 	rb->size = bi.size;
@@ -2012,8 +2134,12 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 	}
 	if (rbufs[id].mapped) {
 		unsigned char *p = (unsigned char *)rbufs[id].p + offset;
-		if (to_device) memcpy(p, src, (size_t)bytes);
-		else memcpy(dst, p, (size_t)bytes);
+		if (to_device) {
+			rbufs[id].cl_vnni_ready = 0;
+			memcpy(p, src, (size_t)bytes);
+		} else {
+			memcpy(dst, p, (size_t)bytes);
+		}
 		return 0;
 	}
 	if (ensure_stage((VkDeviceSize)bytes)) return -1;
@@ -2044,7 +2170,10 @@ int xmx_buf_zero(int id)
 		return 0;
 	}
 	if (rbufs[id].mapped) {
+		rbufs[id].cl_vnni_ready = 0;
 		memset(rbufs[id].p, 0, (size_t)rbufs[id].size);
+		if (rbufs[id].cl_shadow && rbufs[id].cl_buf_plus1 > 0)
+			nr_cl_buf_zero(rbufs[id].cl_buf_plus1 - 1, (uint64_t)rbufs[id].size);
 		return 0;
 	}
 	/* Never into the graph, even while one is being recorded: a recorded fill runs again
@@ -2102,6 +2231,7 @@ int xmx_buf_destroy(int id)
 	if (g.external_pending || g.resident_pending || g.transfer_pending)
 		FAIL("GPU submission still pending; buffer retained", -1);
 	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live) return 0;
+	if (rbufs[id].cl_shadow && g.cl_shadow_count > 0) g.cl_shadow_count--;
 	if (rbufs[id].cl_buf_plus1 > 0) nr_cl_buf_destroy(rbufs[id].cl_buf_plus1 - 1);
 	if (rbufs[id].mapped && rbufs[id].m) vkUnmapMemory(g.dev, rbufs[id].m);
 	if (rbufs[id].b) vkDestroyBuffer(g.dev, rbufs[id].b, NULL);
@@ -2260,7 +2390,7 @@ int xmx_rec_copy(int source, int target, unsigned long long bytes,
 	struct rbuf *a = &rbufs[source], *b = &rbufs[target];
 	if (g.cl_active && (g.rec_cl == 1 || !a->b || !b->b)) {
 		if (ensure_cl_rec()) return -1;
-		int cs = cl_buf_of(source), ct = cl_buf_of(target);
+		int cs = cl_buf_in(source), ct = cl_buf_out(target);
 		if (cs < 0 || ct < 0) FAIL("OpenCL copy buffer unavailable", -1);
 		if (nr_cl_rec_copy(cs, ct, source_offset, target_offset, bytes) != 0)
 			FAIL(nr_cl_error(), -1);
@@ -2510,7 +2640,7 @@ int xmx_rec_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K, unsign
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
 		int e4 = 0;
-		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
+		int ca = cl_buf_in(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_out(c);
 		if (ca < 0 || cb < 0 || cc < 0) FAIL("OpenCL GEMM buffer unavailable", -1);
 		if (nr_cl_rec_gemm(ca, cb, cc, e4, M, N, K, batch, sa, sb, sc, bt,
 				   lda, ldb, ldc, oa, ob, oc) != 0)
@@ -2535,8 +2665,8 @@ int xmx_rec_gemm_residual(int a, int b, int c, int skip, int cosine,
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
 		int e4 = 0;
-		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
-		int csk = cl_buf_of(skip), cco = cl_buf_of(cosine);
+		int ca = cl_buf_in(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_out(c);
+		int csk = cl_buf_in(skip), cco = cl_buf_in(cosine);
 		if (ca < 0 || cb < 0 || cc < 0 || csk < 0 || cco < 0)
 			FAIL("OpenCL residual GEMM buffer unavailable", -1);
 		if (nr_cl_rec_gemm_residual(ca, cb, cc, csk, cco, e4, M, N, K, flags) != 0)
@@ -2562,8 +2692,8 @@ int xmx_rec_gemm_window_residual(int a, int b, int c, int skip, int cosine,
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
 		int e4 = 0;
-		int ca = cl_buf_of(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_of(c);
-		int csk = cl_buf_of(skip), cco = cl_buf_of(cosine);
+		int ca = cl_buf_in(a), cb = cl_weight_of(b, K, N, &e4), cc = cl_buf_out(c);
+		int csk = cl_buf_in(skip), cco = cl_buf_in(cosine);
 		if (ca < 0 || cb < 0 || cc < 0 || csk < 0 || cco < 0)
 			FAIL("OpenCL window residual GEMM buffer unavailable", -1);
 		if (nr_cl_rec_gemm_window_residual(ca, cb, cc, csk, cco, e4, M, N, K, flags,
@@ -2620,8 +2750,8 @@ int xmx_rec_gemm_qkv(int a, int weight, int q, int k, int v, int scale,
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
 		int e4 = 0;
-		int ca = cl_buf_of(a), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
-		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cs = cl_buf_of(scale);
+		int ca = cl_buf_in(a), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
+		int cq = cl_buf_out(q), ck = cl_buf_out(k), cv = cl_buf_out(v), cs = cl_buf_in(scale);
 		if (ca < 0 || cw < 0 || cq < 0 || ck < 0 || cv < 0 || cs < 0)
 			FAIL("OpenCL QKV buffer unavailable", -1);
 		if (nr_cl_rec_gemm_qkv(ca, cw, cq, ck, cv, cs, e4, M, channels, heads, tokens, vit) != 0)
@@ -2648,8 +2778,8 @@ int xmx_rec_gemm_qkv_window(int image, int weight, int q, int k, int v, int scal
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
 		int e4 = 0;
-		int ci = cl_buf_of(image), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
-		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cs = cl_buf_of(scale);
+		int ci = cl_buf_in(image), cw = cl_weight_of(weight, channels, channels * 3u, &e4);
+		int cq = cl_buf_out(q), ck = cl_buf_out(k), cv = cl_buf_out(v), cs = cl_buf_in(scale);
 		if (ci < 0 || cw < 0 || cq < 0 || ck < 0 || cv < 0 || cs < 0)
 			FAIL("OpenCL window QKV buffer unavailable", -1);
 		if (nr_cl_rec_gemm_qkv_window(ci, cw, cq, ck, cv, cs, e4, M, channels, heads,
@@ -2672,7 +2802,7 @@ int xmx_rec_gemm_dual(int a, int b, int c, int half_copy, unsigned M, unsigned N
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("not recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int ca = cl_buf_of(a), cb = cl_buf_of(b), cc = cl_buf_of(c), ch = cl_buf_of(half_copy);
+		int ca = cl_buf_in(a), cb = cl_buf_in(b), cc = cl_buf_out(c), ch = cl_buf_out(half_copy);
 		if (ca < 0 || cb < 0 || cc < 0 || ch < 0) FAIL("OpenCL dual GEMM buffer unavailable", -1);
 		if (nr_cl_rec_gemm_dual(ca, cb, cc, ch, M, N, K) != 0) FAIL(nr_cl_error(), -1);
 		g.recorded += 2;
@@ -2689,8 +2819,8 @@ static int record_unary(unsigned kind, int a, int b, int c, int d, int second,
 	if (!g.recording) FAIL("not recording", 0);
 	if (g.cl_active && g.rec_cl != 0) {
 		if (ensure_cl_rec()) return -1;
-		int ca = cl_buf_of(a), cb = cl_buf_of(b), cc = cl_buf_of(c), cd = cl_buf_of(d);
-		int cs = second >= 0 ? cl_buf_of(second) : -1;
+		int ca = cl_buf_in(a), cb = cl_buf_in(b), cc = cl_buf_out(c), cd = cl_buf_in(d);
+		int cs = second >= 0 ? cl_buf_out(second) : -1;
 		if (ca < 0 || cc < 0 || (second >= 0 && cs < 0))
 			FAIL("OpenCL unary buffer unavailable", -1);
 		if (nr_cl_rec_unary(kind, ca, cb, cc, cd, cs, n, channels, p0, batch, sa, sb, sc, k) != 0)
@@ -2797,8 +2927,8 @@ int xmx_rec_window_attention(int q, int k, int v, int bias, int out,
 		if (merged > 1 || !g.recording) FAIL("window attention not ready for recording", 0);
 		if (!batches || !heads || batches % heads) FAIL("invalid attention batch/head count", 0);
 		if (ensure_cl_rec()) return -1;
-		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), co = cl_buf_of(out);
-		int cb = bias >= 0 ? cl_buf_of(bias) : -1;
+		int cq = cl_buf_in(q), ck = cl_buf_in(k), cv = cl_buf_in(v), co = cl_buf_out(out);
+		int cb = bias >= 0 ? cl_buf_in(bias) : -1;
 		if (cq < 0 || ck < 0 || cv < 0 || co < 0 || (bias >= 0 && cb < 0))
 			FAIL("OpenCL window attention buffer unavailable", -1);
 		if (nr_cl_rec_window_attention(cq, ck, cv, cb, co, batches, heads, merged) != 0)
@@ -3022,9 +3152,10 @@ int xmx_rec_window_block(int image, int qkv, int projection, int target, int bia
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("window block not ready for recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int ci = cl_buf_of(image), cq = cl_buf_of(qkv), cp = cl_buf_of(projection);
-		int ct = cl_buf_of(target), cb = cl_buf_of(bias), cc = cl_buf_of(cosine);
-		int cs = cl_buf_of(scale), cpl = pooled >= 0 ? cl_buf_of(pooled) : -1;
+		int ci = cl_buf_in(image), cq = cl_buf_in(qkv), cp = cl_buf_in(projection);
+		int ct = cl_buf_out(target), cb = cl_buf_in(bias), cc = cl_buf_in(cosine);
+		int cs = cl_buf_in(scale);
+		int cpl = pooled >= 0 ? ((flags & 0x800000u) ? cl_buf_out(pooled) : cl_buf_in(pooled)) : -1;
 		if (ci < 0 || cq < 0 || cp < 0 || ct < 0 || cb < 0 || cc < 0 || cs < 0 ||
 		    ((flags & 0x1800000u) && cpl < 0))
 			FAIL("OpenCL window block buffer unavailable", -1);
@@ -3165,7 +3296,7 @@ int xmx_rec_global_attention(int q, int k, int v, int merged, unsigned rows,
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("global attention not ready for recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int cq = cl_buf_of(q), ck = cl_buf_of(k), cv = cl_buf_of(v), cm = cl_buf_of(merged);
+		int cq = cl_buf_in(q), ck = cl_buf_in(k), cv = cl_buf_in(v), cm = cl_buf_out(merged);
 		if (cq < 0 || ck < 0 || cv < 0 || cm < 0)
 			FAIL("OpenCL global attention buffer unavailable", -1);
 		if (nr_cl_rec_global_attention(cq, ck, cv, cm, rows, tokens, heads) != 0)
@@ -3215,8 +3346,8 @@ int xmx_rec_ffn(int a, int expand, int projection, int out, int skip, int cosine
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int ca = cl_buf_of(a), ce = cl_buf_of(expand), cp = cl_buf_of(projection), co = cl_buf_of(out);
-		int csk = skip >= 0 ? cl_buf_of(skip) : -1, cco = cosine >= 0 ? cl_buf_of(cosine) : -1;
+		int ca = cl_buf_in(a), ce = cl_buf_in(expand), cp = cl_buf_in(projection), co = cl_buf_out(out);
+		int csk = skip >= 0 ? cl_buf_in(skip) : -1, cco = cosine >= 0 ? cl_buf_in(cosine) : -1;
 		if (ca < 0 || ce < 0 || cp < 0 || co < 0 || (skip >= 0 && (csk < 0 || cco < 0)))
 			FAIL("OpenCL fused FFN buffer unavailable", -1);
 		if (nr_cl_rec_ffn(ca, ce, cp, co, csk, cco, M, cin, hidden, groups, flags) != 0)
@@ -3283,8 +3414,8 @@ int xmx_rec_ffn_merge(int source, int skip, int sincos, int expand, int projecti
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int cs = cl_buf_of(source), csk = cl_buf_of(skip), csc = cl_buf_of(sincos);
-		int ce = cl_buf_of(expand), cp = cl_buf_of(projection), co = cl_buf_of(out), cco = cl_buf_of(cosine);
+		int cs = cl_buf_in(source), csk = cl_buf_in(skip), csc = cl_buf_in(sincos);
+		int ce = cl_buf_in(expand), cp = cl_buf_in(projection), co = cl_buf_out(out), cco = cl_buf_in(cosine);
 		if (cs < 0 || csk < 0 || csc < 0 || ce < 0 || cp < 0 || co < 0 || cco < 0)
 			FAIL("OpenCL merged FFN buffer unavailable", -1);
 		if (nr_cl_rec_ffn_merge(cs, csk, csc, ce, cp, co, cco, height, width, source_width, flags) != 0)
@@ -3333,8 +3464,8 @@ int xmx_rec_ffn_stem(int features, int adapter, int expand, int projection, int 
 	if (g.cl_active && g.rec_cl != 0) {
 		if (!g.recording) FAIL("fused feed-forward not ready for recording", 0);
 		if (ensure_cl_rec()) return -1;
-		int cf = cl_buf_of(features), cad = cl_buf_of(adapter), ce = cl_buf_of(expand);
-		int cp = cl_buf_of(projection), co = cl_buf_of(out), cco = cl_buf_of(cosine);
+		int cf = cl_buf_in(features), cad = cl_buf_in(adapter), ce = cl_buf_in(expand);
+		int cp = cl_buf_in(projection), co = cl_buf_out(out), cco = cl_buf_in(cosine);
 		if (cf < 0 || cad < 0 || ce < 0 || cp < 0 || co < 0 || cco < 0)
 			FAIL("OpenCL stem FFN buffer unavailable", -1);
 		if (nr_cl_rec_ffn_stem(cf, cad, ce, cp, co, cco, M, flags) != 0)
@@ -3440,9 +3571,10 @@ int xmx_submit(void)
 	if (g.rec_cl == 1) {
 		g.rec_cl = 0;
 		vkResetCommandBuffer(g.rcb, 0);
+		if (cl_sync_shadows_in()) return -1;
 		int passes = 0;
 		if (nr_cl_submit(&passes) < 0) FAIL(nr_cl_error(), -1);
-		cl_sync_shadows();
+		if (cl_sync_shadows_out()) return -1;
 		return passes;
 	}
 	g.rec_cl = 0;
@@ -3506,9 +3638,10 @@ int xmx_graph_run(int id)
 	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1))
 		FAIL("graph is not live", 0);
 	if (graphs[id].cl_id_plus1 > 0) {
+		if (cl_sync_shadows_in()) return -1;
 		int passes = nr_cl_graph_run(graphs[id].cl_id_plus1 - 1);
 		if (passes < 0) FAIL(nr_cl_error(), -1);
-		cl_sync_shadows();
+		if (cl_sync_shadows_out()) return -1;
 		return passes;
 	}
 	int passes = submit_commands(graphs[id].commands, graphs[id].passes);
@@ -4167,11 +4300,12 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 					return -1;
 				wait_consumed = 1;
 			}
+			if (cl_sync_shadows_in()) { batch_clear(); return -1; }
 			if (nr_cl_graph_run(batch.cl_id_plus1[i] - 1) < 0) {
 				batch_clear();
 				FAIL(nr_cl_error(), -1);
 			}
-			cl_sync_shadows();
+			if (cl_sync_shadows_out()) { batch_clear(); return -1; }
 			i++;
 		} else {
 			int start = i;

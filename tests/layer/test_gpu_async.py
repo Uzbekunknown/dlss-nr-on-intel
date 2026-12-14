@@ -62,8 +62,9 @@ def validation_issues(text):
 
 
 def start_daemon(sock):
+    settings = str(pathlib.Path(sock).parent / "nr_settings.json")
     proc = subprocess.Popen(
-        [str(DAEMON), "--socket", sock, "--root", str(ROOT),
+        [str(DAEMON), "--socket", sock, "--settings", settings, "--root", str(ROOT),
          "--preset", "B", "--render-scale", "0.4", "--temporal", "0", "--quiet"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )

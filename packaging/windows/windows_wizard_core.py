@@ -51,10 +51,10 @@ PROXIES = {"x64": "nr_vulkan_proxy.dll", "x86": "nr_vulkan_proxy32.dll"}
 PROXY_NAME = "vulkan-1.dll"
 ENV_FILE = "nr-env.txt"
 # The variables set_pacing rewrites in ENV_FILE (Profile.nr_async, nr_every, gpu_image_path,
-# preset, change_metric and prefer_tiled), and the most presents one network frame may cover in
-# the window.
+# preset, change_metric, prefer_tiled and opencl_xe2), and the most presents one network frame
+# may cover in the window.
 PACING = ("NR_LAYER_LIVE", "NR_LAYER_ASYNC", "NR_GPU_IMAGE", "NR_GPU_TRANSPORT", "NR_GPU_ONLY",
-          "NR_PRESET", "NR_CHANGE_METRIC", "XMX_PREFER_TILED")
+          "NR_PRESET", "NR_CHANGE_METRIC", "XMX_PREFER_TILED", "XMX_OPENCL")
 MAX_EVERY = 4
 # The networks nvngx_dlssnr.dll carries, which NR_PRESET picks (notes/phase72-preset-b.md): A, the
 # original, and B, the faster one, from 310.9.16.0 on. Each one's logical weights, and their count.
@@ -184,6 +184,9 @@ class Profile:
     # slower; the same picture either way, and slower on Arc B-series and Core Ultra. Off unless
     # asked for (the owner, 2026-11-18), until A-series reports say what it gives.
     prefer_tiled: bool = False
+    # XMX_OPENCL: opt-in Intel Xe2 OpenCL 3.0 backend (2D-Block-IO + DPAS, bit-exact E4M3).
+    # Loads OpenCL.dll at runtime and falls back cleanly to Vulkan if unavailable or non-Xe2.
+    opencl_xe2: bool = False
     # For DirectX 12, the experimental speed-up: the network answers every other frame at most and
     # its change is carried along the game's motion to the frames between (XESS_SETTINGS' `cache=`,
     # src/xess/nr_xess.c). Off unless chosen.
@@ -211,7 +214,7 @@ class Profile:
                 "nr_async": self.nr_async, "nr_every": self.nr_every,
                 "gpu_image_path": self.gpu_image_path, "preset": self.preset,
                 "upscaler": self.upscaler, "change_metric": self.change_metric,
-                "prefer_tiled": self.prefer_tiled,
+                "prefer_tiled": self.prefer_tiled, "opencl_xe2": self.opencl_xe2,
                 "menu_graphs": self.menu_graphs, "menu_counter": self.menu_counter,
                 "nr_cache": self.nr_cache, "nr_cache_fade": self.nr_cache_fade}
 
@@ -249,6 +252,10 @@ class Profile:
         prefer_tiled = values.get("prefer_tiled", False)
         if not isinstance(prefer_tiled, bool):
             raise ValueError("prefer_tiled must be a boolean")
+        # A profile from before the OpenCL Xe2 toggle ran Vulkan compute: off.
+        opencl_xe2 = values.get("opencl_xe2", False)
+        if not isinstance(opencl_xe2, bool):
+            raise ValueError("opencl_xe2 must be a boolean")
         # The panel's two preferences, which `to_dict` writes and this must read back: a
         # profile that carried them and came back through a pacing save used to return
         # with the defaults, so `discover` handed the window a stale counter place.
@@ -279,7 +286,8 @@ class Profile:
                    steam_app_id=str(values.get("steam_app_id") or ""),
                    nr_async=pipelined, nr_every=every, gpu_image_path=gpu_image_path,
                    preset=preset, upscaler=upscaler, change_metric=change_metric,
-                   prefer_tiled=prefer_tiled, menu_graphs=graphs, menu_counter=counter, nr_cache=cached,
+                   prefer_tiled=prefer_tiled, opencl_xe2=opencl_xe2,
+                   menu_graphs=graphs, menu_counter=counter, nr_cache=cached,
                    nr_cache_fade=faded)
 
 
@@ -591,6 +599,7 @@ def layer_environment(profile):
     values["NR_CHANGE_METRIC"] = "1" if profile.change_metric else "0"
     # The daemon's libxmx reads it at start; said either way, as the change metric is.
     values["XMX_PREFER_TILED"] = "1" if profile.prefer_tiled else "0"
+    values["XMX_OPENCL"] = "1" if profile.opencl_xe2 else "0"
     return values
 
 

@@ -1163,6 +1163,39 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(values()["XMX_PREFER_TILED"], "0")
         self.assertTrue(core.uninstall(self.profile)["ok"])
 
+    def test_opencl_xe2_is_off_unless_the_experimental_switch_asks_for_it(self):
+        # Off by default, and a profile from before the switch runs Vulkan compute.
+        self.assertFalse(self.profile.opencl_xe2)
+        old = self.profile.to_dict()
+        del old["opencl_xe2"]
+        self.assertEqual(core.Profile.from_dict(old), self.profile)
+        for value in ("1", 1, None, ["yes"]):
+            with self.assertRaises(ValueError, msg=value):
+                core.Profile.from_dict({**old, "opencl_xe2": value})
+        # Explicit 0 overrides an inherited XMX_OPENCL=1 when the switch is off.
+        with patch.dict(os.environ, {"XMX_OPENCL": "1"}):
+            self.assertEqual(core.runtime_env(self.profile)["XMX_OPENCL"], "0")
+        ocl = replace(self.profile, opencl_xe2=True)
+        self.assertEqual(core.Profile.from_dict(ocl.to_dict()), ocl)
+        self.assertEqual(core.layer_environment(ocl)["XMX_OPENCL"], "1")
+        # The switch reaches an installed game's nr-env.txt via set_pacing, and reverts cleanly.
+        self.assertTrue(core.install(self.profile)["ok"])
+        path = core.installed_path(self.profile) / core.ENV_FILE
+
+        def values():
+            return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines()
+                        if "=" in line and not line.startswith("#"))
+
+        self.assertEqual(values()["XMX_OPENCL"], "0")
+        others = {k: v for k, v in values().items() if k != "XMX_OPENCL"}
+        self.assertTrue(core.set_pacing(ocl)["applied"])
+        self.assertTrue(core.load_profile(self.root).opencl_xe2)
+        self.assertEqual(values()["XMX_OPENCL"], "1")
+        self.assertEqual({k: v for k, v in values().items() if k != "XMX_OPENCL"}, others)
+        core.set_pacing(self.profile)
+        self.assertEqual(values()["XMX_OPENCL"], "0")
+        self.assertTrue(core.uninstall(self.profile)["ok"])
+
     def preset_b_weights(self):
         return self.root / core.PRESETS["B"][0]
 

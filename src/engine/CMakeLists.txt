@@ -1,6 +1,6 @@
 # Core Vulkan cooperative-matrix GPU inference engine (`libxmx` + C runtime library).
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
   set(NR_OPENCL_XE2_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_src.h")
   add_custom_command(
     OUTPUT "${NR_OPENCL_XE2_SRC_H}"

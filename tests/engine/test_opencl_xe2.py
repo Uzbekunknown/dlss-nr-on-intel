@@ -53,12 +53,18 @@ def check(name, ok, detail=""):
 
 
 def has_xe2_opencl():
-    if sys.platform != "linux":
-        return False, "Linux only"
-    try:
-        lib = ctypes.CDLL("libOpenCL.so.1")
-    except OSError:
-        return False, "libOpenCL.so.1 not installed"
+    if sys.platform == "linux":
+        try:
+            lib = ctypes.CDLL("libOpenCL.so.1")
+        except OSError:
+            return False, "libOpenCL.so.1 not installed"
+    elif sys.platform == "win32":
+        try:
+            lib = ctypes.WinDLL("OpenCL.dll")
+        except OSError:
+            return False, "OpenCL.dll not installed"
+    else:
+        return False, f"unsupported platform {sys.platform}"
     lib.clGetPlatformIDs.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
     lib.clGetDeviceIDs.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_uint,
                                    ctypes.c_void_p, ctypes.c_void_p]
@@ -81,13 +87,12 @@ def has_xe2_opencl():
             lib.clGetDeviceInfo(devs[j], 0x1030, sz, buf, None)
             exts = buf.value.decode("utf-8", "replace")
             if ("cl_intel_subgroup_2d_block_io" in exts and
-                    "cl_intel_subgroup_matrix_multiply_accumulate" in exts and
-                    "cl_khr_external_memory" in exts):
+                    "cl_intel_subgroup_matrix_multiply_accumulate" in exts):
                 return True, ""
-    return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS + external memory"
+    return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS"
 
 
-def run_net_c(height, width, seed, opencl):
+def run_net_c(height, width, seed, opencl, no_extmem=False):
     sys.path.insert(0, str(ROOT / "src" / "ref"))
     import nr_frame  # noqa: E402
     rng = np.random.default_rng(seed)
@@ -102,6 +107,10 @@ def run_net_c(height, width, seed, opencl):
             env["XMX_OPENCL"] = "1"
         else:
             env.pop("XMX_OPENCL", None)
+        if no_extmem:
+            env["XMX_OPENCL_NO_EXTMEM"] = "1"
+        else:
+            env.pop("XMX_OPENCL_NO_EXTMEM", None)
         proc = subprocess.run(
             [str(TEST_NET_C), "--run-head", str(ROOT / "work"), str(WEIGHTS_B),
              str(height), str(width), str(in_path), str(out_path)],
@@ -140,8 +149,10 @@ def main():
             return SKIP
 
     print("test_opencl_xe2: OpenCL Xe2 backend bit-exactness & live daemon checks")
+    vk_ref = {}
     for h, w in ((320, 320), (288, 512)):
         vk_arr, _ = run_net_c(h, w, 101, opencl=False)
+        vk_ref[(h, w)] = vk_arr
         cl_arr, cl_err = run_net_c(h, w, 101, opencl=True)
         active = "OpenCL Xe2 backend active" in cl_err
         check(f"Preset B {w}x{h} activates OpenCL Xe2", active)
@@ -152,12 +163,31 @@ def main():
               vk_arr.shape == cl_arr.shape and max_err == 0.0,
               f"max_err={max_err:.6f} exact={exact:.3f}%")
 
+    # Verify Tier 2 shadow-sync fallback (used on drivers without external memory import)
+    sh_arr, sh_err = run_net_c(288, 512, 101, opencl=True, no_extmem=True)
+    check("Preset B 512x288 activates OpenCL Xe2 (host-shadow fallback)",
+          "OpenCL Xe2 backend active" in sh_err and "interop=host-shadow" in sh_err)
+    sh_diff = np.abs(vk_ref[(288, 512)] - sh_arr)
+    sh_max = float(sh_diff.max()) if sh_diff.size else -1.0
+    sh_exact = 100.0 * float(np.mean(sh_diff == 0)) if sh_diff.size else 0.0
+    check("Preset B 512x288 bit-exact vs Vulkan (host-shadow fallback)",
+          vk_ref[(288, 512)].shape == sh_arr.shape and sh_max == 0.0,
+          f"max_err={sh_max:.6f} exact={sh_exact:.3f}%")
+
+    if sys.platform != "linux":
+        if FAILURES:
+            print(f"\n{len(FAILURES)} FAILED: " + ", ".join(FAILURES))
+            return 1
+        print("\nall OpenCL Xe2 checks passed")
+        return 0
+
     # Live daemon + layer check with XMX_OPENCL=1 + NR_LAYER_GPU_ASYNC=1 + XMX_QUEUE_FAMILY=compute
     with tempfile.TemporaryDirectory() as td:
         sock = str(pathlib.Path(td) / "nr.sock")
+        settings = str(pathlib.Path(td) / "nr_settings.json")
         denv = dict(os.environ, XMX_OPENCL="1", XMX_QUEUE_FAMILY="compute")
         d = subprocess.Popen(
-            [str(DAEMON), "--socket", sock, "--root", str(ROOT),
+            [str(DAEMON), "--socket", sock, "--settings", settings, "--root", str(ROOT),
              "--preset", "B", "--render-scale", "0.4", "--temporal", "0", "--quiet"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=denv,
         )

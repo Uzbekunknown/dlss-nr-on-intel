@@ -2,19 +2,31 @@
  * nr_opencl_xe2.c — Optional Intel Xe2 OpenCL 3.0 backend (2D-Block-IO + SG16 DPAS)
  * for libxmx. Opt-in via XMX_OPENCL=1 (bit-exact E4M3) or XMX_OPENCL=fast (no-e4m3).
  */
+#ifdef _WIN32
+#define _CRT_SECURE_NO_WARNINGS
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include "nr_opencl_xe2.h"
 
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#define CL_API_CALL __stdcall
+#else
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define CL_API_CALL
+#endif
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "nr_opencl_xe2_src.h"
 
@@ -47,49 +59,54 @@ typedef uintptr_t cl_properties;
 #define CL_PROFILING_COMMAND_SUBMIT 0x1281
 #define CL_PROFILING_COMMAND_START 0x1282
 #define CL_PROFILING_COMMAND_END 0x1283
+#define CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR 0x204F
+#define CL_MEM_DEVICE_HANDLE_LIST_KHR 0x2051
+#define CL_MEM_DEVICE_HANDLE_LIST_END_KHR 0
+#define CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR 0x2061
+#define CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR 0x2062
 #define CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR 0x2067
 
-typedef cl_int (*pfn_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
-typedef cl_int (*pfn_clGetDeviceIDs)(cl_platform_id, cl_ulong, cl_uint, cl_device_id *, cl_uint *);
-typedef cl_int (*pfn_clGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
-typedef cl_context (*pfn_clCreateContext)(const cl_properties *, cl_uint, const cl_device_id *,
-					  void (*)(const char *, const void *, size_t, void *),
-					  void *, cl_int *);
-typedef cl_command_queue (*pfn_clCreateCommandQueueWithProperties)(cl_context, cl_device_id,
-								   const cl_properties *, cl_int *);
-typedef cl_program (*pfn_clCreateProgramWithSource)(cl_context, cl_uint, const char **,
-						    const size_t *, cl_int *);
-typedef cl_program (*pfn_clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id *,
-						    const size_t *, const unsigned char **,
-						    cl_int *, cl_int *);
-typedef cl_int (*pfn_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *,
-				     void (*)(cl_program, void *), void *);
-typedef cl_int (*pfn_clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void *,
-					    size_t *);
-typedef cl_int (*pfn_clGetProgramInfo)(cl_program, cl_uint, size_t, void *, size_t *);
-typedef cl_int (*pfn_clReleaseProgram)(cl_program);
-typedef cl_kernel (*pfn_clCreateKernel)(cl_program, const char *, cl_int *);
-typedef cl_kernel (*pfn_clCloneKernel)(cl_kernel, cl_int *);
-typedef cl_int (*pfn_clReleaseKernel)(cl_kernel);
-typedef cl_int (*pfn_clSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
-typedef cl_mem (*pfn_clCreateBuffer)(cl_context, cl_ulong, size_t, void *, cl_int *);
-typedef cl_mem (*pfn_clCreateBufferWithProperties)(cl_context, const cl_properties *, cl_ulong,
-						   size_t, void *, cl_int *);
-typedef cl_int (*pfn_clReleaseMemObject)(cl_mem);
-typedef cl_int (*pfn_clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
-					   const void *, cl_uint, const cl_event *, cl_event *);
-typedef cl_int (*pfn_clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
-					  void *, cl_uint, const cl_event *, cl_event *);
-typedef cl_int (*pfn_clEnqueueFillBuffer)(cl_command_queue, cl_mem, const void *, size_t, size_t,
-					  size_t, cl_uint, const cl_event *, cl_event *);
-typedef cl_int (*pfn_clEnqueueCopyBuffer)(cl_command_queue, cl_mem, cl_mem, size_t, size_t, size_t,
-					  cl_uint, const cl_event *, cl_event *);
-typedef cl_int (*pfn_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t *,
-					     const size_t *, const size_t *, cl_uint,
-					     const cl_event *, cl_event *);
-typedef cl_int (*pfn_clFinish)(cl_command_queue);
-typedef cl_int (*pfn_clGetEventProfilingInfo)(cl_event, cl_uint, size_t, void *, size_t *);
-typedef cl_int (*pfn_clReleaseEvent)(cl_event);
+typedef cl_int (CL_API_CALL *pfn_clGetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
+typedef cl_int (CL_API_CALL *pfn_clGetDeviceIDs)(cl_platform_id, cl_ulong, cl_uint, cl_device_id *, cl_uint *);
+typedef cl_int (CL_API_CALL *pfn_clGetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
+typedef cl_context (CL_API_CALL *pfn_clCreateContext)(const cl_properties *, cl_uint, const cl_device_id *,
+						      void (CL_API_CALL *)(const char *, const void *, size_t, void *),
+						      void *, cl_int *);
+typedef cl_command_queue (CL_API_CALL *pfn_clCreateCommandQueueWithProperties)(cl_context, cl_device_id,
+									       const cl_properties *, cl_int *);
+typedef cl_program (CL_API_CALL *pfn_clCreateProgramWithSource)(cl_context, cl_uint, const char **,
+								const size_t *, cl_int *);
+typedef cl_program (CL_API_CALL *pfn_clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id *,
+								const size_t *, const unsigned char **,
+								cl_int *, cl_int *);
+typedef cl_int (CL_API_CALL *pfn_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *,
+						 void (CL_API_CALL *)(cl_program, void *), void *);
+typedef cl_int (CL_API_CALL *pfn_clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void *,
+							size_t *);
+typedef cl_int (CL_API_CALL *pfn_clGetProgramInfo)(cl_program, cl_uint, size_t, void *, size_t *);
+typedef cl_int (CL_API_CALL *pfn_clReleaseProgram)(cl_program);
+typedef cl_kernel (CL_API_CALL *pfn_clCreateKernel)(cl_program, const char *, cl_int *);
+typedef cl_kernel (CL_API_CALL *pfn_clCloneKernel)(cl_kernel, cl_int *);
+typedef cl_int (CL_API_CALL *pfn_clReleaseKernel)(cl_kernel);
+typedef cl_int (CL_API_CALL *pfn_clSetKernelArg)(cl_kernel, cl_uint, size_t, const void *);
+typedef cl_mem (CL_API_CALL *pfn_clCreateBuffer)(cl_context, cl_ulong, size_t, void *, cl_int *);
+typedef cl_mem (CL_API_CALL *pfn_clCreateBufferWithProperties)(cl_context, const cl_properties *, cl_ulong,
+							       size_t, void *, cl_int *);
+typedef cl_int (CL_API_CALL *pfn_clReleaseMemObject)(cl_mem);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
+						       const void *, cl_uint, const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueReadBuffer)(cl_command_queue, cl_mem, cl_uint, size_t, size_t,
+						      void *, cl_uint, const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueFillBuffer)(cl_command_queue, cl_mem, const void *, size_t, size_t,
+						      size_t, cl_uint, const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueCopyBuffer)(cl_command_queue, cl_mem, cl_mem, size_t, size_t, size_t,
+						      cl_uint, const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t *,
+							 const size_t *, const size_t *, cl_uint,
+							 const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clFinish)(cl_command_queue);
+typedef cl_int (CL_API_CALL *pfn_clGetEventProfilingInfo)(cl_event, cl_uint, size_t, void *, size_t *);
+typedef cl_int (CL_API_CALL *pfn_clReleaseEvent)(cl_event);
 
 enum {
 	K_GEMM_FP16 = 0,
@@ -191,9 +208,15 @@ static struct {
 	int initialized;
 	int active;
 	int no_e4m3;
+	int ext_mem_mode; /* 0 = shadow fallback, 1 = DMA-BUF/Win32-NT, 2 = Win32-KMT */
+	cl_properties ext_mem_prop;
 	int profile;
 	int prof_runs;
+#ifdef _WIN32
+	HMODULE dl;
+#else
 	void *dl;
+#endif
 	cl_device_id dev;
 	cl_context ctx;
 	cl_command_queue q;
@@ -253,6 +276,33 @@ static void cl_set_err(const char *fmt, ...)
 
 const char *nr_cl_error(void) { return cl.err[0] ? cl.err : "unknown OpenCL error"; }
 int nr_cl_active(void) { return cl.active; }
+int nr_cl_has_ext_mem(void) { return cl.ext_mem_mode; }
+
+/* ---- Helpers to construct cl_arg lists ---- */
+static inline struct cl_arg A_BUF(int id) { struct cl_arg a = {1, id, 0, {0}}; return a; }
+static inline struct cl_arg A_I32(int32_t v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.i32 = v; return a; }
+static inline struct cl_arg A_U32(uint32_t v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.u32 = v; return a; }
+static inline struct cl_arg A_F32(float v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.f32 = v; return a; }
+
+/* Measured per-kernel GRF preference on Intel Xe2: kernels that fit cleanly in 128-GRF
+ * with higher thread occupancy use prog_auto; wide-tile GEMM/FFN kernels use 256-GRF. */
+static int kernel_uses_256_grf(int kid)
+{
+	switch (kid) {
+	case K_GEMM_FP16:
+	case K_GEMM_E4M3:
+	case K_GEMM_E4M3_64X32:
+	case K_GEMM_E4M3_REV:
+	case K_QKV_VIT_E4M3_64X32:
+	case K_QKV_WIN_E4M3:
+	case K_FFN_C32:
+	case K_FFN_MERGE:
+	case K_FFN_BRANCHED:
+		return 1;
+	default:
+		return 0;
+	}
+}
 
 static uint64_t fnv1a64(const void *data, size_t len, uint64_t seed)
 {
@@ -274,9 +324,17 @@ static cl_program build_or_load_program(const char *opts, const char *tag, int *
 	h = fnv1a64(cl.dev_name, strlen(cl.dev_name), h);
 	h = fnv1a64(cl.drv_ver, strlen(cl.drv_ver), h);
 
-	char cache_path[256];
+	char cache_path[512];
+#ifdef _WIN32
+	char tmp_dir[MAX_PATH];
+	DWORD ntmp = GetTempPathA((DWORD)sizeof tmp_dir, tmp_dir);
+	if (ntmp == 0 || ntmp >= sizeof tmp_dir) snprintf(tmp_dir, sizeof tmp_dir, ".");
+	snprintf(cache_path, sizeof cache_path, "%snr_xe2_cl_%s_%016llx.bin",
+		 tmp_dir, tag, (unsigned long long)h);
+#else
 	snprintf(cache_path, sizeof cache_path, "/tmp/nr_xe2_cl_%u_%s_%016llx.bin",
 		 (unsigned)getuid(), tag, (unsigned long long)h);
+#endif
 
 	/* 1. Try disk binary cache first (<30 ms warm start). */
 	FILE *fp = fopen(cache_path, "rb");
@@ -343,16 +401,29 @@ static cl_program build_or_load_program(const char *opts, const char *tag, int *
 		if (bin) {
 			unsigned char *ptrs[1] = { bin };
 			if (cl.GetProgramInfo(p, CL_PROGRAM_BINARIES, sizeof ptrs, ptrs, NULL) == CL_SUCCESS) {
-				char tmp_path[280];
+				char tmp_path[560];
+#ifdef _WIN32
+				snprintf(tmp_path, sizeof tmp_path, "%s.%d.tmp", cache_path, _getpid());
+#else
 				snprintf(tmp_path, sizeof tmp_path, "%s.%d.tmp", cache_path, (int)getpid());
+#endif
 				FILE *wf = fopen(tmp_path, "wb");
 				if (wf) {
 					if (fwrite(bin, 1, bin_sz, wf) == bin_sz) {
 						fclose(wf);
+#ifdef _WIN32
+						if (!MoveFileExA(tmp_path, cache_path, MOVEFILE_REPLACE_EXISTING))
+							DeleteFileA(tmp_path);
+#else
 						if (rename(tmp_path, cache_path) != 0) unlink(tmp_path);
+#endif
 					} else {
 						fclose(wf);
+#ifdef _WIN32
+						DeleteFileA(tmp_path);
+#else
 						unlink(tmp_path);
+#endif
 					}
 				}
 			}
@@ -374,17 +445,35 @@ int nr_cl_init(void)
 	if (!strcmp(env, "fast") || !strcmp(env, "no-e4m3")) cl.no_e4m3 = 1;
 	const char *penv = getenv("XMX_CL_PROFILE");
 	if (penv && *penv && strcmp(penv, "0") != 0) cl.profile = atoi(penv) > 0 ? atoi(penv) : 1;
+	const char *noext_env = getenv("XMX_OPENCL_NO_EXTMEM");
+	int disable_extmem = (noext_env && *noext_env && strcmp(noext_env, "0") != 0);
 
+#ifdef _WIN32
+	cl.dl = LoadLibraryA("OpenCL.dll");
+	if (!cl.dl) {
+		fprintf(stderr, "libxmx: XMX_OPENCL requested but OpenCL.dll not found; using Vulkan\n");
+		return 0;
+	}
+#define LOAD_SYM_OPT(field, name) do { \
+	FARPROC _sym = GetProcAddress(cl.dl, name); \
+	if (_sym) memcpy(&cl.field, &_sym, sizeof cl.field); \
+} while (0)
+#else
 	cl.dl = dlopen("libOpenCL.so.1", RTLD_LAZY);
 	if (!cl.dl) {
 		fprintf(stderr, "libxmx: XMX_OPENCL requested but libOpenCL.so.1 not found; using Vulkan\n");
 		return 0;
 	}
+#define LOAD_SYM_OPT(field, name) do { \
+	void *_sym = dlsym(cl.dl, name); \
+	if (_sym) memcpy(&cl.field, &_sym, sizeof cl.field); \
+} while (0)
+#endif
 
 #define LOAD_SYM(field, name) do { \
-	*(void **)(&cl.field) = dlsym(cl.dl, name); \
+	LOAD_SYM_OPT(field, name); \
 	if (!cl.field) { \
-		fprintf(stderr, "libxmx: libOpenCL missing %s; using Vulkan\n", name); \
+		fprintf(stderr, "libxmx: OpenCL runtime missing %s; using Vulkan\n", name); \
 		return 0; \
 	} \
 } while (0)
@@ -404,7 +493,7 @@ int nr_cl_init(void)
 	LOAD_SYM(ReleaseKernel, "clReleaseKernel");
 	LOAD_SYM(SetKernelArg, "clSetKernelArg");
 	LOAD_SYM(CreateBuffer, "clCreateBuffer");
-	LOAD_SYM(CreateBufferWithProperties, "clCreateBufferWithProperties");
+	LOAD_SYM_OPT(CreateBufferWithProperties, "clCreateBufferWithProperties");
 	LOAD_SYM(ReleaseMemObject, "clReleaseMemObject");
 	LOAD_SYM(EnqueueWriteBuffer, "clEnqueueWriteBuffer");
 	LOAD_SYM(EnqueueReadBuffer, "clEnqueueReadBuffer");
@@ -415,6 +504,7 @@ int nr_cl_init(void)
 	LOAD_SYM(GetEventProfilingInfo, "clGetEventProfilingInfo");
 	LOAD_SYM(ReleaseEvent, "clReleaseEvent");
 #undef LOAD_SYM
+#undef LOAD_SYM_OPT
 
 	cl_platform_id plats[16];
 	cl_uint np = 0;
@@ -424,6 +514,8 @@ int nr_cl_init(void)
 	}
 
 	cl_device_id chosen = NULL;
+	int chosen_ext_mode = 0;
+	cl_properties chosen_ext_prop = 0;
 	for (cl_uint pi = 0; pi < np && !chosen; ++pi) {
 		cl_device_id devs[16];
 		cl_uint nd = 0;
@@ -436,21 +528,56 @@ int nr_cl_init(void)
 			char *exts = (char *)calloc(esz + 1, 1);
 			if (!exts) continue;
 			cl.GetDeviceInfo(devs[di], CL_DEVICE_EXTENSIONS, esz, exts, NULL);
-			int ok = strstr(exts, "cl_intel_subgroup_2d_block_io") != NULL &&
-				 strstr(exts, "cl_intel_subgroup_matrix_multiply_accumulate") != NULL &&
-				 strstr(exts, "cl_khr_external_memory") != NULL;
+			int core_ok = strstr(exts, "cl_intel_subgroup_2d_block_io") != NULL &&
+				      strstr(exts, "cl_intel_subgroup_matrix_multiply_accumulate") != NULL;
+			int has_khr_ext = strstr(exts, "cl_khr_external_memory") != NULL &&
+					  cl.CreateBufferWithProperties != NULL && !disable_extmem;
+#ifdef _WIN32
+			int has_win32_ext = strstr(exts, "cl_khr_external_memory_win32") != NULL;
+#endif
 			free(exts);
-			if (ok) {
-				chosen = devs[di];
-				break;
+			if (!core_ok) continue;
+			chosen = devs[di];
+			if (has_khr_ext) {
+#ifdef _WIN32
+				cl_uint htypes[16];
+				size_t hsz = 0;
+				int found_nt = 0, found_kmt = 0;
+				if (cl.GetDeviceInfo(devs[di], CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR,
+						     sizeof htypes, htypes, &hsz) == CL_SUCCESS &&
+				    hsz >= sizeof(cl_uint)) {
+					size_t nh = hsz / sizeof(cl_uint);
+					for (size_t hi = 0; hi < nh; ++hi) {
+						if (htypes[hi] == CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR)
+							found_nt = 1;
+						else if (htypes[hi] == CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR)
+							found_kmt = 1;
+					}
+				} else if (has_win32_ext) {
+					found_nt = 1;
+				}
+				if (found_nt) {
+					chosen_ext_mode = 1;
+					chosen_ext_prop = CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR;
+				} else if (found_kmt) {
+					chosen_ext_mode = 2;
+					chosen_ext_prop = CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR;
+				}
+#else
+				chosen_ext_mode = 1;
+				chosen_ext_prop = CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR;
+#endif
 			}
+			break;
 		}
 	}
 	if (!chosen) {
-		fprintf(stderr, "libxmx: no OpenCL GPU with Xe2 2D-Block-IO + DPAS + DMA-BUF; using Vulkan\n");
+		fprintf(stderr, "libxmx: no OpenCL GPU with Xe2 2D-Block-IO + DPAS; using Vulkan\n");
 		return 0;
 	}
 	cl.dev = chosen;
+	cl.ext_mem_mode = chosen_ext_mode;
+	cl.ext_mem_prop = chosen_ext_prop;
 	cl.GetDeviceInfo(cl.dev, CL_DEVICE_NAME, sizeof cl.dev_name - 1, cl.dev_name, NULL);
 	cl.GetDeviceInfo(cl.dev, CL_DRIVER_VERSION, sizeof cl.drv_ver - 1, cl.drv_ver, NULL);
 
@@ -479,21 +606,8 @@ int nr_cl_init(void)
 		return 0;
 	}
 
-	/* Measured per-kernel GRF preference on Intel Xe2: kernels that fit cleanly in 128-GRF
-	 * with higher thread occupancy use prog_auto; wide-tile GEMM/FFN kernels use 256-GRF. */
-	static const unsigned char USE_256[K_COUNT] = {
-		[K_GEMM_FP16] = 1,
-		[K_GEMM_E4M3] = 1,
-		[K_GEMM_E4M3_64X32] = 1,
-		[K_GEMM_E4M3_REV] = 1,
-		[K_QKV_VIT_E4M3_64X32] = 1,
-		[K_QKV_WIN_E4M3] = 1,
-		[K_FFN_C32] = 1,
-		[K_FFN_MERGE] = 1,
-		[K_FFN_BRANCHED] = 1,
-	};
 	for (int i = 0; i < K_COUNT; ++i) {
-		cl_program prog = USE_256[i] ? cl.prog_256 : cl.prog_auto;
+		cl_program prog = kernel_uses_256_grf(i) ? cl.prog_256 : cl.prog_auto;
 		cl.kerns[i] = cl.CreateKernel(prog, KERNEL_NAMES[i], &err);
 		if (!cl.kerns[i] || err != CL_SUCCESS) {
 			fprintf(stderr, "libxmx: clCreateKernel(%s) failed (%d); using Vulkan\n",
@@ -508,9 +622,16 @@ int nr_cl_init(void)
 		return 0;
 	}
 	cl.active = 1;
-	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, cache=%s)\n",
+	const char *interop_tag =
+#ifdef _WIN32
+		(cl.ext_mem_mode == 1) ? "win32-nt"
+		: (cl.ext_mem_mode == 2 ? "win32-kmt" : "host-shadow");
+#else
+		(cl.ext_mem_mode == 1) ? "dma-buf" : "host-shadow";
+#endif
+	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, interop=%s, cache=%s)\n",
 		cl.dev_name, cl.no_e4m3 ? "fast/no-e4m3" : "exact/e4m3",
-		(hit_256 && hit_auto) ? "hit" : "compiled");
+		interop_tag, (hit_256 && hit_auto) ? "hit" : "compiled");
 	return 1;
 }
 
@@ -539,8 +660,49 @@ int nr_cl_buf_create(uint64_t bytes)
 	return id;
 }
 
+#ifdef _WIN32
+int nr_cl_buf_import_win32(void *handle, uint64_t bytes)
+{
+	if (!cl.CreateBufferWithProperties || !cl.ext_mem_mode || !handle) {
+		cl_set_err("Win32 external memory import unavailable");
+		return -1;
+	}
+	int id = alloc_buf_slot();
+	if (id < 0) return -1;
+	uint64_t sz = bytes < 64u ? 64u : bytes;
+	cl_int err = 0;
+	cl_properties props_simple[3] = {
+		cl.ext_mem_prop, (cl_properties)(uintptr_t)handle, 0
+	};
+	cl_mem m = cl.CreateBufferWithProperties(cl.ctx, props_simple, CL_MEM_READ_WRITE,
+						 (size_t)sz, NULL, &err);
+	if (!m || err != CL_SUCCESS) {
+		cl_properties props_dev[6] = {
+			cl.ext_mem_prop, (cl_properties)(uintptr_t)handle,
+			CL_MEM_DEVICE_HANDLE_LIST_KHR, (cl_properties)(uintptr_t)cl.dev,
+			CL_MEM_DEVICE_HANDLE_LIST_END_KHR, 0
+		};
+		err = 0;
+		m = cl.CreateBufferWithProperties(cl.ctx, props_dev, CL_MEM_READ_WRITE,
+						  (size_t)sz, NULL, &err);
+	}
+	if (!m || err != CL_SUCCESS) {
+		cl_set_err("clCreateBufferWithProperties(WIN32, %llu) failed (%d)",
+			   (unsigned long long)sz, err);
+		return -1;
+	}
+	cl.bufs[id] = m;
+	cl.buf_sz[id] = sz;
+	cl.buf_live[id] = 1;
+	return id;
+}
+#else
 int nr_cl_buf_import_fd(int fd, uint64_t bytes)
 {
+	if (!cl.CreateBufferWithProperties || !cl.ext_mem_mode || fd < 0) {
+		cl_set_err("DMA-BUF external memory import unavailable");
+		return -1;
+	}
 	int id = alloc_buf_slot();
 	if (id < 0) return -1;
 	uint64_t sz = bytes < 64u ? 64u : bytes;
@@ -559,6 +721,7 @@ int nr_cl_buf_import_fd(int fd, uint64_t bytes)
 	cl.buf_live[id] = 1;
 	return id;
 }
+#endif
 
 void nr_cl_buf_destroy(int cl_buf)
 {
@@ -1161,7 +1324,7 @@ static void fuse_c32_graph(void)
 					struct cl_arg fa[14] = {
 						m0->args[0], m0->args[1], m2->args[1], m2->args[2],
 						m1->args[3], m2->args[4], m0->args[5],
-						{0, -1, 4, {.i32 = num_win}},
+						A_I32(num_win),
 						m0->args[9], m0->args[10], m0->args[11], m0->args[12],
 						m0->args[13], m2->args[8],
 					};
@@ -1317,7 +1480,7 @@ static void fuse_c32_graph(void)
 					m1->args[5], m1->args[6], m1->args[7],
 					m1->args[8], m1->args[9], m1->args[10],
 					m1->args[11], m1->args[12], m1->args[13],
-					{0, -1, 4, {.i32 = (int32_t)m0->args[7].v.u32}},
+					A_I32((int32_t)m0->args[7].v.u32),
 					m1->args[14], m1->args[15], m1->args[16],
 					m0->args[9], m1->args[18],
 				};
@@ -1420,14 +1583,8 @@ void nr_cl_graph_destroy(int cl_graph)
 		if (!cl.graphs[cl_graph].nodes[i].is_copy && cl.graphs[cl_graph].nodes[i].kern)
 			cl.ReleaseKernel(cl.graphs[cl_graph].nodes[i].kern);
 	free(cl.graphs[cl_graph].nodes);
-	cl.graphs[cl_graph] = (struct cl_graph){0};
+	memset(&cl.graphs[cl_graph], 0, sizeof cl.graphs[cl_graph]);
 }
-
-/* ---- Helpers to construct cl_arg lists ---- */
-static inline struct cl_arg A_BUF(int id) { struct cl_arg a = {1, id, 0, {0}}; return a; }
-static inline struct cl_arg A_I32(int32_t v) { struct cl_arg a = {0, -1, 4, {.i32 = v}}; return a; }
-static inline struct cl_arg A_U32(uint32_t v) { struct cl_arg a = {0, -1, 4, {.u32 = v}}; return a; }
-static inline struct cl_arg A_F32(float v) { struct cl_arg a = {0, -1, 4, {.f32 = v}}; return a; }
 
 static void choose_gemm_wg(unsigned rows, unsigned cols, unsigned *sg_m, unsigned *sg_n)
 {
@@ -1845,8 +2002,8 @@ int nr_cl_rec_ffn_stem(int features, int adapter, int expand, int proj, int out,
 	return rec_dispatch(K_FFN_STEM, 1, gx, 1, 1, 128u, 1, 1, 7, args);
 }
 
-#else /* !__linux__ */
-/* Keep non-Linux translation unit non-empty (avoids MSVC C4206). */
+#else /* !__linux__ && !_WIN32 */
+/* Keep unsupported-OS translation unit non-empty (avoids MSVC C4206). */
 int nr_opencl_xe2_stub_tu(void);
 int nr_opencl_xe2_stub_tu(void) { return 0; }
-#endif /* __linux__ */
+#endif /* __linux__ || _WIN32 */

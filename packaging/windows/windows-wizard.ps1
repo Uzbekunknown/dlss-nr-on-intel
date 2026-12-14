@@ -453,6 +453,7 @@ $script:SettingsStateKey = 'SettingsLoading'
         </Grid>
         <CheckBox x:Name="ChangeMetric" Content="" ToolTip="" Margin="0,8,0,0"/>
         <CheckBox x:Name="TiledKernel" Content="" ToolTip="" Margin="0,8,0,0"/>
+        <CheckBox x:Name="OpenClXe2" Content="" ToolTip="" Margin="0,8,0,0"/>
         <CheckBox x:Name="EditCache" Content="" ToolTip="" Margin="0,8,0,0"/>
         <CheckBox x:Name="EditCacheFade" Content="" ToolTip="" Margin="24,4,0,0"/>
         <TextBlock x:Name="EditCacheNote" Style="{StaticResource Note}" Margin="0,4,0,0"/>
@@ -525,7 +526,7 @@ foreach($name in @('DllPath','GamePath','PythonPath','BrowseDll','BrowseGame','B
 # knob, which names the model file directly and hot-swaps). A second chooser here
 # answered the same question with a second value and the two disagreed; NR_PRESET
 # stays what the profile says (A) and the saved settings decide the rest.
-foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','TiledKernel','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
+foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','TiledKernel','OpenClXe2','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
     $script:Ui[$name]=$script:Window.FindName($name)
     if($null -eq $script:Ui[$name]) { throw "Missing control $name" }
 }
@@ -705,6 +706,8 @@ $script:Strings=@{
   ChangeMetricTip='Writes into the daemon''s log how far NR moved each frame, for reports and tuning. Costs about 0.3 ms a frame at 1280x720 and 1 to 1.5 ms at 1920x1080, so leave it off unless you are collecting data.'
   TiledKernel='Experimental: another matrix kernel for Arc A-series'
   TiledKernelTip='Runs the network''s plain matrix multiplications on the tiled kernel instead of the staged one. On an Arc A770 the staged kernel measured slower, so this may be faster on A-series cards (A770, A750, A580, A380); on Arc B-series and Core Ultra it is slower. The picture is the same either way. Takes effect at the next start of the game. If you try it, please send a GPU report (nr_gpu_probe.exe) and your frame rates with it on and off.'
+  OpenClXe2='Experimental: OpenCL Xe2 backend (Arc B-series & Core Ultra)'
+  OpenClXe2Tip='Runs the neural network on Intel''s OpenCL 3.0 Xe2 kernels (2D-Block-IO + DPAS) instead of Vulkan compute. Produces the same picture (bit-exact) and automatically falls back to Vulkan if the GPU or OpenCL runtime does not support it. Takes effect at the next start of the game.'
   GpuImageNote='Takes effect at the next game start. NR then works on every frame, in step: asynchronous mode and every Nth frame wait until this is off.'
   EditCache='Faster, experimental: the network on every other frame (DirectX 12)'
   EditCacheTip='The network answers every other frame, and its change is carried along the game''s motion onto the frame between, so the game runs faster. A fast turn of the camera is answered on every frame. Fine detail may pulse faintly.'
@@ -865,6 +868,8 @@ $script:Strings=@{
   ChangeMetricTip='Пишет в журнал демона, насколько NR изменил каждый кадр, — для отчётов и настройки. Стоит около 0,3 мс на кадр в 1280x720 и 1–1,5 мс в 1920x1080, поэтому включайте только для сбора данных.'
   TiledKernel='Эксперимент: другое матричное ядро для Arc A-серии'
   TiledKernelTip='Простые матричные умножения сети идут через ядро tiled вместо staged. На Arc A770 ядро staged оказалось медленнее, поэтому на картах A-серии (A770, A750, A580, A380) так может быть быстрее; на Arc B-серии и Core Ultra — медленнее. Картинка в обоих случаях та же. Действует со следующего запуска игры. Если попробуете, пришлите, пожалуйста, отчёт GPU (nr_gpu_probe.exe) и частоту кадров с переключателем и без него.'
+  OpenClXe2='Эксперимент: OpenCL-бэкенд Xe2 (Arc B-серия и Core Ultra)'
+  OpenClXe2Tip='Запускает нейросеть через OpenCL 3.0 ядра Intel Xe2 (2D-Block-IO + DPAS) вместо Vulkan compute. Картинка совпадает побитово; если GPU или OpenCL-драйвер не поддерживает нужные расширения, автоматически возвращается к Vulkan. Применится при следующем запуске игры.'
   GpuImageNote='Применится при следующем запуске игры. NR тогда работает на каждом кадре, синхронно: асинхронный режим и сеть на каждом N-м кадре ждут, пока это выключено.'
   EditCache='Быстрее, экспериментально: сеть через кадр (DirectX 12)'
   EditCacheTip='Сеть отвечает через кадр, а её правка переносится по движению игры на кадр между ними, и игра идёт быстрее. На быстром повороте камеры сеть отвечает на каждом кадре. Мелкие детали могут слегка пульсировать.'
@@ -1025,6 +1030,8 @@ $script:Strings=@{
   ChangeMetricTip='Escribe en el registro del daemon cuánto cambió NR cada fotograma, para informes y ajustes. Cuesta unos 0,3 ms por fotograma a 1280x720 y de 1 a 1,5 ms a 1920x1080, así que déjelo desactivado salvo para recoger datos.'
   TiledKernel='Experimental: otro núcleo de matrices para las Arc de la serie A'
   TiledKernelTip='Ejecuta las multiplicaciones de matrices simples de la red en el núcleo tiled en lugar del staged. En una Arc A770 el núcleo staged resultó más lento, así que puede ser más rápido en las tarjetas de la serie A (A770, A750, A580, A380); en las Arc de la serie B y Core Ultra es más lento. La imagen es la misma en ambos casos. Se aplica en el próximo inicio del juego. Si lo prueba, envíe un informe de GPU (nr_gpu_probe.exe) y sus fotogramas por segundo con la opción activada y desactivada.'
+  OpenClXe2='Experimental: motor OpenCL Xe2 (Arc serie B y Core Ultra)'
+  OpenClXe2Tip='Ejecuta la red neuronal en los núcleos OpenCL 3.0 Xe2 de Intel (2D-Block-IO + DPAS) en lugar de Vulkan compute. La imagen es idéntica bit a bit y vuelve automáticamente a Vulkan si la GPU o el controlador OpenCL no lo admite. Se aplica en el próximo inicio del juego.'
   GpuImageNote='Se aplica al próximo inicio del juego. NR trabaja entonces en cada fotograma y en sincronía: el modo asíncrono y la red cada N fotogramas esperan a que esto se desactive.'
   EditCache='Más rápido, experimental: la red en fotogramas alternos (DirectX 12)'
   EditCacheTip='La red responde en fotogramas alternos, y su cambio se lleva con el movimiento del juego al fotograma intermedio, así que el juego va más rápido. Un giro rápido de la cámara se responde en cada fotograma. Los detalles finos pueden latir levemente.'
@@ -1185,6 +1192,8 @@ $script:Strings=@{
    ChangeMetricTip='在守护进程日志中写入 NR 对每帧的改变量，用于报告和调校。在 1280x720 下每帧约耗 0.3 毫秒，在 1920x1080 下约 1 至 1.5 毫秒，因此仅在收集数据时开启。'
    TiledKernel='实验：Arc A 系列的另一种矩阵内核'
    TiledKernelTip='网络的普通矩阵乘法改用 tiled 内核而不是 staged 内核。在 Arc A770 上 staged 内核测得较慢，因此在 A 系列显卡（A770、A750、A580、A380）上可能更快；在 Arc B 系列和 Core Ultra 上会更慢。两种方式的画面完全相同。下次启动游戏时生效。如果您试用，请发送 GPU 报告（nr_gpu_probe.exe）以及开启和关闭时的帧率。'
+   OpenClXe2='实验：OpenCL Xe2 后端（Arc B 系列与酷睿 Ultra）'
+   OpenClXe2Tip='改用 Intel OpenCL 3.0 Xe2 内核（2D-Block-IO + DPAS）运行神经网络，而非 Vulkan 计算着色器。画面按位完全一致；若 GPU 或 OpenCL 驱动不支持，会自动回退到 Vulkan。下次启动游戏时生效。'
    GpuImageNote='在下次游戏启动时生效。异步模式或非每帧处理会在该模式下跳过效果。'
    EditCache='更快（实验性）：网络隔帧处理（DirectX 12）'
    EditCacheTip='网络每隔一帧处理一次，其改动沿游戏的运动带到中间那一帧，游戏因此更快。镜头快速转动时网络每帧都处理。细节处可能有轻微的闪动。'
@@ -1241,7 +1250,7 @@ $script:ContentBindings=@{
  ApiVulkan='ApiVulkan'; ApiDxvk='ApiDxvk'; ApiD3d12='ApiD3d12'; Fossilize='Fossilize'
  Check='Check'; Dependencies='Dependencies'; Install='Install'; Uninstall='Uninstall'; Launch='Launch'
  Report='Report'; ControlsLaunch='Launch'; ResetSettings='ResetSettings'; SpeedTest='SpeedTest'
- AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; TiledKernel='TiledKernel'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
+ AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; TiledKernel='TiledKernel'; OpenClXe2='OpenClXe2'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
  CounterCheck='CounterCheck'; GraphsCheck='GraphsCheck'; CounterTL='CounterTL'; CounterTR='CounterTR'; CounterBL='CounterBL'; CounterBR='CounterBR'
  EditCache='EditCache'; EditCacheFade='EditCacheFade'
  PresetA='PresetA'; PresetB='PresetB'
@@ -1251,7 +1260,7 @@ $script:ContentBindings=@{
 $script:HeaderBindings=@{LaunchOptions='LaunchOptions'; CheckDetails='CheckDetails';SetupTab='SetupTab';ControlsTab='ControlsTab';MoreSettings='MoreSettings';AboutTab='AboutTab'}
 $script:TipBindings=@{RefreshGames='RefreshGamesTip'; OnlyNr='OnlyNrTip'; DllPath='DllTip'; GamePath='GameTip'; PythonPath='PythonTip'; GameArgs='ArgsTip'; Fossilize='FossilizeTip'; Language='LanguageTip'
  PythonLabel='PythonHint'; ControlsHeading='ControlsHint'; Theme='ThemeTip'; SpeedTest='SpeedTestTip'
- AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; TiledKernel='TiledKernelTip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
+ AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; TiledKernel='TiledKernelTip'; OpenClXe2='OpenClXe2Tip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
  EditCache='EditCacheTip'; EditCacheFade='EditCacheFadeTip'
  PresetChoice='PresetTip'}
 function T([string]$Key) {
@@ -1504,6 +1513,7 @@ function Profile-FromWindow {
         nr_async=[bool]$script:Ui.AsyncMode.IsChecked; nr_every=[int]$script:Ui.EveryFrame.SelectedItem.Tag;
         gpu_image_path=[bool]$script:Ui.GpuImagePath.IsChecked; preset=[string]$script:Ui.PresetChoice.SelectedItem.Tag;
         change_metric=[bool]$script:Ui.ChangeMetric.IsChecked; prefer_tiled=[bool]$script:Ui.TiledKernel.IsChecked;
+        opencl_xe2=[bool]$script:Ui.OpenClXe2.IsChecked;
         menu_graphs=$(if($script:Ui.GraphsCheck.IsChecked){1}else{0}); menu_counter=$(if($script:Ui.CounterCheck.IsChecked){[int]$script:Ui.CounterCorner.SelectedItem.Tag}else{0}); nr_cache=[bool]$script:Ui.EditCache.IsChecked;
         nr_cache_fade=[bool]$script:Ui.EditCacheFade.IsChecked}
 }
@@ -1524,6 +1534,7 @@ function Apply-Profile($Profile) {
         # A profile from before the checkbox measured nothing.
         $script:Ui.ChangeMetric.IsChecked=[bool]$Profile.change_metric
         $script:Ui.TiledKernel.IsChecked=[bool]$Profile.prefer_tiled
+        $script:Ui.OpenClXe2.IsChecked=[bool]$Profile.opencl_xe2
         # A profile from before the graphs ran them, as the corner does by default - and one
         # from before the counter's place existed leaves it in the panel, 0, which is what the
         # XAML starts at and what the panel does with a missing key. Said either way rather than
@@ -1591,7 +1602,7 @@ function Update-PacingState([bool]$Busy=[bool]$script:Busy) {
 function Merge-PacingFromProfile($RequestValues, $LastProfile, $Fresh) {
     if(-not $Fresh) { return $RequestValues }
     # The upscaler NR stands in front of in a DirectX 12 game has no control here either.
-    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','prefer_tiled','menu_graphs','menu_counter','nr_cache','nr_cache_fade')) {
+    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','prefer_tiled','opencl_xe2','menu_graphs','menu_counter','nr_cache','nr_cache_fade')) {
         if(-not ($Fresh.PSObject.Properties.Name -contains $key)) { continue }
         $was=$null
         if($LastProfile -and ($LastProfile.PSObject.Properties.Name -contains $key)) {
@@ -1619,7 +1630,7 @@ function Request-Pacing([string]$Action='pacing') {
     if($script:Busy) { $script:PacingDue=$Action } else { $script:PacingDue=$null; Start-Bridge $Action }
 }
 function Set-Busy([bool]$Busy) {
-    foreach($name in @('GameList','LibraryMode','ManualMode','DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','TiledKernel','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
+    foreach($name in @('GameList','LibraryMode','ManualMode','DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','TiledKernel','OpenClXe2','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
     $script:Ui.RefreshGames.IsEnabled=-not $Busy -and -not $script:GamesJob
     # A panel edit made while an action ran waited in PendingPanel; this is where it goes out.
     if(-not $Busy) { Flush-PendingPanel }
@@ -2318,15 +2329,15 @@ if($SelfTest) {
         if($script:Ui.SpeedState.Text) { throw 'No speed test left words behind' }
         # Frame pacing reaches the backend, a profile without it is every frame in step, and
         # neither a profile applied to the window nor a change during an action starts a save.
-        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;nr_async=$true;nr_every=3;gpu_image_path=$true;change_metric=$true;prefer_tiled=$true})
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;nr_async=$true;nr_every=3;gpu_image_path=$true;change_metric=$true;prefer_tiled=$true;opencl_xe2=$true})
         $sent=Profile-FromWindow
-        if(-not $sent.nr_async -or $sent.nr_every -ne 3 -or -not $sent.gpu_image_path -or -not $sent.change_metric -or -not $sent.prefer_tiled -or $script:PacingDue) { throw 'Frame pacing, the GPU image choice, the change metric or the tiled kernel did not reach the profile' }
+        if(-not $sent.nr_async -or $sent.nr_every -ne 3 -or -not $sent.gpu_image_path -or -not $sent.change_metric -or -not $sent.prefer_tiled -or -not $sent.opencl_xe2 -or $script:PacingDue) { throw 'Frame pacing, the GPU image choice, the change metric, the tiled kernel or OpenCL Xe2 did not reach the profile' }
         if($script:Ui.AsyncMode.IsEnabled -or $script:Ui.EveryFrame.IsEnabled) { throw 'The GPU image path left asynchronous mode or every Nth frame to choose' }
         Set-Busy $true; Set-Busy $false
         if($script:Ui.AsyncMode.IsEnabled -or $script:Ui.EveryFrame.IsEnabled) { throw 'An action''s end opened asynchronous mode or every Nth frame under the GPU image path' }
         Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true})
         $sent=Profile-FromWindow
-        if($sent.nr_async -or $sent.nr_every -ne 1 -or $sent.gpu_image_path -or $sent.change_metric -or $sent.prefer_tiled) { throw 'An older profile was not every frame, in step, with GPU image path, the change metric and the tiled kernel off' }
+        if($sent.nr_async -or $sent.nr_every -ne 1 -or $sent.gpu_image_path -or $sent.change_metric -or $sent.prefer_tiled -or $sent.opencl_xe2) { throw 'An older profile was not every frame, in step, with GPU image path, the change metric, the tiled kernel and OpenCL Xe2 off' }
         if(-not $script:Ui.AsyncMode.IsEnabled -or -not $script:Ui.EveryFrame.IsEnabled) { throw 'Asynchronous mode or every Nth frame stayed greyed with the GPU image path off' }
         Set-Progress 'ChooseFiles'
         $script:ApplyingProfile=$true; Request-Pacing; $script:ApplyingProfile=$false
@@ -2595,6 +2606,8 @@ $script:Ui.ChangeMetric.Add_Checked({ Request-Pacing })
 $script:Ui.ChangeMetric.Add_Unchecked({ Request-Pacing })
 $script:Ui.TiledKernel.Add_Checked({ Request-Pacing })
 $script:Ui.TiledKernel.Add_Unchecked({ Request-Pacing })
+$script:Ui.OpenClXe2.Add_Checked({ Request-Pacing })
+$script:Ui.OpenClXe2.Add_Unchecked({ Request-Pacing })
 $script:Ui.EveryFrame.Add_SelectionChanged({ Request-Pacing })
 $script:Ui.EditCache.Add_Checked({ Update-PacingState; Request-Pacing })
 $script:Ui.EditCache.Add_Unchecked({ Update-PacingState; Request-Pacing })
