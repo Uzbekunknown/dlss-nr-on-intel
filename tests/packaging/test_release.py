@@ -524,7 +524,8 @@ class ReleaseTests(unittest.TestCase):
             "    print('matrix shape: float16 8x16x16 into float32 exact on ' + good + ' of 8192 values')\n"
             "    sys.exit(0 if probe == 'pass' else 1)\n"
             "keys = ('NR_ROOT', 'NR_SETTINGS', 'NR_LAYER_LOG', 'LD_PRELOAD', 'NR_GPU_TRANSPORT',\n"
-            "        'NR_LAYER_GPU_ASYNC', 'XMX_QUEUE_FAMILY', 'XMX_OPENCL')\n"
+            "        'NR_LAYER_GPU_ASYNC', 'XMX_QUEUE_FAMILY', 'XMX_OPENCL',\n"
+            "        'ENABLE_NR_LAYER', 'DISABLE_NR_LAYER', 'VK_INSTANCE_LAYERS')\n"
             "open(report + '.daemon', 'w').write(json.dumps(\n"
             "    {'argv': sys.argv, 'pid': os.getpid(), **{k: os.environ.get(k) for k in keys}}))\n"
             "time.sleep(60)\n")
@@ -706,7 +707,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(daemon["NR_GPU_TRANSPORT"], "1")
         # Steam's overlay is the game's, not the daemon's, and no program on the way to the
         # daemon loads it either: each would write an ld.so error into the daemon's log.
+        # Vulkan layer env vars are also stripped from the daemon so it does not load libnr_layer.so.
         self.assertIsNone(daemon["LD_PRELOAD"])
+        self.assertIsNone(daemon["ENABLE_NR_LAYER"])
+        self.assertIsNone(daemon["VK_INSTANCE_LAYERS"])
+        self.assertEqual(daemon["DISABLE_NR_LAYER"], "1")
         self.assertEqual(game["LD_PRELOAD"], "/steam/overlay.so")
         self.assertNotIn("ld.so", (target / "work/nr_daemon.log").read_text())
         # The daemon this started ended with the game.

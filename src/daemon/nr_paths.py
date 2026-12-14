@@ -27,7 +27,8 @@ _TMP = pathlib.Path(tempfile.gettempdir()) if os.name == "nt" else pathlib.Path(
 # Linux Runtime's container shares with the layer inside the game. A checkout, and Windows, whose
 # proxies name every path themselves, keep the /tmp (or temp folder) defaults.
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
-_HOME = (_ROOT / "work" if os.name != "nt" and (_ROOT / "release-metadata.json").is_file()
+_HOME = (_ROOT / "work" if os.name != "nt" and ((_ROOT / "release-metadata.json").is_file()
+                                                or (_ROOT / "work" / "nr-linux.env").is_file())
          else _TMP)
 SETTINGS = pathlib.Path(os.environ.get("NR_SETTINGS", str(_HOME / "nr_settings.json")))
 TRIGGER = pathlib.Path(os.environ.get("NR_LAYER_TRIGGER", str(_TMP / "nr_trigger")))

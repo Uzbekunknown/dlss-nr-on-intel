@@ -150,7 +150,11 @@ if ! listening; then
   # Steam's LD_PRELOAD, its overlay in 32 and 64 bits, is the game's. Taken away in this shell,
   # before any program starts: setsid and env started with it each wrote an ld.so error for the
   # 32-bit overlay into the log, and the daemon took the 64-bit one in.
-  ( unset LD_PRELOAD
+  # Also strip Vulkan layer vars so the daemon's own Vulkan instance does not load libnr_layer.so.
+  ( unset LD_PRELOAD ENABLE_NR_LAYER VK_LAYER_PATH VK_ADD_LAYER_PATH \
+          VK_IMPLICIT_LAYER_PATH VK_ADD_IMPLICIT_LAYER_PATH VK_INSTANCE_LAYERS \
+          VK_LAYER_SETTINGS_PATH
+    export DISABLE_NR_LAYER=1
     exec setsid "${daemon[@]}" --root "$root" --socket "$NR_LAYER_SOCKET" \
       --settings "$NR_SETTINGS" "${preset[@]}" >> "$NR_LAYER_LOG" 2>&1 < /dev/null ) &
   started=$!

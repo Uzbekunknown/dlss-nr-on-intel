@@ -132,14 +132,20 @@ def report(lines=8):
         print("  log       %s — could not read it: %s" % (log, error))
         return
     # Logs append across restarts. Do not combine an old device/config with new frames.
-    starts = [i for i, line in enumerate(text) if line.startswith("model ready")]
+    # Match both Python daemon (`model ready ...`) and native C daemon (`daemon: preset ...`).
+    starts = [i for i, line in enumerate(text)
+              if line.startswith(("model ready", "daemon: preset "))]
     if starts:
-        # Keep backend init lines printed immediately before `model ready` (e.g. OpenCL Xe2).
+        # Keep backend/settings lines printed immediately before the start marker.
         lo = starts[-1]
-        while lo > 0 and text[lo - 1].startswith(("libxmx:", "ATTENTION:", "daemon session")):
+        while lo > 0 and text[lo - 1].startswith(
+                ("libxmx:", "ATTENTION:", "daemon session", "settings (saved):",
+                 "half rounding:", "matrix shape:")):
             lo -= 1
         text = text[lo:]
-    device = [l for l in text if l.startswith(("libxmx:", "model ready", "buffers in", "runtime options"))]
+    device = [l for l in text if l.startswith(
+        ("libxmx:", "model ready", "daemon: preset ", "settings (saved):",
+         "buffers in", "runtime options"))]
     frames = [l for l in text if FIELDS_EXTENT.match(l)]
     refused = [l for l in text if "rejected/failed" in l or "GPU lost" in l]
     print("  log       %s  (%d frames, %d refused)" % (log, len(frames), len(refused)))

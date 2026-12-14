@@ -31,6 +31,7 @@ import nr_paths                                                        # noqa: E
 FIELDS = {
     "extent": re.compile(r"^(\d+x\d+)\b"),
     "seconds": re.compile(r"\bin ([\d.]+)s"),
+    "net": re.compile(r"\bgpu \d+\+([\d.]+)\+"),
     "change": re.compile(r"\bchange ([\d.]+)"),
     "gate": re.compile(r"\bgate ([\d.]+)"),
     "held": re.compile(r"\bheld (\d+)%"),
@@ -57,9 +58,11 @@ class Log:
         except OSError:
             return
         if self.position is None:
+            self.backend = self._detect_backend()
             self.position = max(0, size - (1 << 16))   # enough for a rate, not a history
         if size < self.position:
             self.position = 0                          # restarted, or truncated
+            self.backend = ""
         try:
             with self.path.open(errors="replace") as handle:
                 handle.seek(self.position)
@@ -68,7 +71,7 @@ class Log:
         except OSError:
             return
         for line in fresh.splitlines():
-            if line.startswith("daemon session "):
+            if line.startswith(("daemon session ", "half rounding:")):
                 self.backend = ""
                 continue
             if "OpenCL Xe2 backend active" in line:
@@ -90,6 +93,20 @@ class Log:
                 self.seconds.append(float(found["seconds"]))
             except (KeyError, ValueError):
                 pass
+
+    def _detect_backend(self):
+        """Find the active backend from the latest session start, even past the 64 KiB tail."""
+        backend = ""
+        try:
+            with self.path.open(errors="replace") as handle:
+                for line in handle:
+                    if line.startswith(("daemon session ", "half rounding:")):
+                        backend = ""
+                    elif "OpenCL Xe2 backend active" in line:
+                        backend = "OpenCL fast" if "fast/no-e4m3" in line else "OpenCL Xe2"
+        except OSError:
+            return ""
+        return backend
 
     def rate(self):
         if not self.seconds:
@@ -248,7 +265,8 @@ def draw(window, panel):
     last = panel.log.last
     if last:
         parts = [last.get("extent", ""),
-                 f"{1000 * float(last['seconds']):.0f} ms" if "seconds" in last else ""]
+                 f"{1000 * float(last['seconds']):.0f} ms" if "seconds" in last else "",
+                 f"net {last['net']} ms" if "net" in last else ""]
         for label, key, suffix in (("change", "change", ""), ("gate", "gate", ""),
                                    ("held", "held", "%"), ("interface", "interface", "%"),
                                    ("letterbox", "letterbox", "px")):

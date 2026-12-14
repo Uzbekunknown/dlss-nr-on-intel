@@ -148,6 +148,22 @@ def report_checks(control, paths, scratch):
           and "1 refused" in said,
           "the four things a bug report is asked for")
 
+    # Native C daemon log format (`daemon: preset ... listening on ...` instead of `model ready`).
+    log.write_text(
+        "daemon: preset A (standard) listening on /tmp/old.sock\n"
+        "640x360 B8G8R8A8_UNORM in 0.10s\n"
+        "libxmx: OpenCL Xe2 backend active (Intel(R) Arc(TM) Graphics, exact/e4m3, cache=hit)\n"
+        "settings (saved): render_scale=0.4\n"
+        "daemon: preset B (standard) listening on /tmp/nr_layer.sock\n"
+        "1920x1080 B8G8R8A8_UNORM in 0.034s  change off  cut 0.01  gpu 0+12+0ms  network 768x448 scale 0.4\n")
+    spoken_c = io.StringIO()
+    with contextlib.redirect_stdout(spoken_c):
+        control.report()
+    said_c = spoken_c.getvalue()
+    check("report isolates the latest C daemon session with OpenCL backend",
+          "preset B" in said_c and "OpenCL Xe2 backend active" in said_c
+          and "gpu 0+12+0ms" in said_c and "preset A" not in said_c and "640x360" not in said_c)
+
 
 def manual_checks():
     """The documentation says what the programs do, and points at files that exist."""
