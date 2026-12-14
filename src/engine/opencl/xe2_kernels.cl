@@ -111,11 +111,10 @@ inline float8 gate_8(float8 x) {
     return convert_float8(gate_half8(x));
 }
 
-/* Only the gate output is already rounded to half. For an exponent e, adding
+/* Use only for inputs already rounded to half. For an exponent e, adding
  * 1.5 * 2^(e+7) rounds a half to three fraction bits. With -6 <= e <= 8,
  * the largest sum is 49152 + 448, still finite. Keep FP32 for other publishes. */
-inline half8 gate_publish8(float8 x) {
-    half8 y = gate_half8(x);
+inline half8 publish_half8(half8 y) {
 #ifdef NO_E4M3
     return clamp(y, (half8)(-448.0h), (half8)(448.0h));
 #else
@@ -125,6 +124,10 @@ inline half8 gate_publish8(float8 x) {
     half8 rounded = (mag + magic) - magic;
     return select(rounded, -rounded, isless(y, (half8)(0.0h)));
 #endif
+}
+
+inline half8 gate_publish8(float8 x) {
+    return publish_half8(gate_half8(x));
 }
 
 inline float apply_epi_1(uint epi, float v) {
@@ -158,6 +161,8 @@ inline int8 unpack_e4m3_vnni8(ushort8 raw) {
     return as_int8(x + (x & 0x40004000u));
 }
 
+/* Keep the multiply + add in float to preserve the reference double rounding.
+ * The reduction tree adds only binary16 operands and rounds after every add. */
 inline float cosine_rcp_sg16(float h0, float h1) {
     float h0_o = sub_group_shuffle_xor(h0, 8u);
     float h1_o = sub_group_shuffle_xor(h1, 8u);
@@ -182,10 +187,9 @@ inline float vit_rcp_sg16(float h0, float h1) {
 }
 
 inline half8 window_weight_h8(float8 logit) {
-    float8 scaled = half_round8(logit) * 0.044921875f;
-    scaled += 1.30078125f;
-    float8 affine = clamp(scaled, 1.03125f, 1.5693359375f);
-    ushort8 bits = as_ushort8(convert_half8_rte(affine));
+    half8 scaled = fma(convert_half8_rte(logit), (half8)(0.044921875h), (half8)(1.30078125h));
+    half8 affine = clamp(scaled, (half8)(1.03125h), (half8)(1.5693359375h));
+    ushort8 bits = as_ushort8(affine);
     ushort8 exp_bits = (bits << (ushort)5) + (ushort)0x8000;
     return as_half8(exp_bits);
 }
@@ -1678,8 +1682,8 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
         float rcp[8]; \
         for (int r = 0; r < 8; ++r) rcp[r] = cosine_rcp_sg16(a0[r], a1[r]); \
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
-        q_a0 = as_short8(convert_half8_rte(e4m3_8(half_round8(half_round8(h0v * rv) * qscale)))); \
-        q_a1 = as_short8(convert_half8_rte(e4m3_8(half_round8(half_round8(h1v * rv) * qscale)))); \
+        q_a0 = as_short8(publish_half8(convert_half8_rte(h0v * rv) * (half)qscale)); \
+        q_a1 = as_short8(publish_half8(convert_half8_rte(h1v * rv) * (half)qscale)); \
     } \
     float8 k0 = 0.0f, k1 = 0.0f; \
     intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(32, 0),  (uint *)&w01); \
@@ -1695,8 +1699,8 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
         float rcp[8]; \
         for (int r = 0; r < 8; ++r) rcp[r] = cosine_rcp_sg16(a0[r], a1[r]); \
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
-        half8 kv0v = convert_half8_rte(e4m3_8(half_round8(h0v * rv))); \
-        half8 kv1v = convert_half8_rte(e4m3_8(half_round8(h1v * rv))); \
+        half8 kv0v = publish_half8(convert_half8_rte(h0v * rv)); \
+        half8 kv1v = publish_half8(convert_half8_rte(h1v * rv)); \
         half k0o[8] = { kv0v.s0, kv0v.s1, kv0v.s2, kv0v.s3, kv0v.s4, kv0v.s5, kv0v.s6, kv0v.s7 }; \
         half k1o[8] = { kv1v.s0, kv1v.s1, kv1v.s2, kv1v.s3, kv1v.s4, kv1v.s5, kv1v.s6, kv1v.s7 }; \
         int pair_idx = lane >> 1; \
@@ -1745,7 +1749,7 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
     half8 inv_h = convert_half8_rte((float8)(1.0f) / half_round8(row_sum)); \
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
     for (int kt = 0; kt < 4; ++kt) { \
-        short8 p_a = as_short8(convert_half8_rte(e4m3_8(convert_float8(w_att[kt] * inv_h)))); \
+        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h)); \
         int tb = kt * 8; \
         uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][tb][0]); \
         uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][tb][0]); \
@@ -2649,8 +2653,8 @@ kernel void mega_upsample_ffn_window_c32(
         float rcp[8]; \
         for (int r = 0; r < 8; ++r) rcp[r] = cosine_rcp_sg16(a0[r], a1[r]); \
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
-        q_a0 = as_short8(convert_half8_rte(e4m3_8(half_round8(half_round8(h0v * rv) * qscale)))); \
-        q_a1 = as_short8(convert_half8_rte(e4m3_8(half_round8(half_round8(h1v * rv) * qscale)))); \
+        q_a0 = as_short8(publish_half8(convert_half8_rte(h0v * rv) * (half)qscale)); \
+        q_a1 = as_short8(publish_half8(convert_half8_rte(h1v * rv) * (half)qscale)); \
     } \
     \
     float8 k0 = 0.0f, k1 = 0.0f; \
@@ -2667,8 +2671,8 @@ kernel void mega_upsample_ffn_window_c32(
         float rcp[8]; \
         for (int r = 0; r < 8; ++r) rcp[r] = cosine_rcp_sg16(a0[r], a1[r]); \
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
-        half8 kv0v = convert_half8_rte(e4m3_8(half_round8(h0v * rv))); \
-        half8 kv1v = convert_half8_rte(e4m3_8(half_round8(h1v * rv))); \
+        half8 kv0v = publish_half8(convert_half8_rte(h0v * rv)); \
+        half8 kv1v = publish_half8(convert_half8_rte(h1v * rv)); \
         half k0o[8] = { kv0v.s0, kv0v.s1, kv0v.s2, kv0v.s3, kv0v.s4, kv0v.s5, kv0v.s6, kv0v.s7 }; \
         half k1o[8] = { kv1v.s0, kv1v.s1, kv1v.s2, kv1v.s3, kv1v.s4, kv1v.s5, kv1v.s6, kv1v.s7 }; \
         int pair_idx = lane >> 1; \
@@ -2723,7 +2727,7 @@ kernel void mega_upsample_ffn_window_c32(
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
     _Pragma("unroll") \
     for (int kt = 0; kt < 4; ++kt) { \
-        short8 p_a = as_short8(convert_half8_rte(e4m3_8(convert_float8(w_att[kt] * inv_h)))); \
+        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h)); \
         int tb = kt * 8; \
         uint8 vb0 = intel_sub_group_block_read8(&slm.kv.V[head][0][tb][0]); \
         uint8 vb1 = intel_sub_group_block_read8(&slm.kv.V[head][1][tb][0]); \
@@ -2944,7 +2948,7 @@ kernel void window_attention(
     float8 ctx0 = 0.0f, ctx1 = 0.0f;
     #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
-        short8 p_a = as_short8(convert_half8_rte(e4m3_8(convert_float8(w_att[kt] * inv_h))));
+        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h));
         int tb = kt * 8;
         uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][tb][0]);
         uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][tb][0]);

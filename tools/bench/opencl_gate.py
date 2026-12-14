@@ -1,4 +1,4 @@
-"""Compare the Xe2 vector gate with the scalar reference at every finite binary16 input."""
+"""Exercise the Xe2 gate, publish and attention weights at every finite binary16 input."""
 import ctypes
 import pathlib
 import sys
@@ -21,6 +21,12 @@ kernel void gemm(global ushort8 *out) {
     out[i+8192] = as_ushort8(convert_half8_rte(gate_8(x)));
     out[i+16384] = as_ushort8(convert_half8_rte(e4m3_8(ref)));
     out[i+24576] = as_ushort8(gate_publish8(x));
+    out[i+32768] = as_ushort8(convert_half8_rte(e4m3_8(x)));
+    out[i+40960] = as_ushort8(publish_half8(as_half8(bits)));
+    float8 affine = clamp(x * 0.044921875f + 1.30078125f, 1.03125f, 1.5693359375f);
+    ushort8 weight = as_ushort8(convert_half8_rte(affine));
+    out[i+49152] = (weight << (ushort)5) + (ushort)0x8000;
+    out[i+57344] = as_ushort8(window_weight_h8(x));
 }
 """
 
@@ -36,8 +42,8 @@ def check():
     queue = cl.CL.clCreateCommandQueue(context, device, 0, ctypes.byref(err))
     require(err.value, "clCreateCommandQueue")
     source = (ROOT / "src/engine/opencl/xe2_kernels.cl").read_text(encoding="utf8")
-    source = source[:source.index("inline float apply_epi_1")] + PROBE
-    results = np.empty((4, 65536), np.uint16)
+    source = source[:source.index("inline float vit_weight_1")] + PROBE
+    results = np.empty((8, 65536), np.uint16)
     output = cl.V(cl.CL.clCreateBuffer(context, cl.WRITE_ONLY, results.nbytes, None, ctypes.byref(err)))
     require(err.value, "clCreateBuffer")
     finite = np.isfinite(np.arange(65536, dtype=np.uint16).view(np.float16))
@@ -52,7 +58,8 @@ def check():
                     "clEnqueueNDRangeKernel")
             require(cl.CL.clEnqueueReadBuffer(queue, output, 1, 0, results.nbytes,
                                               results.ctypes.data, 0, None, None), "clEnqueueReadBuffer")
-            for i, label in [(0, "gate"), (2, "published gate")]:
+            for i, label in [(0, "gate"), (2, "published gate"), (4, "half publish"),
+                             (6, "window weight")]:
                 bad = np.flatnonzero(finite & (results[i] != results[i + 1]))
                 print(f"{options} {label}: {bad.size}/{finite.sum()} mismatches")
                 if bad.size:
