@@ -96,14 +96,35 @@ inline float gate_1(float x) {
     return half_round(wide * lin);
 }
 
+/* The gate rounds each stage to binary16. Keep the polynomial in half registers
+ * between the two FP32-accumulating DPAS operations. The two fused steps have
+ * the same final gate output for every finite half input (including subnormals). */
+inline half8 gate_half8(float8 x) {
+    half8 wide = convert_half8_rte(x);
+    half8 cl = clamp(wide, (half8)(-4.0h), (half8)(4.0h));
+    half8 lin = fma(fabs(cl), (half8)(-0.055908203125h), (half8)(0.447265625h));
+    lin = fma(lin, cl, (half8)(0.89453125h));
+    return wide * lin;
+}
+
 inline float8 gate_8(float8 x) {
-    float8 wide = half_round8(x);
-    float8 cl = clamp(wide, -4.0f, 4.0f);
-    float8 lin = fabs(cl) * (-0.055908203125f);
-    lin = half_round8(lin + 0.447265625f);
-    lin = lin * cl;
-    lin = half_round8(lin + 0.89453125f);
-    return half_round8(wide * lin);
+    return convert_float8(gate_half8(x));
+}
+
+/* Only the gate output is already rounded to half. For an exponent e, adding
+ * 1.5 * 2^(e+7) rounds a half to three fraction bits. With -6 <= e <= 8,
+ * the largest sum is 49152 + 448, still finite. Keep FP32 for other publishes. */
+inline half8 gate_publish8(float8 x) {
+    half8 y = gate_half8(x);
+#ifdef NO_E4M3
+    return clamp(y, (half8)(-448.0h), (half8)(448.0h));
+#else
+    half8 mag = min(fabs(y), (half8)(448.0h));
+    ushort8 expbits = as_ushort8(mag) & (ushort8)(0x7c00);
+    half8 magic = as_half8(max(expbits, (ushort8)(0x2400)) + (ushort8)(0x1e00));
+    half8 rounded = (mag + magic) - magic;
+    return select(rounded, -rounded, isless(y, (half8)(0.0h)));
+#endif
 }
 
 inline float apply_epi_1(uint epi, float v) {
@@ -1221,10 +1242,10 @@ kernel void ffn_fused_c32(
         float8 h3 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(x3.lo), as_int8(w1_k0), (float8)(0.0f));
         h3        = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(x3.hi), as_int8(w1_k1), h3);
 
-        short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0))));
-        short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1))));
-        short8 a2 = as_short8(convert_half8_rte(e4m3_8(gate_8(h2))));
-        short8 a3 = as_short8(convert_half8_rte(e4m3_8(gate_8(h3))));
+        short8 a0 = as_short8(gate_publish8(h0));
+        short8 a1 = as_short8(gate_publish8(h1));
+        short8 a2 = as_short8(gate_publish8(h2));
+        short8 a3 = as_short8(gate_publish8(h3));
 
         uint16 w2_c;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2, ww2, 128, ww2, (int2)(0, hc), (uint *)&w2_c);
@@ -1337,8 +1358,8 @@ kernel void ffn_fused_stem(
         float8 h1 = intel_sub_group_f16_f16_matrix_mad_k16(x10, as_int8(w1_k0), (float8)(0.0f));
         h1        = intel_sub_group_f16_f16_matrix_mad_k16(x11, as_int8(w1_k1), h1);
 
-        short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0))));
-        short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1))));
+        short8 a0 = as_short8(gate_publish8(h0));
+        short8 a1 = as_short8(gate_publish8(h1));
 
         uint16 w2_c;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2, 64, 128, 64, (int2)(0, hc), (uint *)&w2_c);
@@ -1438,8 +1459,8 @@ kernel void ffn_fused_merge(
         float8 h1 = intel_sub_group_f16_f16_matrix_mad_k16(x10, as_int8(w1_k0), (float8)(0.0f));
         h1        = intel_sub_group_f16_f16_matrix_mad_k16(x11, as_int8(w1_k1), h1);
 
-        short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0))));
-        short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1))));
+        short8 a0 = as_short8(gate_publish8(h0));
+        short8 a1 = as_short8(gate_publish8(h1));
 
         uint16 w2_c;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2, 64, 128, 64, (int2)(0, hc), (uint *)&w2_c);
@@ -1500,10 +1521,10 @@ kernel void ffn_fused_branched(
             h3_1 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(x3), as_int8(w1k.hi), h3_1);
         }
         {
-            short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0_0))));
-            short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1_0))));
-            short8 a2 = as_short8(convert_half8_rte(e4m3_8(gate_8(h2_0))));
-            short8 a3 = as_short8(convert_half8_rte(e4m3_8(gate_8(h3_0))));
+            short8 a0 = as_short8(gate_publish8(h0_0));
+            short8 a1 = as_short8(gate_publish8(h1_0));
+            short8 a2 = as_short8(gate_publish8(h2_0));
+            short8 a3 = as_short8(gate_publish8(h3_0));
             uint16 w2_c;
             intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, ww2, H_hid, ww2, (int2)(0, hc), (uint *)&w2_c);
             out00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(w2_c.lo), out00);
@@ -1516,10 +1537,10 @@ kernel void ffn_fused_branched(
             out31 = intel_sub_group_f16_f16_matrix_mad_k16(a3, as_int8(w2_c.hi), out31);
         }
         {
-            short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0_1))));
-            short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1_1))));
-            short8 a2 = as_short8(convert_half8_rte(e4m3_8(gate_8(h2_1))));
-            short8 a3 = as_short8(convert_half8_rte(e4m3_8(gate_8(h3_1))));
+            short8 a0 = as_short8(gate_publish8(h0_1));
+            short8 a1 = as_short8(gate_publish8(h1_1));
+            short8 a2 = as_short8(gate_publish8(h2_1));
+            short8 a3 = as_short8(gate_publish8(h3_1));
             uint16 w2_c;
             intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, ww2, H_hid, ww2, (int2)(0, hc + 16), (uint *)&w2_c);
             out00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(w2_c.lo), out00);
@@ -1584,8 +1605,8 @@ kernel void NAME( \
                 h0 = intel_sub_group_f16_f16_matrix_mad_k16(xv[k16], as_int8(w1k.lo), h0); \
                 h1 = intel_sub_group_f16_f16_matrix_mad_k16(xv[k16], as_int8(w1k.hi), h1); \
             } \
-            short8 a0 = as_short8(convert_half8_rte(e4m3_8(gate_8(h0)))); \
-            short8 a1 = as_short8(convert_half8_rte(e4m3_8(gate_8(h1)))); \
+            short8 a0 = as_short8(gate_publish8(h0)); \
+            short8 a1 = as_short8(gate_publish8(h1)); \
             uint16 w2; \
             intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, 64, 128, 64, (int2)(0, hc), (uint *)&w2); \
             out0 = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(w2.lo), out0); \
@@ -1964,8 +1985,8 @@ kernel void window_block_c32_head(
         float8 h1_ = intel_sub_group_f16_f16_matrix_mad_k16((x0_s), as_int8(w1_0_.hi), (float8)(0.0f)); \
         h0_        = intel_sub_group_f16_f16_matrix_mad_k16((x1_s), as_int8(w1_1_.lo), h0_); \
         h1_        = intel_sub_group_f16_f16_matrix_mad_k16((x1_s), as_int8(w1_1_.hi), h1_); \
-        short8 a0_ = as_short8(convert_half8_rte(e4m3_8(gate_8(h0_)))); \
-        short8 a1_ = as_short8(convert_half8_rte(e4m3_8(gate_8(h1_)))); \
+        short8 a0_ = as_short8(gate_publish8(h0_)); \
+        short8 a1_ = as_short8(gate_publish8(h1_)); \
         uint16 w2_; \
         intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_), (uint *)&w2_); \
         out0 = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_.lo), out0); \

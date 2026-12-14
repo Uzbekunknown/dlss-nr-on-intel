@@ -10,10 +10,10 @@ Driven through ctypes because the machine has `libOpenCL.so` and no CL headers. 
 every entry point: without argtypes, ctypes passes handles as truncated ints and the
 first call into the driver takes the process with it.
 """
-import argparse, ctypes, pathlib, time
+import argparse, ctypes, pathlib, sys, time
 import numpy as np
 
-CL = ctypes.CDLL("libOpenCL.so")
+CL = ctypes.WinDLL("OpenCL.dll") if sys.platform == "win32" else ctypes.CDLL("libOpenCL.so.1")
 V, U, I, S, L = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_size_t, ctypes.c_ulonglong
 PI, PU = ctypes.POINTER(I), ctypes.POINTER(U)
 for name, args, ret in (
