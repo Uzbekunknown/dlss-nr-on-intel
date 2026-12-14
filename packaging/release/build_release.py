@@ -263,7 +263,13 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
                 (stage / name).chmod(0o755)
             # Links, not copies: each finds nr_paths via its real file, and a link keeps one copy.
             for name in LINUX_CONTROLS:
-                (stage / name).symlink_to(Path("src/cli") / name)
+                target_link = stage / name
+                try:
+                    target_link.symlink_to(Path("src/cli") / name)
+                except OSError:
+                    if os.name != "nt":
+                        raise
+                    shutil.copy2(root / "src/cli" / name, target_link)
         if windows:
             shutil.copy2(root / "packaging/linux/setup.sh", stage / "setup.sh")
             shutil.copy2(root / "packaging/windows/setup.bat", stage / "setup.bat")

@@ -116,9 +116,9 @@ echo   libnr_image.dll the host passes around the network
 echo   libnr_alloc.dll the daemon's NumPy allocator
 echo   *.spv           the compute shaders
 echo   NR-Setup.exe    the Windows setup window
-echo The checks: ctest --test-dir work\cmake-msvc, and src\tools\run_tests.py --only cpu,gpu.
+echo The checks: ctest --test-dir work\cmake-msvc, and tests\run_tests.py --only cpu,gpu.
 echo.
-echo Next: tools\deploy.bat --game ^<game dir^> installs the layer and points the
+echo Next: packaging\windows\deploy.bat --game ^<game dir^> installs the layer and points the
 echo daemon at this checkout, so nothing has to be copied into the game folder.
 endlocal
 exit /b 0

@@ -337,7 +337,8 @@ def main():
         return 0
     reference_checks()
     holder_checks()
-    daemon_checks()
+    if hasattr(socket, "AF_UNIX"):
+        daemon_checks()
     if FAILURES:
         print(f"\n{len(FAILURES)} FAILED: " + ", ".join(FAILURES), flush=True)
         return 1

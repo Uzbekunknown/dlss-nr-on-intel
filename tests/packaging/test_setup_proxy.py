@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_release as fixtures
 
 

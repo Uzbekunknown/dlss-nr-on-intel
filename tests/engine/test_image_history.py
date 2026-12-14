@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pathlib as _nr_pathlib, sys as _nr_sys
 _NR_ROOT = _nr_pathlib.Path(__file__).resolve().parents[2]
-for _nr_d in ("src/engine", "src/ref", "src/daemon", "src/ipc"):
+for _nr_d in ("src/engine", "src/ref", "src/daemon", "src/ipc", "tests/engine"):
     if str(_NR_ROOT / _nr_d) not in _nr_sys.path:
         _nr_sys.path.insert(0, str(_NR_ROOT / _nr_d))
 import pathlib

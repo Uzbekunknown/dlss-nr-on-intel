@@ -15,6 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src" / "engine"))
 sys.path.insert(0, str(ROOT / "src" / "ref"))
 sys.path.insert(0, str(ROOT / "src" / "daemon")); sys.path.insert(0, str(ROOT / "src" / "ipc"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import gpu_image_compose as GC  # noqa: E402
 import gpu_image_preprocess as GP  # noqa: E402

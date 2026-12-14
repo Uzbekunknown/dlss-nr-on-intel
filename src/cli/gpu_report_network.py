@@ -40,7 +40,7 @@ import time
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-for _sub in ("src/cli", "src/ref", "src/engine"):
+for _sub in ("src/cli", "src/ref", "src/engine", "tools/bench"):
     sys.path.insert(0, str(ROOT / _sub))
 import nr_topology  # noqa: E402
 

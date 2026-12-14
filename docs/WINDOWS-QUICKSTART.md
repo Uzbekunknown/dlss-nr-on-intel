@@ -214,9 +214,11 @@ falls back to Vulkan compute automatically.
   backend (Arc B-series & Core Ultra)** on the **Controls** tab (writes `XMX_OPENCL=1`
   into `nr-env.txt` for the next game start).
 - Check `work\nr_daemon.log` for `libxmx: OpenCL Xe2 backend active (...)` (which also
-  reports `interop=win32-nt`, `win32-kmt`, or `host-shadow`). Windows GPU timings have
-  not been measured on live Windows Xe2 hardware yet; keep the default Vulkan backend
-  if you hit a driver issue.
+  reports `interop=win32-nt`, `win32-kmt`, or `host-shadow`). Verified bit-exact on
+  Windows Intel Arc 140V (`32.0.101.9150`, `interop=win32-nt`): `speed_test.py --preset B
+  --path gpu` drops 1080p@0.4 from `22.1 ms` (45 FPS) to `15.1 ms` (66 FPS; `fast`:
+  `13.9 ms` / 72 FPS) and 720p@0.4 from `11.6 ms` to `8.9 ms`. Keep the default Vulkan
+  backend if you hit a driver issue.
 
 ### What about DirectX games?
 

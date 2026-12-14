@@ -27,9 +27,10 @@ import time
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-TEST_NET_C = ROOT / "work" / "test_net_c"
-DAEMON = ROOT / "work" / "nr_daemon"
-PRESENT = ROOT / "work" / "test_present"
+EXE = ".exe" if sys.platform == "win32" else ""
+TEST_NET_C = ROOT / "work" / f"test_net_c{EXE}"
+DAEMON = ROOT / "work" / f"nr_daemon{EXE}"
+PRESENT = ROOT / "work" / f"test_present{EXE}"
 LAYER = ROOT / "work" / "layer-check"
 WEIGHTS_B = ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors"
 
@@ -143,7 +144,8 @@ def main():
     if not ok:
         print(f"test_opencl_xe2: skip ({reason})")
         return SKIP
-    for req in (TEST_NET_C, DAEMON, PRESENT, WEIGHTS_B):
+    reqs = (TEST_NET_C, DAEMON, PRESENT, WEIGHTS_B) if sys.platform == "linux" else (TEST_NET_C, WEIGHTS_B)
+    for req in reqs:
         if not req.is_file():
             print(f"test_opencl_xe2: skip (missing {req.name})")
             return SKIP

@@ -1959,8 +1959,13 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 	VkExternalMemoryHandleTypeFlags ext_ht = (nr_cl_has_ext_mem() == 2)
 		? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
 		: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+	/* On Windows, Intel's Vulkan driver (igvk64) crashes in vkBindBufferMemory when
+	 * OPAQUE_WIN32 export is attached to HOST_VISIBLE memory types (kind==1/2). Export
+	 * only DEVICE (kind==3, non-host-visible DEVICE_LOCAL), which is the live GPU
+	 * image-pipeline handoff path; host-mapped kind==1/2 stay non-exportable and use
+	 * the OpenCL shadow sync path cleanly. */
 	int want_export = g.cl_active && g.external && g.get_mem_win32 != NULL
-		&& nr_cl_has_ext_mem() && kind != 1;
+		&& nr_cl_has_ext_mem() && kind == 3;
 #else
 	VkExternalMemoryHandleTypeFlags ext_ht = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 	int want_export = g.cl_active && g.external && g.get_mem_fd != NULL

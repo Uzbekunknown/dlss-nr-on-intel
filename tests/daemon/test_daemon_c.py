@@ -88,18 +88,19 @@ def send_all(conn, data: bytes) -> None:
         raise TypeError(f"unsupported conn {type(conn)}")
 
 
-def stop_proc(proc: subprocess.Popen) -> str:
+def stop_proc(proc: subprocess.Popen, log_path: pathlib.Path | None = None) -> str:
     if proc.poll() is None:
         proc.terminate()
         try:
             out, _ = proc.communicate(timeout=5)
-            return out
         except subprocess.TimeoutExpired:
             proc.kill()
             out, _ = proc.communicate(timeout=5)
-            return out
-    out, _ = proc.communicate(timeout=5)
-    return out
+    else:
+        out, _ = proc.communicate(timeout=5)
+    if log_path is not None:
+        return log_path.read_text(encoding="utf-8", errors="replace")
+    return out or ""
 
 
 def check_host_parity(texe: pathlib.Path, dexe: pathlib.Path) -> None:
@@ -559,20 +560,25 @@ def check_same_bytes(dexe: pathlib.Path) -> None:
         env = dict(os.environ)
         for name in ("NR_GPU_ONLY", "NR_LAYER_SPAWNED", "NR_PRESET"):
             env.pop(name, None)
+        # On Windows `nr_daemon.py` defaults to the CPU host path unless `NR_GPU_IMAGE=1` is set
+        # (which Windows releases set); set it here so both daemons run the GPU image path as on Linux.
+        env["NR_GPU_IMAGE"] = "1"
         answers = {}
         for name, command in (
             ("C", [str(dexe)]),
             ("Python", [sys.executable, str(ROOT / "src" / "daemon" / "nr_daemon.py")]),
         ):
             endpoint = make_endpoint(tmp, f"same-{name.lower()}")
-            proc = subprocess.Popen(
-                command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
-                           "--preset", preset],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-            try:
-                answers[name] = _answers(endpoint, proc, frames, width, height, vk_format, motion)
-            finally:
-                log = stop_proc(proc)
+            log_path = tmp / f"same-{name.lower()}.log"
+            with open(log_path, "w", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(
+                    command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
+                               "--preset", preset],
+                    stdout=log_file, stderr=subprocess.STDOUT, text=True, env=env)
+                try:
+                    answers[name] = _answers(endpoint, proc, frames, width, height, vk_format, motion)
+                finally:
+                    log = stop_proc(proc, log_path)
             assert "rejected" not in log and "failed" not in log, f"{name} daemon:\n{log}"
         for index, (c_answer, py_answer) in enumerate(zip(answers["C"], answers["Python"])):
             assert c_answer != frames[index], f"frame {index} came back unchanged"
@@ -641,7 +647,7 @@ def check_masks_and_ten_bits(dexe: pathlib.Path) -> None:
     # are held to each other alone. Asked in a process of its own, which opens the device.
     query = ("import sys; sys.path[:0] = sys.argv[1:]; import xmxres; "
              "print('exact', int(xmxres.image_path_exact()))")
-    asked = subprocess.run([sys.executable, "-c", query, str(ROOT / "src" / "gpu"), str(ROOT / "src" / "ref")],
+    asked = subprocess.run([sys.executable, "-c", query, str(ROOT / "src" / "engine"), str(ROOT / "src" / "ref")],
                            capture_output=True, text=True)
     exact = asked.returncode == 0 and "exact 1" in asked.stdout
     preset = "B" if (ROOT / "work" / "mlxw" / "dlssnr-b-logical.safetensors").is_file() else "A"
@@ -680,25 +686,27 @@ def check_masks_and_ten_bits(dexe: pathlib.Path) -> None:
                 for drop in ("NR_GPU_ONLY", "NR_LAYER_SPAWNED", "NR_PRESET"):
                     env.pop(drop, None)
                 endpoint = make_endpoint(tmp, f"masks-{name.lower()}")
-                proc = subprocess.Popen(
-                    command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
-                               "--preset", preset],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-                got = []
-                try:
-                    # and the first frame again, not compared: each daemon prints a frame's line
-                    # after its answer, so by this one's answer every line before it is out
-                    for magic, vk_format, payload, extra_bytes in sequence + sequence[:1]:
-                        conn = connect_endpoint(endpoint, timeout=120.0, proc=proc)
-                        try:
-                            send_all(conn, struct.pack("<4I", magic, width, height, vk_format)
-                                     + payload + extra_bytes)
-                            got.append(recv_exact(conn, len(payload)))
-                            assert len(recv_exact(conn, 8)) == 8, f"{name}: missing trailer"
-                        finally:
-                            conn.close()
-                finally:
-                    logs[name] = stop_proc(proc)
+                log_path = tmp / f"masks-{name.lower()}.log"
+                with open(log_path, "w", encoding="utf-8") as log_file:
+                    proc = subprocess.Popen(
+                        command + ["--socket", endpoint, "--settings", str(settings), "--root", str(ROOT),
+                                   "--preset", preset],
+                        stdout=log_file, stderr=subprocess.STDOUT, text=True, env=env)
+                    got = []
+                    try:
+                        # and the first frame again, not compared: each daemon prints a frame's line
+                        # after its answer, so by this one's answer every line before it is out
+                        for magic, vk_format, payload, extra_bytes in sequence + sequence[:1]:
+                            conn = connect_endpoint(endpoint, timeout=120.0, proc=proc)
+                            try:
+                                send_all(conn, struct.pack("<4I", magic, width, height, vk_format)
+                                         + payload + extra_bytes)
+                                got.append(recv_exact(conn, len(payload)))
+                                assert len(recv_exact(conn, 8)) == 8, f"{name}: missing trailer"
+                            finally:
+                                conn.close()
+                    finally:
+                        logs[name] = stop_proc(proc, log_path)
                 answers[name] = got[:len(sequence)]
                 log = logs[name]
                 assert "rejected" not in log and "failed" not in log, f"{name} daemon:\n{log}"
