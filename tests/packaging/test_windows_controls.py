@@ -116,6 +116,25 @@ class ControlsTests(unittest.TestCase):
             self.assertNotIn(key, child["env"])
         self.assertEqual(child["stdin"], subprocess.DEVNULL)
 
+    def test_windows_native_daemon_and_python_fallback(self):
+        native = self.selected / "work/nr_daemon.exe"
+        native.parent.mkdir(parents=True)
+        with mock.patch.object(nr_paths.os, "name", "nt"), \
+             mock.patch.object(nr_paths.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+             mock.patch.object(nr_paths.subprocess, "Popen") as spawn, \
+             mock.patch.object(nr_paths, "alive", return_value=True), \
+             mock.patch.dict(os.environ, NR_PYTHON="chosen-python"):
+            os.environ.pop("NR_DAEMON_NATIVE", None)
+            self.assertIsNone(nr_paths.start_daemon())
+            self.assertEqual(spawn.call_args.args[0][:2], ["chosen-python", str(self.daemon)])
+            native.touch()
+            self.assertIsNone(nr_paths.start_daemon())
+            self.assertEqual(spawn.call_args.args[0], [str(native), "--settings", str(self.settings),
+                                                      "--socket", str(self.pipe), "--root", str(self.selected)])
+            os.environ["NR_DAEMON_NATIVE"] = "0"
+            self.assertIsNone(nr_paths.start_daemon())
+            self.assertEqual(spawn.call_args.args[0][:2], ["chosen-python", str(self.daemon)])
+
     def test_frozen_control_does_not_relaunch_the_gui_as_a_daemon(self):
         with mock.patch.dict(os.environ, {"NR_PYTHON": ""}), \
              mock.patch.object(nr_paths.sys, "frozen", True, create=True), \

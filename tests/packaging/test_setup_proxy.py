@@ -196,6 +196,11 @@ class BatchProxyTests(unittest.TestCase):
         self.assertEqual(environment["NR_ROOT"], str(self.target))
         self.assertEqual(environment["NR_GAME_EXE"], str(self.exe))
         self.assertEqual(environment["NR_PYTHON"], sys.executable)
+        self.assertEqual(environment["NR_DAEMON_NATIVE"], "1")
+        self.assertEqual(environment["NR_DAEMON"], str(self.target / "src/daemon/nr_daemon.py"))
+        self.assertFalse((self.destination / "work/nr_daemon.exe").exists())
+        self.assertIn('if not defined NR_DAEMON_NATIVE set "NR_DAEMON_NATIVE=1"',
+                      (self.destination / "launch-nr.bat").read_text(encoding="utf-8"))
         self.assertNotIn("NR_REAL_VULKAN", environment)
         self.assertFalse((self.destination / "game-backup/vulkan-1.dll").exists())
 

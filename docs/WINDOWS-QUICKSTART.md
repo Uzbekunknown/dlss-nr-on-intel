@@ -236,7 +236,7 @@ with **Remove NR** ([RELEASE-QUICKSTART.md](RELEASE-QUICKSTART.md)).
 This integrated build can also prepare an x86 manifest when `nr_layer32.dll` is
 available. Games such as Dead or Alive 5 need that x86 layer and matching DXVK
 DLLs; follow the [Windows status page](WINDOWS.md) for the 32-bit route. Do not load
-an x64 NR layer into a 32-bit game. The Python daemon remains 64-bit.
+an x64 NR layer into a 32-bit game. The native C daemon and its Python fallback both remain 64-bit.
 There is no D3D12 route on Windows yet: VKD3D-Proton, with DXVK's DXGI and D3D11 beside
 it, stopped Mortal Kombat 1 at startup on 101.9033. Nor is there an OptiScaler
 motion-vector path.

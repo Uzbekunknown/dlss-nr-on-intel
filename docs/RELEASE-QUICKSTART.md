@@ -6,6 +6,12 @@ the layer for **64-bit and 32-bit games**, DXVK for DirectX 8–11 games, and **
 Python** in `python\` (CPython 3.14 with `numpy` and `safetensors`), so nothing else
 needs installing.
 
+Windows games use the native 64-bit daemon in `work\nr_daemon.exe` by default.
+Setup still uses the bundled Python. If the executable is missing, games fall back to
+the Python daemon. To select Python for one game, close the game, set
+`NR_DAEMON_NATIVE=0` in its `dlss-nr\nr-env.txt` and start the game again.
+Use `1` to switch back. Installing NR again rewrites this file.
+
 You need a supported Intel Xe2 GPU, a working Vulkan graphics driver and your own
 compatible `nvngx_dlssnr.dll` (Hogwarts Legacy carries one since its DLSS 5 update, in
 `Engine\Plugins\Runtime\Nvidia\StreamlineCore\Binaries\ThirdParty\Win64`). The Linux release has a

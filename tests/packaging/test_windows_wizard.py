@@ -236,6 +236,16 @@ class WizardFixture(unittest.TestCase):
         self.assertNotIn("DISABLE_VK_LAYER_VALVE_steam_overlay_1", env)
         self.assertNotIn("DISABLE_VK_LAYER_VALVE_steam_fossilize_1", core.runtime_env(replace(self.profile, disable_fossilize=False)))
 
+    def test_daemon_defaults_to_native_and_keeps_a_python_override(self):
+        with patch.dict(os.environ):
+            os.environ.pop("NR_DAEMON_NATIVE", None)
+            self.assertEqual(core.runtime_env(self.profile)["NR_DAEMON_NATIVE"], "1")
+            os.environ["NR_DAEMON_NATIVE"] = "0"
+            self.assertTrue(core.install(self.profile)["ok"])
+            lines = (core.installed_path(self.profile) / core.ENV_FILE).read_text().splitlines()
+            self.assertIn("NR_DAEMON_NATIVE=0", lines)
+            self.assertIn("NR_DAEMON=" + str(self.root / "src/daemon/nr_daemon.py"), lines)
+
     def test_32bit_game_accepted_and_other_machines_and_32bit_python_rejected(self):
         write_pe(self.game, x64=False)
         self.assertTrue(self.checks()["game_architecture"]["ok"])
@@ -417,7 +427,7 @@ class WizardFixture(unittest.TestCase):
         lines = (installed / core.ENV_FILE).read_text(encoding="utf-8").splitlines()
         self.assertIn("nr_xess.c", lines[0])
         values = dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
-        for name in ("NR_PYTHON", "NR_DAEMON", "NR_ROOT", "NR_SETTINGS", "NR_LAYER_LOG", "NR_LAYER_TRIGGER"):
+        for name in ("NR_PYTHON", "NR_DAEMON", "NR_DAEMON_NATIVE", "NR_ROOT", "NR_SETTINGS", "NR_LAYER_LOG", "NR_LAYER_TRIGGER"):
             self.assertEqual(values[name], core.layer_environment(profile)[name], name)
         # Installed again, the game's own is still the one set aside, once, and copied beside NR's.
         self.assertTrue(core.install(profile)["ok"])

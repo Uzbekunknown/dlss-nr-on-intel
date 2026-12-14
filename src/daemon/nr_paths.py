@@ -86,6 +86,15 @@ def alive():
         return False
 
 
+def windows_daemon(root):
+    """The same release-owned x64 executable the Vulkan and DX12 launchers prefer."""
+    if os.name == "nt" and os.environ.get("NR_DAEMON_NATIVE") != "0":
+        native = os.path.join(root, "work", "nr_daemon.exe")
+        if os.path.isfile(native):
+            return native
+    return None
+
+
 def start_daemon(wait=10.0):
     """Bring the model up, detached. Returns None, or why it did not.
 
@@ -95,15 +104,6 @@ def start_daemon(wait=10.0):
     trigger is separate from the model precisely so the picture can come and go without
     paying the load again.
     """
-    if not DAEMON.exists():
-        return f"no daemon at {DAEMON}"
-    interpreter = os.environ.get("NR_PYTHON")
-    if not interpreter:
-        # A frozen control application is not a Python interpreter. Re-running it
-        # with nr_daemon.py would reopen the GUI instead of starting the daemon.
-        if getattr(sys, "frozen", False):
-            return "set NR_PYTHON to the Python interpreter for the daemon"
-        interpreter = sys.executable
     try:
         wait = float(wait)
     except (TypeError, ValueError):
@@ -113,6 +113,19 @@ def start_daemon(wait=10.0):
     if os.name == "nt":
         wait = min(wait, 60.0)
     root = os.environ.get("NR_ROOT") or str(DAEMON.resolve().parents[2])
+    native = windows_daemon(root)
+    if native:
+        command = [native]
+    else:
+        if not DAEMON.exists():
+            return f"no daemon at {DAEMON}"
+        interpreter = os.environ.get("NR_PYTHON")
+        if not interpreter:
+            # A frozen control application would reopen the GUI instead of starting the daemon.
+            if getattr(sys, "frozen", False):
+                return "set NR_PYTHON to the Python interpreter for the daemon"
+            interpreter = sys.executable
+        command = [interpreter, str(DAEMON)]
     environment = os.environ.copy()
     removed = {"VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_IMPLICIT_LAYER_PATH",
                "VK_ADD_IMPLICIT_LAYER_PATH", "VK_INSTANCE_LAYERS", "VK_LAYER_SETTINGS_PATH",
@@ -131,10 +144,9 @@ def start_daemon(wait=10.0):
             process = subprocess.Popen(
                 # the socket too, not just the settings: with `NR_LAYER_SOCKET` set, a
                 # daemon started on the default path is one nothing else is talking to
-                [interpreter, str(DAEMON), "--settings", str(SETTINGS),
-                 "--socket", str(SOCKET), "--root", root],
+                [*command, "--settings", str(SETTINGS), "--socket", str(SOCKET), "--root", root],
                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                start_new_session=True, cwd=str(DAEMON.parent), env=environment,
+                start_new_session=True, cwd=root if native else str(DAEMON.parent), env=environment,
                 **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
     except OSError as error:
         return f"could not start it: {error}"

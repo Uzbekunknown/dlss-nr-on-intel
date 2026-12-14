@@ -55,7 +55,7 @@ class ReleaseTests(unittest.TestCase):
             self.write(name, "fixture\n")
         for name in ("nr_layer.dll", "libxmx.dll", "libnr_image.dll", "libnr_alloc.dll",
                      "libnr_layer.so", "libnr_layer32.so", "libxmx.so", "libnr_image.so",
-                     release.LINUX_DAEMON):
+                     release.LINUX_DAEMON, release.WINDOWS_DAEMON):
             self.write("work/" + name, name)
         self.write("work/NR-Setup.exe", "own x64 GUI host fixture")
         self.write("work/nr-setup.ico", "the drawn icon fixture")
@@ -111,6 +111,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(metadata["python"], "3.14.10")
         self.assertEqual(metadata["python_packages"], {"numpy": "2.5.4", "safetensors": "0.8.0"})
         self.assertEqual((self.target / "work/libnr_alloc.dll").read_text(), "libnr_alloc.dll")
+        self.assertEqual((self.target / "work/nr_daemon.exe").read_text(), "nr_daemon.exe")
+        self.assertTrue((self.target / "src/daemon/nr_daemon.py").is_file())
         self.assertTrue((self.target / "nr_layer.dll").is_file())
         self.assertEqual((self.target / "nr_layer32.dll").read_text(), "nr_layer32.dll")
         for name in release.PROXIES:
@@ -189,13 +191,21 @@ class ReleaseTests(unittest.TestCase):
             release.assemble(self.root, self.target, "linux")
         self.assertFalse(self.target.exists())
 
-    def test_linux_release_needs_the_daemon_in_c_and_windows_takes_none(self):
+    def test_linux_release_needs_its_own_native_daemon(self):
         (self.root / "work/nr_daemon").unlink()
         with self.assertRaisesRegex(ValueError, r"work[\\/]nr_daemon"):
             release.assemble(self.root, self.target, "linux")
         self.assertFalse(self.target.exists())
         release.assemble(self.root, self.target, "windows")
         self.assertFalse((self.target / "work/nr_daemon").exists())
+
+    def test_windows_requires_the_x64_daemon_and_linux_skips_it(self):
+        (self.root / "work/nr_daemon.exe").unlink()
+        with self.assertRaisesRegex(ValueError, "nr_daemon[.]exe"):
+            release.assemble(self.root, self.target, "windows")
+        self.assertFalse(self.target.exists())
+        release.assemble(self.root, self.target, "linux")
+        self.assertFalse((self.target / "work/nr_daemon.exe").exists())
 
     def test_windows_wizard_ships_without_git_or_local_profiles(self):
         self.write("work/windows-profile.json", "local paths must stay private")

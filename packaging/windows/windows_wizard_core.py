@@ -562,6 +562,8 @@ def layer_environment(profile):
     work = profile.root / "work"
     values = {
         "NR_ROOT": str(profile.root), "NR_PYTHON": str(profile.python),
+        # Both proxies keep the script as a fallback if the release lacks the x64 executable.
+        "NR_DAEMON_NATIVE": "0" if os.environ.get("NR_DAEMON_NATIVE") == "0" else "1",
         "NR_DAEMON": str(profile.root / "src/daemon/nr_daemon.py"),
         "NR_SETTINGS": str(work / "nr_settings.json"),
         "NR_LAYER_LOG": str(work / "nr_daemon.log"),

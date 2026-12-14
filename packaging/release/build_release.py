@@ -29,6 +29,7 @@ LINUX_LAYERS = ("libnr_layer.so", "libnr_layer32.so")
 # The daemon in C, which nr-run starts unless NR_DAEMON_NATIVE=0: in work/ beside libxmx.so, which
 # it finds there ($ORIGIN). The Python daemon stays in the release, for a system it does not run on.
 LINUX_DAEMON = "nr_daemon"
+WINDOWS_DAEMON = "nr_daemon.exe"
 LINUX_QUICKSTART = "docs/LINUX-QUICKSTART.md"
 WINDOWS_TOOLS = ("windows_wizard.py", "windows_wizard_core.py", "windows_launch.py", "game_library.py")
 # Preset B's weights out of a 310.9.16 or later DLL, beside A's (packaging/release/get_weights.py).
@@ -181,8 +182,8 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
     shaders = required_shaders(root, platform)
     package = root / "work/mlx-dlss/python/mlxdlss"
     files = [root / "work" / name for name in (*layers, *libraries, *sorted(shaders))]
-    if not windows:
-        files.append(root / "work" / LINUX_DAEMON)
+    daemon = WINDOWS_DAEMON if windows else LINUX_DAEMON
+    files.append(root / "work" / daemon)
     files += [
         root / "src/daemon/nr_daemon.py", root / "src/daemon/nr_knobs.py", root / "src/ref/nr_frame.py",
         # Which weight model an install has lives in one table; the daemon and the installer both
@@ -245,8 +246,8 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
         for name in ((*libraries, *sorted(shaders)) if windows else
                      (*LINUX_LAYERS, *libraries, *sorted(shaders))):
             shutil.copy2(root / "work" / name, stage / "work" / name)
+        shutil.copy2(root / "work" / daemon, stage / "work" / daemon)
         if not windows:
-            shutil.copy2(root / "work" / LINUX_DAEMON, stage / "work" / LINUX_DAEMON)
             (stage / "work" / LINUX_DAEMON).chmod(0o755)
         (stage / "work/nr_settings.json").write_text(
             json.dumps({"render_scale": 0.4, "min_extent": 320}) + "\n", encoding="utf-8")

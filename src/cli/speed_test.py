@@ -370,9 +370,14 @@ def run_pipe(root, args, result):
         environment["NR_PRESET"] = args.preset
     hidden = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     started = time.perf_counter()
+    sys.path.insert(0, str(root / "src/daemon"))
+    from nr_paths import windows_daemon
+    native = windows_daemon(root)
+    command = [native] if native else [sys.executable, str(root / "src/daemon/nr_daemon.py")]
+    result["daemon"] = "native" if native else "python"
     with log.open("wb") as output:
         daemon = subprocess.Popen(
-            [sys.executable, str(root / "src/daemon/nr_daemon.py"), "--socket", endpoint,
+            [*command, "--socket", endpoint,
              "--settings", str(settings), "--root", str(root)],
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=environment,
             cwd=root, **hidden)

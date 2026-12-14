@@ -109,6 +109,7 @@ if errorlevel 1 ( echo ERROR: the x86 build failed & exit /b 1 )
 :done
 echo.
 echo Built into %WORK%
+echo   nr_daemon.exe   the native x64 daemon for both game architectures
 echo   libxmx.dll      the runtime the daemon loads
 echo   nr_layer.dll    the layer a 64-bit game loads
 echo   nr_layer32.dll  the layer a 32-bit game loads, with a manifest whose library_arch is 32

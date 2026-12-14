@@ -713,10 +713,8 @@ static void ensure_daemon(void)
 		if (slash) *slash = '\0';
 	}
 
-	/* The Python daemon, unless the C one is asked for: NR_DAEMON_NATIVE=1, or NR_DAEMON naming
-	 * nr_daemon.exe (nr_daemon on Linux). No release ships it yet, and a game runs on it only by
-	 * that choice until games have run on it. It is looked for in NR_ROOT's work folder, then
-	 * beside this library, where a build puts both; never in a game's folder. */
+	/* Setup and nr-run request the native daemon with NR_DAEMON_NATIVE=1.
+	 * Keep NR_DAEMON pointing to the Python fallback unless it names the binary itself. */
 #ifdef _WIN32
 	const char *native_name = "nr_daemon.exe";
 #else
@@ -744,15 +742,24 @@ static void ensure_daemon(void)
 		char root_work[1024];
 		const char *dirs[2] = { NULL, self_dir };
 		if (env_root && *env_root) {
-			snprintf(root_work, sizeof root_work, "%s/work", env_root);
-			dirs[0] = root_work;
+			int n = snprintf(root_work, sizeof root_work, "%s/work", env_root);
+			if (n > 0 && (size_t)n < sizeof root_work) dirs[0] = root_work;
+#ifdef _WIN32
+			/* Setup copies this layer into the game. Only the release owns the daemon. */
+			dirs[1] = NULL;
+#endif
 		}
 		for (int i = 0; i < 2 && !is_native; i++) {
 			if (!dirs[i]) continue;
 			char cand[sizeof daemon_buf];
 			int n = snprintf(cand, sizeof cand, "%s/%s", dirs[i], native_name);
 			if (n < 0 || (size_t)n >= sizeof cand) continue;   /* cut short, it names another file */
+#ifdef _WIN32
+			DWORD attr = GetFileAttributesA(cand);
+			if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+#else
 			if (access(cand, F_OK) == 0) {
+#endif
 				memcpy(daemon_buf, cand, (size_t)n + 1);
 				daemon = daemon_buf;
 				is_native = 1;

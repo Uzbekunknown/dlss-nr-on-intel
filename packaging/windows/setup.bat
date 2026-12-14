@@ -345,6 +345,7 @@ rem outer CMD echo group. %%~fF removes the FOR item's quotes before assignment.
 >> "%LAUNCH%" echo set "VK_INSTANCE_LAYERS=VK_LAYER_dlssnr_intel" || goto :install_failed
 >> "%LAUNCH%" echo set "ENABLE_NR_LAYER=1" || goto :install_failed
 >> "%LAUNCH%" echo set "NR_LAYER_SPAWN=1" || goto :install_failed
+>> "%LAUNCH%" echo if not defined NR_DAEMON_NATIVE set "NR_DAEMON_NATIVE=1" || goto :install_failed
 >> "%LAUNCH%" echo set "NR_LAYER_LIVE=1" || goto :install_failed
 >> "%LAUNCH%" echo set "NR_LAYER_SOCKET=\\.\pipe\nr_dlssnr_intel" || goto :install_failed
 >> "%LAUNCH%" echo set "NR_ROOT=%HERE%" || goto :install_failed

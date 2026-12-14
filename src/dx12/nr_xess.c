@@ -627,8 +627,8 @@ static void start_daemon(void)
 	const wchar_t *python = env_value(L"NR_PYTHON"), *script = env_value(L"NR_DAEMON");
 	const wchar_t *root = env_value(L"NR_ROOT"), *settings = env_value(L"NR_SETTINGS");
 	const wchar_t *log = env_value(L"NR_LAYER_LOG");
-	/* The Python daemon, unless the C one is asked for: NR_DAEMON_NATIVE=1 in nr-env.txt, which
-	 * takes NR_ROOT's work\nr_daemon.exe, or NR_DAEMON naming an nr_daemon.exe. Never one beside
+	/* Setup writes NR_DAEMON_NATIVE=1 in nr-env.txt and keeps NR_DAEMON as the Python
+	 * fallback. Take NR_ROOT's work\nr_daemon.exe or an explicit executable. Never one beside
 	 * this DLL: that is the game's folder. */
 	const wchar_t *want = env_value(L"NR_DAEMON_NATIVE");
 	wchar_t native[1024] = L"";
@@ -641,8 +641,8 @@ static void start_daemon(void)
 	}
 	if (!native[0] && want && !wcscmp(want, L"1") && root) {
 		wchar_t cand[1024];
-		_snwprintf_s(cand, 1024, _TRUNCATE, L"%ls\\work\\nr_daemon.exe", root);
-		DWORD attr = GetFileAttributesW(cand);
+		int n = _snwprintf_s(cand, 1024, _TRUNCATE, L"%ls\\work\\nr_daemon.exe", root);
+		DWORD attr = n < 0 ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(cand);
 		if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
 			wcsncpy_s(native, 1024, cand, _TRUNCATE);
 		else

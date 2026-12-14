@@ -2,7 +2,7 @@
 
 *Authoritative snapshot of what works today, active priorities, and platform traps. Keep under 150 lines; update in place rather than appending logs. Historical logs live in `notes/archive/handoff/`.*
 
-## Platform Status (as of 2026-12-14)
+## Platform Status (as of 2026-12-15)
 
 ### Linux
 - **Daemon:** Native C daemon (`work/nr_daemon`) is the default in `nr-run` and Linux releases (`NR_DAEMON_NATIVE=0` falls back to Python daemon on systems with glibc < 2.38). Byte-identical to the Python daemon; `libnr_image` and `nr_daemon` avoid glibc 2.43 `sqrtf` symbol dependency via `-fno-math-errno`.
@@ -22,7 +22,7 @@
 - **OpenCL Xe2 backend (opt-in `XMX_OPENCL=1` / Setup checkbox):** Ported into `libxmx.dll` (`src/engine/nr_opencl_xe2.{h,c}`, `src/engine/libxmx.c`, MSVC x64/x86 0 warnings) via dynamic `LoadLibraryA("OpenCL.dll")` (zero build-time OpenCL SDK dependency), 16-byte-wrapped embedded OpenCL source (`cmake/embed_text.cmake`), `%TEMP%` ISA binary cache, and a two-tier Vulkan↔OpenCL bridge: zero-copy `VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32` (`win32-nt` on `XMX_BUF_DEVICE` `kind==3`, avoiding an Intel `igvk64` `vkBindBufferMemory` crash on `HOST_VISIBLE` exported memory) with automatic shadow sync for host-mapped buffers (`kind==1/2`) or drivers without external memory import. Exposed as an opt-in checkbox (`opencl_xe2` → `XMX_OPENCL=1`) in `windows-wizard.ps1` / `windows_wizard_core.py` (EN/RU/ES/ZH, tested in `test_windows_wizard.py`). Verified **100% bit-exact** on live Windows Intel Arc 140V (`32.0.101.9150`): `test_opencl_xe2.py` 6/6 (`win32-nt` + `host-shadow`, `max_err=0.000000`), `test_image_c.py` 26/26 frames exact (`win32-nt`), `test_daemon_c.py` CPU/GPU/C byte-identical (18 frames). Measured `speed_test.py --preset B --path gpu` (Arc 140V, `32.0.101.9150`): **720p B@0.4 `11.6 → 8.9 ms` (`86 → 112 FPS`, `fast: 8.3 ms / 121 FPS`)**, **1080p B@0.4 `22.1 → 15.1 ms` (`45 → 66 FPS`, `1.46×`; net `19.9 → 12.8 ms`, `1.55×`; `fast: 13.9 ms / 72 FPS`)**, **720p B@1.0 `56.2 → 37.7 ms` (`17.8 → 26.5 FPS`, `1.49×`; `fast: 32.8 ms / 30.5 FPS`)**. Verified live with zero refusals/fallbacks (`interop=win32-nt, cache=hit`):
   - **Mortal Kombat 11** (`DXVK`, 1280×720, Preset B, `gpu-shared`): Vulkan baseline (Python) `50.5 FPS` (`19 ms` frame, `11 ms` net) vs `XMX_OPENCL=1` + `nr_daemon.exe` **`57.0 FPS`** (`16 ms` frame, `9 ms` net, 1,711 frames / 30 s).
   - **Hogwarts Legacy** (DX12 FSR 3.1 proxy `nr_ffx.dll`, 1680×1050 → 688×430 shrink, Preset B, `render_scale 0.4`, `nr_daemon.exe`, `history=moved`). Nine 5 s intervals per mode on the same save yielded **29.93 FPS** on Vulkan (1,347 frames), **35.44 FPS** with `XMX_OPENCL=1` (1,595 frames, +18.4%) and **36.78 FPS** with `XMX_OPENCL=fast` (1,655 frames, +22.9%). Median copy-to-answer times across those intervals were 32, 32 and 26 ms, respectively. Across the full runs, median network times were 19, 13 and 12 ms over 3,466, 3,991 and 4,198 frames, with zero declines.
-- **Daemon & setup:** Shipped Windows releases still launch the Python daemon (`NR-Setup.exe` + `windows-wizard.ps1` + bundled embeddable Python + DXVK). Native `nr_daemon.exe` compiles cleanly under MSVC (0 warnings), passes full CPU/GPU/C byte-parity on Windows (`test_daemon_c.py`), and has been verified live with `XMX_OPENCL=1` in both **Mortal Kombat 11** (DXVK) and **Hogwarts Legacy** (DX12 FSR 3.1). Hogwarts Legacy also passed with `XMX_OPENCL=fast`.
+- **Daemon & setup:** New Windows builds package `work/nr_daemon.exe` and Setup selects it by default for Vulkan and DX12 games (x64 and x86 clients share the x64 daemon). Setup retains the embedded Python for tools and fallback. Set `NR_DAEMON_NATIVE=0` in `dlss-nr/nr-env.txt` to select Python. Native `nr_daemon.exe` compiles cleanly under MSVC (0 warnings), passes full CPU/GPU/C byte-parity on Windows (`test_daemon_c.py`), and has been verified live with `XMX_OPENCL=1` in both **Mortal Kombat 11** (DXVK) and **Hogwarts Legacy** (DX12 FSR 3.1). Hogwarts Legacy also passed with `XMX_OPENCL=fast`.
 
 ### CI (`.github/workflows/checks.yml`)
 - Runs on pushes to `newnr`, `ci`, and PRs:
@@ -40,7 +40,7 @@
 
 ## Active Priorities / Open Work
 
-1. **Windows C daemon rollout:** Ship `nr_daemon.exe` as the default in Windows releases and keep the Python daemon as a fallback.
+1. **Windows release validation:** Verify the packaged default and Python override in a live DX12 XeSS game.
 2. **Discrete GPU & pipeline profiling:** Benchmark `XMX_OPENCL=1` on discrete Arc B580/B570 (`456+ GB/s` GDDR6) and explore moving/fusing resize+RGBA↔FP16 `prep`/`post` into OpenCL if beneficial.
 3. **Windows async layer validation:** Test `NR_LAYER_GPU_ASYNC=1` on Intel Windows driver (`test_gpu_async.py` / live Vulkan games) and expose optional toggle if beneficial.
 4. **Embeddable C engine / OptiScaler integration:** Keep `src/engine` cleanly decoupled from IPC/daemon so in-process execution remains straightforward.

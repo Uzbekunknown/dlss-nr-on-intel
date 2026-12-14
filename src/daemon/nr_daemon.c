@@ -2305,6 +2305,7 @@ int main(int argc, char **argv)
 #endif
 	}
 
+	double load_started = now_seconds();
 	if (nr_rt_init(&ds->rt, cfg.work_dir, err, sizeof(err)) != 0) {
 		fprintf(stderr, "nr_daemon: runtime init failed: %s\n", err);
 		cleanup_daemon(ds);
@@ -2335,6 +2336,12 @@ int main(int argc, char **argv)
 	}
 
 	if (!cfg.quiet) {
+		/* Setup tracks sessions from "model ready". The pipe benchmark also reads the
+		 * device and network here, before the first frame allocates the resident graph. */
+		struct nr_topology topo;
+		printf("model ready in %.1fs on %s\n", now_seconds() - load_started, xmx_device());
+		if (nr_topology_from_safetensors(&ds->weights, &topo, err, sizeof(err)) == 0)
+			printf("network preset %c, %d blocks\n", ds->loaded_preset, topo.block_count);
 		printf("daemon: preset %c (%s) listening on %s\n",
 		       ds->loaded_preset, ds->watcher.live.profile, cfg.socket_path);
 		fflush(stdout);

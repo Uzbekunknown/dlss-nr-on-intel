@@ -52,6 +52,10 @@ for %%F in (nr_layer.dll nr_layer32.dll nr_vulkan_proxy.dll nr_vulkan_proxy32.dl
   )
 )
 
+rem The x64 daemon stays in the release, even for 32-bit games.
+copy /Y "%REPO%\work\nr_daemon.exe" "%REL%\work\nr_daemon.exe" >nul
+if errorlevel 1 ( echo ERROR: copying nr_daemon.exe failed & exit /b 1 )
+
 rem The runtime setup.bat hands to the game. `libxmx.dll` is the one the daemon loads, so a stale
 rem copy is a daemon that runs last week's code against this week's layer.
 for %%F in ("%REPO%\work\*.spv") do (

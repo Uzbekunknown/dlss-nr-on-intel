@@ -219,6 +219,7 @@ set "LAUNCH=%DEPLOY%\launch-nr.bat"
   echo set "VK_INSTANCE_LAYERS=VK_LAYER_dlssnr_intel"
   echo set "ENABLE_NR_LAYER=1"
   echo set "NR_LAYER_SPAWN=1"
+  echo if not defined NR_DAEMON_NATIVE set "NR_DAEMON_NATIVE=1"
   echo set "NR_LAYER_LIVE=1"
   echo rem Windows talks to the daemon over a named pipe, not a Unix socket.
   echo set "NR_LAYER_SOCKET=\\.\pipe\nr_dlssnr_intel"
