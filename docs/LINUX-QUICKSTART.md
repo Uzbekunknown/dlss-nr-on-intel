@@ -83,26 +83,34 @@ not only a coarser one; a smaller game window is the other lever.
 Both modes are opt-in (Vulkan synchronous presentation remains the default) and can be enabled
 globally via `nr-setup`, per game via `nr-run` flags, or with environment variables:
 
-- **Intel Xe2 OpenCL backend (`--opencl` / `nr-setup --backend opencl` / `XMX_OPENCL=1`):** runs
-  the neural network through Intel NEO OpenCL 2D-Block-IO + XMX DPAS with zero-copy DMA-BUF
-  sharing and bit-exact output vs Vulkan (`1.8–2.1x` faster network inference on Arc 140V: e.g.
-  `720p B@0.4` `14.2 -> 8.0 ms`, `1080p B@0.4` `27.6 -> 14.1 ms`, `720p B@1.0` `72.6 -> 34.6 ms`;
-  automatically falls back to Vulkan if OpenCL NEO or Xe2 extensions are absent). Use
-  `--opencl-fast` (`XMX_OPENCL=fast`) for the slightly faster `no-e4m3` variant, or `--vulkan`
-  (`XMX_OPENCL=0`) to force Vulkan for one game.
-- **Decoupled async presentation (`--async` / `nr-setup --async` / `NR_LAYER_GPU_ASYNC=1`):**
-  decouples neural inference from the game's `vkQueuePresentKHR` so the game runs near native
-  frame rate (`~0.1 ms` present-thread overhead) while the daemon refreshes the NR residual on the
-  compute queue (`nr-run` automatically sets `XMX_QUEUE_FAMILY=compute` when async is enabled).
+- **Intel Xe2 OpenCL backend — recommended on Xe2 (`--opencl` / `nr-setup --backend opencl` /
+  `XMX_OPENCL=1`):** runs the neural network through Intel NEO OpenCL 2D-Block-IO + XMX DPAS with
+  zero-copy DMA-BUF sharing and bit-exact output vs Vulkan (`1.8–2.1x` faster network inference on
+  Arc 140V with zero frame lag: e.g. `720p B@0.4` `14.2 -> 8.0 ms`, `1080p B@0.4` `27.6 -> 14.1 ms`,
+  `720p B@1.0` `72.6 -> 34.6 ms`; automatically falls back to Vulkan if OpenCL NEO or Xe2 extensions
+  are absent). Use `--opencl-fast` (`XMX_OPENCL=fast`) for the slightly faster `no-e4m3` variant, or
+  `--vulkan` (`XMX_OPENCL=0`) to force Vulkan for one game.
+- **Decoupled async presentation — niche (`--async` / `nr-setup --async` / `NR_LAYER_GPU_ASYNC=1`):**
+  decouples neural inference from the game's `vkQueuePresentKHR` (`~0.1 ms` present-thread overhead;
+  `nr-run` automatically sets `XMX_QUEUE_FAMILY=compute`). Works well in lighter or FPS-capped games
+  where the GPU has spare headroom (e.g. `~50 NR/s` in 720p DXVK titles). In 100%-GPU-bound AAA
+  games on an iGPU (like 1080p Cyberpunk 2077 on Arc 140V), `rcs` and `ccs` contend for the same Xe
+  cores so the network lags behind fast motion — **synchronous `--opencl` is recommended there**.
   Use `--sync` (`NR_LAYER_GPU_ASYNC=0`) to force synchronous presentation for one game.
 
-Enable globally for all games using this folder:
+Enable OpenCL Xe2 globally for all games using this folder:
 
 ```sh
-./nr-setup --backend opencl --async
+./nr-setup --backend opencl
 ```
 
 Or enable per game in Steam **Properties > Launch Options**:
+
+```
+"/path/to/nr-run" --opencl %command%
+```
+
+To also try decoupled async in a lighter / FPS-capped game:
 
 ```
 "/path/to/nr-run" --opencl --async %command%

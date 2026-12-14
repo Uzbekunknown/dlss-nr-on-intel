@@ -340,10 +340,11 @@ def main():
     say()
     say(f"    {run} %command%")
     say()
-    if backend_desc == "Vulkan" or not async_on:
-        say("Optional performance modes (Intel Xe2 OpenCL backend / decoupled async present):")
-        say(f"    {shlex.quote(str(ROOT / 'nr-setup'))} --backend opencl --async")
-        say(f"    or per game: {run} --opencl --async %command%")
+    if backend_desc == "Vulkan":
+        say("Optional Intel Xe2 OpenCL backend (1.8-2.1x faster network, bit-exact, zero lag):")
+        say(f"    {shlex.quote(str(ROOT / 'nr-setup'))} --backend opencl")
+        say(f"    or per game: {run} --opencl %command%")
+        say("    (Add --async for decoupled present in games with spare GPU headroom.)")
         say()
     say("Lutris, Heroic or a script: put the same nr-run in front of the game's command.")
     say("NR is on from the first frame. To switch it while you play, bind this to a key in the")

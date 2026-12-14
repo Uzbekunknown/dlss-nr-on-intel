@@ -84,17 +84,24 @@ Measured via `tests/layer/test_gpu_async.py` (headless swapchain with realistic 
 | **Vulkan `rcs`, `rs=0.4`, `copy_q=2` (new)** | 42.7 | **57 (+36%)** | **11.6 NR/s** | 0.03 ms | **`prep = 3.8 ms` (`7.8x` lower)** |
 | **Vulkan `rcs`, `rs=0.3`, `copy_q=2` (new)** | 41.0 | **85 (+102%)** | **16.6 NR/s** | 0.03 ms | Every 2.5 game frames |
 
+4. **Post-optimization live Cyberpunk 2077 comparison (`1920×1080`, `VKD3D_CONFIG=nodxr`, Arc 140V, Preset B, optimized OpenCL Xe2):**
+   - **Sync `--opencl` (16,219 frames, zero visual lag):**
+     - `rs=0.30` (`576×384`, 2,504 frames): **`net p50 = 8.0 ms`**, `prep = 18.4 ms`, `total = 28.0 ms` (**`35.7 FPS`**).
+     - `rs=0.40` (`768×448`, 12,130 frames): **`net p50 = 12.0 ms`** (`p95 = 13.0 ms`), `prep = 20.1 ms`, `total = 33.0 ms` (**`30.3 FPS`**).
+     - `rs=0.45` (`896×512`): **`net p50 = 14.0 ms`**, `total = 36.0 ms` (`27.8 FPS`); `rs=1.00` (`1920×1152`, 345 frames): `net = 85.0 ms`, `total = 111.0 ms` (`9.0 FPS`).
+   - **Async `--opencl --async` (`rs=0.30`, 2,559 frames):**
+     - Copy-queue `bcs` cut `prep` from `65.0 ms` down to **`14.6 ms` (`4.5x` better)**.
+     - However, with Cyberpunk 2077 saturating 100% of the 8 Xe2 cores and 105 GB/s LPDDR5X on `rcs`, `ccs` time-slicing stretched the `8.0 ms` network to **`net p50 = 73.0 ms`** (`p95 = 77.0 ms`, `total = 92.0 ms`, `~10.9 NR/s`), so neural updates still lagged visibly on fast camera movement.
+   - **Practical verdict:** keep **`--async` as an opt-in mode** for games with spare GPU headroom / FPS cap (like DOA5 LR at 720p: `net = 9.0 ms`, `~50 NR/s`) or higher-core discrete Arc B-series cards; recommend **synchronous `--opencl`** as the primary fast path for 100%-GPU-bound AAA titles on iGPU.
+
 ---
 
-## 4. Usage & Combined Roadmap
+## 4. Usage
 
-Enable in `nr-run` or game launch options:
+Enable per game via `nr-run` (or persist via `nr-setup --backend opencl --async`):
 
 ```sh
-NR_GPU_TRANSPORT=1 NR_LAYER_GPU_ASYNC=1 XMX_QUEUE_FAMILY=compute nr-run ...
+nr-run --opencl --async <game>   # auto-sets XMX_QUEUE_FAMILY=compute
 ```
 
-Paired with the OpenCL Xe2 2D-Block-IO + DPAS backend (`notes/archive/topics/opencl-xe2-2d-block-dpas-20261213.md`), the two advances are strictly orthogonal:
-
-- **Decoupled Async NR** removes the present stall so game frame rate approaches native (`1.94–3.29x` higher FPS).
-- **OpenCL Xe2 (`libxmx_cl`)** accelerates the background neural network on `ccs` by **`1.60–1.90x`**, cutting the age of the cached NR delta in half (~62 Hz neural refresh at 1080p Preset B, ~120 Hz at 720p Preset B on Arc 140V).
+For 100%-GPU-bound AAA games on iGPU where synchronous zero-lag updates are preferred, use `nr-run --opencl <game>` alone.

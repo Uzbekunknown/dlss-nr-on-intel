@@ -234,6 +234,13 @@ A follow-up profiling and kernel-engineering pass on `src/engine/opencl/xe2_kern
   - **Async OpenCL Exact (`rs=0.3`):** **`avg_net = 9.14 ms`**.
   - **Sync (`rs=0.4`, same 100% load):** Vulkan `21.3 FPS` (`46.89 ms`) -> OpenCL Exact **`30.3 FPS` (`33.00 ms`, `+42%`)**.
 
+#### Live Cyberpunk 2077 Sync Sweep After Optimization (`1920x1080`, `VKD3D_CONFIG=nodxr`, `nr-run --opencl`, 16,219 frames, zero lag)
+
+- `rs=0.30` (`576x384`, 2,504 frames): **`net p50 = 8.0 ms`**, `prep = 18.4 ms`, `total = 28.0 ms` (**`35.7 FPS`**).
+- `rs=0.40` (`768x448`, 12,130 frames): **`net p50 = 12.0 ms`** (`p95 = 13.0 ms`), `prep = 20.1 ms`, `total = 33.0 ms` (**`30.3 FPS`** vs `16–17 ms` net pre-opt and `26 ms` Vulkan).
+- `rs=0.45` (`896x512`, 74 frames): **`net p50 = 14.0 ms`**, `total = 36.0 ms` (`27.8 FPS`).
+- `rs=1.00` (`1920x1152`, 345 frames): **`net p50 = 85.0 ms`**, `total = 111.0 ms` (`9.0 FPS`).
+
 ### 5.5 Remaining Future Work
 
 - **Windows support:** Implement Win32 NT handle import (`cl_khr_external_memory_win32` or Level Zero `zeMemAllocDevice` NT handles) matching `nr_gpu_bridge`'s existing Win32 external handles and verify on Intel's Windows OpenCL driver.
