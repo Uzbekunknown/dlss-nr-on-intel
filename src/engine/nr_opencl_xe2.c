@@ -1650,7 +1650,11 @@ static int rec_e4m3_gemm(int a, int b, int c, int skip, int cos_buf,
 		return rec_dispatch(K_SPLITK_REDUCE, 1, gws_r, 1, 1, lws_r, 1, 1, 8, args2);
 	}
 
-	if (M >= 64u && ((M + 63u) / 64u) * ((N + 31u) / 32u) >= 128u) {
+	unsigned tiles64 = ((M + 63u) / 64u) * ((N + 31u) / 32u);
+	/* For K>=4096 bottleneck shapes with 257..384 64x32 tiles (e.g. 640x1024x4096 at 1080p@1.0),
+	 * 64x32's 128-float accumulators under-occupy the GPU (~1.25 waves); 32x32 gives 2.5 waves
+	 * at 2.4x faster kernel time with exact bitwise parity. */
+	if (M >= 64u && tiles64 >= 128u && !(K >= 4096u && tiles64 > 256u && tiles64 <= 384u)) {
 		unsigned tn = (N + 31u) / 32u;
 		unsigned tm = (M + 63u) / 64u;
 		sg_n = (tn >= 4u) ? 4u : ((tn >= 2u) ? 2u : 1u);
