@@ -1592,6 +1592,26 @@ kernel void ffn_fused_branched(
 #endif
 
 #ifndef NR_GRF_256
+/* A subgroup supplies eight rows of 16 channels. DPAS reads keys as pairs of
+ * adjacent channels. Exchange two rows per shuffle, then let each even lane
+ * interleave its eight keys with the odd lane's keys in one vector store. */
+inline void store_keys(local uint keys[4][8][16], half8 key, int sub, int lane) {
+    uint4 packed = as_uint4(key), neighbor;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        neighbor[i] = sub_group_shuffle_xor(packed[i], 1u);
+    if ((lane & 1) == 0) {
+        half16 pair = (half16)(key, as_half8(neighbor));
+        vstore8(as_uint8(pair.s08192a3b4c5d6e7f), sub & 1, &keys[sub >> 1][lane >> 1][0]);
+    }
+}
+
+/* Values pair consecutive rows of the same channel. Each packed dword
+ * advances by one subgroup width, exactly the layout of a block write. */
+inline void store_values(local uint values[32][16], half8 value, int sub) {
+    intel_sub_group_block_write4(&values[sub * 4][0], as_uint4(value));
+}
+
 /* Fused Branched FFN + Mix GEMM + Residual for C=64 (16 SGs, 8 KB SLM) and C=128 (32 SGs, 16 KB SLM):
  * Keeps full X row in registers (4x fewer X reads), eliminates ffn16 DRAM + Skip re-read! */
 #define DEFINE_FFN_MIX_REG(NAME, C_DIM, G_GROUPS) \
@@ -1722,18 +1742,8 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
         half8 kv0v = publish_half8(convert_half8_rte(h0v * rv)); \
         half8 kv1v = publish_half8(convert_half8_rte(h1v * rv)); \
-        half k0o[8] = { kv0v.s0, kv0v.s1, kv0v.s2, kv0v.s3, kv0v.s4, kv0v.s5, kv0v.s6, kv0v.s7 }; \
-        half k1o[8] = { kv1v.s0, kv1v.s1, kv1v.s2, kv1v.s3, kv1v.s4, kv1v.s5, kv1v.s6, kv1v.s7 }; \
-        int pair_idx = lane >> 1; \
-        bool is_even = (lane & 1) == 0; \
-        for (int r = 0; r < 8; ++r) { \
-            half kv0_p = sub_group_shuffle_xor(k0o[r], 1u); \
-            half kv1_p = sub_group_shuffle_xor(k1o[r], 1u); \
-            if (is_even) { \
-                slm_K[0][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k0o[r], kv0_p); \
-                slm_K[1][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k1o[r], kv1_p); \
-            } \
-        } \
+        store_keys(slm_K[0], kv0v, sub, lane); \
+        store_keys(slm_K[1], kv1v, sub, lane); \
     } \
     float8 v0 = 0.0f, v1 = 0.0f; \
     intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(64, 0),  (uint *)&w01); \
@@ -1744,14 +1754,8 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
     v1 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.hi), v1); \
     half8 hv0 = convert_half8_rte(e4m3_8(v0)); \
     half8 hv1 = convert_half8_rte(e4m3_8(v1)); \
-    slm_V[0][sub * 4 + 0][lane] = pack2h(hv0.s0, hv0.s1); \
-    slm_V[0][sub * 4 + 1][lane] = pack2h(hv0.s2, hv0.s3); \
-    slm_V[0][sub * 4 + 2][lane] = pack2h(hv0.s4, hv0.s5); \
-    slm_V[0][sub * 4 + 3][lane] = pack2h(hv0.s6, hv0.s7); \
-    slm_V[1][sub * 4 + 0][lane] = pack2h(hv1.s0, hv1.s1); \
-    slm_V[1][sub * 4 + 1][lane] = pack2h(hv1.s2, hv1.s3); \
-    slm_V[1][sub * 4 + 2][lane] = pack2h(hv1.s4, hv1.s5); \
-    slm_V[1][sub * 4 + 3][lane] = pack2h(hv1.s6, hv1.s7); \
+    store_values(slm_V[0], hv0, sub); \
+    store_values(slm_V[1], hv1, sub); \
     barrier(CLK_LOCAL_MEM_FENCE); \
     half8 w_att[4]; \
     float8 row_sum = 0.0f; \
@@ -2694,18 +2698,8 @@ kernel void mega_upsample_ffn_window_c32(
         float8 rv = (float8)(rcp[0], rcp[1], rcp[2], rcp[3], rcp[4], rcp[5], rcp[6], rcp[7]); \
         half8 kv0v = publish_half8(convert_half8_rte(h0v * rv)); \
         half8 kv1v = publish_half8(convert_half8_rte(h1v * rv)); \
-        half k0o[8] = { kv0v.s0, kv0v.s1, kv0v.s2, kv0v.s3, kv0v.s4, kv0v.s5, kv0v.s6, kv0v.s7 }; \
-        half k1o[8] = { kv1v.s0, kv1v.s1, kv1v.s2, kv1v.s3, kv1v.s4, kv1v.s5, kv1v.s6, kv1v.s7 }; \
-        int pair_idx = lane >> 1; \
-        bool is_even = (lane & 1) == 0; \
-        for (int r = 0; r < 8; ++r) { \
-            half kv0_p = sub_group_shuffle_xor(k0o[r], 1u); \
-            half kv1_p = sub_group_shuffle_xor(k1o[r], 1u); \
-            if (is_even) { \
-                slm.kv.K[head][0][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k0o[r], kv0_p); \
-                slm.kv.K[head][1][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k1o[r], kv1_p); \
-            } \
-        } \
+        store_keys(slm.kv.K[head][0], kv0v, sub, lane); \
+        store_keys(slm.kv.K[head][1], kv1v, sub, lane); \
     } \
     \
     float8 v0 = 0.0f, v1 = 0.0f; \
@@ -2717,14 +2711,8 @@ kernel void mega_upsample_ffn_window_c32(
     } \
     half8 hv0 = convert_half8_rte(e4m3_8(v0)); \
     half8 hv1 = convert_half8_rte(e4m3_8(v1)); \
-    slm.kv.V[head][0][sub * 4 + 0][lane] = pack2h(hv0.s0, hv0.s1); \
-    slm.kv.V[head][0][sub * 4 + 1][lane] = pack2h(hv0.s2, hv0.s3); \
-    slm.kv.V[head][0][sub * 4 + 2][lane] = pack2h(hv0.s4, hv0.s5); \
-    slm.kv.V[head][0][sub * 4 + 3][lane] = pack2h(hv0.s6, hv0.s7); \
-    slm.kv.V[head][1][sub * 4 + 0][lane] = pack2h(hv1.s0, hv1.s1); \
-    slm.kv.V[head][1][sub * 4 + 1][lane] = pack2h(hv1.s2, hv1.s3); \
-    slm.kv.V[head][1][sub * 4 + 2][lane] = pack2h(hv1.s4, hv1.s5); \
-    slm.kv.V[head][1][sub * 4 + 3][lane] = pack2h(hv1.s6, hv1.s7); \
+    store_values(slm.kv.V[head][0], hv0, sub); \
+    store_values(slm.kv.V[head][1], hv1, sub); \
     barrier(CLK_LOCAL_MEM_FENCE); \
     \
     global float *BiasH = Bias + (size_t)head * 4096u; \
@@ -2918,29 +2906,10 @@ kernel void window_attention(
     intel_sub_group_2d_block_read_16b_8r16x2c(Vb, 64, 64, 64, (int2)(0, sub * 8), (ushort *)&vu);
     intel_sub_group_2d_block_read_16b_8r16x2c(Qb, 64, 64, 64, (int2)(0, sub * 8), (ushort *)&qu);
 
-    half8 kh0 = as_half8(ku.lo), kh1 = as_half8(ku.hi);
-    half k0a[8] = { kh0.s0, kh0.s1, kh0.s2, kh0.s3, kh0.s4, kh0.s5, kh0.s6, kh0.s7 };
-    half k1a[8] = { kh1.s0, kh1.s1, kh1.s2, kh1.s3, kh1.s4, kh1.s5, kh1.s6, kh1.s7 };
-    int pair_idx = lane >> 1;
-    bool is_even = (lane & 1) == 0;
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        half p0 = sub_group_shuffle_xor(k0a[r], 1u);
-        half p1 = sub_group_shuffle_xor(k1a[r], 1u);
-        if (is_even) {
-            slm_K[0][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k0a[r], p0);
-            slm_K[1][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k1a[r], p1);
-        }
-    }
-    half8 vh0 = as_half8(vu.lo), vh1 = as_half8(vu.hi);
-    slm_V[0][sub * 4 + 0][lane] = pack2h(vh0.s0, vh0.s1);
-    slm_V[0][sub * 4 + 1][lane] = pack2h(vh0.s2, vh0.s3);
-    slm_V[0][sub * 4 + 2][lane] = pack2h(vh0.s4, vh0.s5);
-    slm_V[0][sub * 4 + 3][lane] = pack2h(vh0.s6, vh0.s7);
-    slm_V[1][sub * 4 + 0][lane] = pack2h(vh1.s0, vh1.s1);
-    slm_V[1][sub * 4 + 1][lane] = pack2h(vh1.s2, vh1.s3);
-    slm_V[1][sub * 4 + 2][lane] = pack2h(vh1.s4, vh1.s5);
-    slm_V[1][sub * 4 + 3][lane] = pack2h(vh1.s6, vh1.s7);
+    store_keys(slm_K[0], as_half8(ku.lo), sub, lane);
+    store_keys(slm_K[1], as_half8(ku.hi), sub, lane);
+    store_values(slm_V[0], as_half8(vu.lo), sub);
+    store_values(slm_V[1], as_half8(vu.hi), sub);
     short8 q_a0 = as_short8(qu.lo), q_a1 = as_short8(qu.hi);
 
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -3019,8 +2988,6 @@ kernel void global_attention(
     int blocks = (rows + 63) / 64;
     float total_r[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     float8 ctx0 = 0.0f, ctx1 = 0.0f;
-    int pair_idx = lane >> 1;
-    bool is_even = (lane & 1) == 0;
 
     for (int blk = 0; blk < blocks; ++blk) {
         int first = blk * 64;
@@ -3031,27 +2998,10 @@ kernel void global_attention(
             intel_sub_group_2d_block_read_16b_8r16x2c(Kh, 64, rows, 64, (int2)(0, k_row0), (ushort *)&ku);
             intel_sub_group_2d_block_read_16b_8r16x2c(Vh, 64, rows, 64, (int2)(0, k_row0), (ushort *)&vu);
         }
-        half8 kh0 = as_half8(ku.lo), kh1 = as_half8(ku.hi);
-        half k0a[8] = { kh0.s0, kh0.s1, kh0.s2, kh0.s3, kh0.s4, kh0.s5, kh0.s6, kh0.s7 };
-        half k1a[8] = { kh1.s0, kh1.s1, kh1.s2, kh1.s3, kh1.s4, kh1.s5, kh1.s6, kh1.s7 };
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            half p0 = sub_group_shuffle_xor(k0a[r], 1u);
-            half p1 = sub_group_shuffle_xor(k1a[r], 1u);
-            if (is_even) {
-                slm_K[0][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k0a[r], p0);
-                slm_K[1][sub >> 1][pair_idx][(sub & 1) * 8 + r] = pack2h(k1a[r], p1);
-            }
-        }
-        half8 vh0 = as_half8(vu.lo), vh1 = as_half8(vu.hi);
-        slm_V[0][sub * 4 + 0][lane] = pack2h(vh0.s0, vh0.s1);
-        slm_V[0][sub * 4 + 1][lane] = pack2h(vh0.s2, vh0.s3);
-        slm_V[0][sub * 4 + 2][lane] = pack2h(vh0.s4, vh0.s5);
-        slm_V[0][sub * 4 + 3][lane] = pack2h(vh0.s6, vh0.s7);
-        slm_V[1][sub * 4 + 0][lane] = pack2h(vh1.s0, vh1.s1);
-        slm_V[1][sub * 4 + 1][lane] = pack2h(vh1.s2, vh1.s3);
-        slm_V[1][sub * 4 + 2][lane] = pack2h(vh1.s4, vh1.s5);
-        slm_V[1][sub * 4 + 3][lane] = pack2h(vh1.s6, vh1.s7);
+        store_keys(slm_K[0], as_half8(ku.lo), sub, lane);
+        store_keys(slm_K[1], as_half8(ku.hi), sub, lane);
+        store_values(slm_V[0], as_half8(vu.lo), sub);
+        store_values(slm_V[1], as_half8(vu.hi), sub);
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!busy) continue;
 
