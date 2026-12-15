@@ -295,6 +295,7 @@ static int kernel_uses_256_grf(int kid)
 	case K_GEMM_E4M3_64X32:
 	case K_GEMM_E4M3_REV:
 	case K_QKV_VIT_E4M3_64X32:
+	case K_QKV_WIN_FP16:
 	case K_QKV_WIN_E4M3:
 	case K_FFN_C32:
 	case K_FFN_MERGE:
@@ -1810,10 +1811,9 @@ int nr_cl_rec_gemm_qkv_window(int img, int w, int q, int k, int v, int scale, in
 		gm = (M + 32u * sg_m - 1u) / (32u * sg_m);
 		kid = K_QKV_WIN_E4M3;
 	} else {
-		sg_n = (N >= 64u) ? 2u : 1u;
-		sg_m = (M >= 512u) ? 8u : 4u;
+		choose_gemm_wg(M, N, &sg_m, &sg_n);
 		gn = (N + 32u * sg_n - 1u) / (32u * sg_n);
-		gm = (M + 16u * sg_m - 1u) / (16u * sg_m);
+		gm = (M + 32u * sg_m - 1u) / (32u * sg_m);
 		kid = K_QKV_WIN_FP16;
 	}
 	struct cl_arg args[] = {
