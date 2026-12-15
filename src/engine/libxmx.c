@@ -2605,7 +2605,7 @@ static int record_gemm(int a, int b, int c, unsigned M, unsigned N, unsigned K,
 		     "not transposed", 0);
 	int deep = small && N <= 1024 && K % 64 == 0;
 	int wide = staged && !small && g.staged_wide && g.rpaths[14]
-		   && M >= 128u && N % 64u == 0u && K >= 256u
+		   && M >= 128u && N % 64u == 0u && K >= 256u && K % 64u == 0u
 		   && (((M + 127u) / 128u) * (N / 64u)) >= 48u
 		   && !(bt & 0x800000u) && (!(bt & 0x100000u) || N % 192u == 0u);
 	if (wide && !g.rstaged_wide && build_pipeline(g.rpaths[14], g.rpl, &g.rstaged_wide))
