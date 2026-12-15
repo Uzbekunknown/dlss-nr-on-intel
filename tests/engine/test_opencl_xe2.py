@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""OpenCL Xe2 backend verification (`XMX_OPENCL=1`).
+"""OpenCL Xe2 backend verification on Windows and Linux.
 
 Exercises the opt-in Intel Xe2 OpenCL 3.0 backend (`nr_opencl_xe2.{h,c}` +
 `opencl/xe2_kernels.cl`) integrated into `libxmx`:
-  - skips cleanly (exit 77) on non-Linux systems or GPUs without `libOpenCL.so.1`
-    and `cl_intel_subgroup_2d_block_io` + `cl_intel_subgroup_matrix_multiply_accumulate`
-    + `cl_khr_external_memory`;
+  - skips cleanly (exit 77) when the OpenCL runtime or required Intel extensions are absent;
+  - checks kernel creation and a complete inference in both exact and fast modes;
   - verifies exact bit-for-bit head parity (`max_err == 0.0`) between default Vulkan
     and `XMX_OPENCL=1` on Preset B (`320x320` and `512x288`) via `work/test_net_c`;
-  - verifies end-to-end zero-copy Vulkan DMA-BUF <-> OpenCL execution inside live
+  - on Linux, verifies end-to-end zero-copy Vulkan DMA-BUF <-> OpenCL execution inside live
     `work/nr_daemon` + `work/libnr_layer.so` under `NR_LAYER_GPU_ASYNC=1` +
     `XMX_OPENCL=1` + `XMX_QUEUE_FAMILY=compute` with Khronos Validation + Sync
     Validation enabled when installed.
@@ -93,7 +92,7 @@ def has_xe2_opencl():
     return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS"
 
 
-def run_net_c(height, width, seed, opencl, no_extmem=False):
+def run_net_c(height, width, seed, opencl: str | None, no_extmem=False):
     sys.path.insert(0, str(ROOT / "src" / "ref"))
     import nr_frame  # noqa: E402
     rng = np.random.default_rng(seed)
@@ -105,7 +104,7 @@ def run_net_c(height, width, seed, opencl, no_extmem=False):
         features.tofile(in_path)
         env = dict(os.environ)
         if opencl:
-            env["XMX_OPENCL"] = "1"
+            env["XMX_OPENCL"] = opencl
         else:
             env.pop("XMX_OPENCL", None)
         if no_extmem:
@@ -153,9 +152,9 @@ def main():
     print("test_opencl_xe2: OpenCL Xe2 backend bit-exactness & live daemon checks")
     vk_ref = {}
     for h, w in ((320, 320), (288, 512)):
-        vk_arr, _ = run_net_c(h, w, 101, opencl=False)
+        vk_arr, _ = run_net_c(h, w, 101, opencl=None)
         vk_ref[(h, w)] = vk_arr
-        cl_arr, cl_err = run_net_c(h, w, 101, opencl=True)
+        cl_arr, cl_err = run_net_c(h, w, 101, opencl="1")
         active = "OpenCL Xe2 backend active" in cl_err
         check(f"Preset B {w}x{h} activates OpenCL Xe2", active)
         diff = np.abs(vk_arr - cl_arr)
@@ -165,8 +164,16 @@ def main():
               vk_arr.shape == cl_arr.shape and max_err == 0.0,
               f"max_err={max_err:.6f} exact={exact:.3f}%")
 
+    # Fast mode builds a separate pair of programs. Each must supply all kernels
+    # selected for its register mode, even when an individual frame uses only some.
+    fast, log = run_net_c(320, 320, 101, opencl="fast")
+    check("Preset B fast mode loads both OpenCL programs",
+          "OpenCL Xe2 backend active" in log and "fast/no-e4m3" in log)
+    check("Preset B fast mode returns a complete finite head",
+          fast.shape == vk_ref[(320, 320)].shape and np.isfinite(fast).all() and np.any(fast))
+
     # Verify Tier 2 shadow-sync fallback (used on drivers without external memory import)
-    sh_arr, sh_err = run_net_c(288, 512, 101, opencl=True, no_extmem=True)
+    sh_arr, sh_err = run_net_c(288, 512, 101, opencl="1", no_extmem=True)
     check("Preset B 512x288 activates OpenCL Xe2 (host-shadow fallback)",
           "OpenCL Xe2 backend active" in sh_err and "interop=host-shadow" in sh_err)
     sh_diff = np.abs(vk_ref[(288, 512)] - sh_arr)

@@ -284,7 +284,8 @@ static inline struct cl_arg A_I32(int32_t v) { struct cl_arg a = {0, -1, 4, {0}}
 static inline struct cl_arg A_U32(uint32_t v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.u32 = v; return a; }
 static inline struct cl_arg A_F32(float v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.f32 = v; return a; }
 
-/* Measured per-kernel GRF preference on Intel Xe2: kernels that fit cleanly in 128-GRF
+/* Keep this list aligned with NR_GRF_256 in opencl/xe2_kernels.cl.
+ * Measured per-kernel GRF preference on Intel Xe2: kernels that fit cleanly in 128-GRF
  * with higher thread occupancy use prog_auto; wide-tile GEMM/FFN kernels use 256-GRF. */
 static int kernel_uses_256_grf(int kid)
 {
@@ -594,8 +595,8 @@ int nr_cl_init(void)
 		return 0;
 	}
 
-	const char *opts_256 = cl.no_e4m3 ? "-cl-intel-256-GRF-per-thread -DNO_E4M3=1"
-					  : "-cl-intel-256-GRF-per-thread";
+	const char *opts_256 = cl.no_e4m3 ? "-cl-intel-256-GRF-per-thread -DNR_GRF_256=1 -DNO_E4M3=1"
+					  : "-cl-intel-256-GRF-per-thread -DNR_GRF_256=1";
 	const char *opts_auto = cl.no_e4m3 ? "-cl-intel-enable-auto-large-GRF-mode -DNO_E4M3=1"
 					   : "-cl-intel-enable-auto-large-GRF-mode";
 	int hit_256 = 0, hit_auto = 0;

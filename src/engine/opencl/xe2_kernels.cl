@@ -4,10 +4,10 @@
  * Uses cl_intel_subgroup_2d_block_io + cl_intel_subgroup_matrix_multiply_accumulate (DPAS)
  * with Subgroup-16 native register-chaining (DPAS output float8 == DPAS input-A short8).
  *
- * Compiled into two programs:
- *   - 256-GRF (-cl-intel-256-GRF-per-thread): GEMMs, 32x32-tile QKV, Fused FFNs
- *   - 128-GRF (default auto): Specialized window_block_c32 (reg/pool/head), window_attention,
- *                             global_attention, vectorized unary fast paths
+ * Each program compiles only the entry points selected for its register mode.
+ * Keep the groups in sync with kernel_uses_256_grf() in nr_opencl_xe2.c.
+ * NR_GRF_256 selects the wide-tile GEMM, QKV and FFN kernels. The remaining
+ * kernels use automatic GRF selection.
  * Optional -DNO_E4M3=1 disables runtime E4M3 activation quantization (keeps clamp +-448).
  */
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -314,6 +314,7 @@ inline void store_tile_rev_res(
  * 3. FP16 GEMMs (256-GRF): plain/batched, residual, window-reverse residual
  * ============================================================================ */
 
+#ifdef NR_GRF_256
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_fp16(
     global half *A,
@@ -482,6 +483,7 @@ kernel void gemm_fp16(
     }
 }
 
+#else
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_residual_fp16(
     global half *A, global half *B, global uchar *C_raw, global uchar *Skip_raw, global float *Cos,
@@ -596,10 +598,13 @@ kernel void gemm_residual_rev_fp16(
     store_tile_rev_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
 }
 
+#endif
+
 /* ============================================================================
  * 4. Pre-VNNI E4M3 Weight GEMMs (256-GRF): plain/res/Split-K AND window-reverse
  * ============================================================================ */
 
+#ifdef NR_GRF_256
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_e4m3(
     global half *A, global ushort *B_vnni, global uchar *C_raw, global uchar *Skip_raw, global float *Cos,
@@ -838,6 +843,7 @@ kernel void gemm_e4m3_rev(
     store_tile_rev_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
 }
 
+#else
 /* Vectorized float4 Split-K reduction + residual + epilogue! */
 kernel void splitk_reduce(
     global float4 *Partials,
@@ -863,6 +869,8 @@ kernel void splitk_reduce(
     if (narrow) ((global half4 *)C_raw)[idx] = convert_half4_rte(sum);
     else        ((global float4 *)C_raw)[idx] = sum;
 }
+
+#endif
 
 /* ============================================================================
  * 5. HIGH-REUSE 32x32-TILE FUSED QKV PROJECTION (4x weight reuse vs 8x32!)
@@ -930,6 +938,7 @@ inline void qkv_epilogue_strip(
     }
 }
 
+#ifndef NR_GRF_256
 /* 5a. Bottleneck ViT QKV (E4M3 weights, 32x32 per SG16 -> 4x weight reuse!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_vit_e4m3(
@@ -991,6 +1000,7 @@ kernel void gemm_qkv_vit_e4m3(
     qkv_epilogue_strip(acc30, acc31, row0 + 24, col0, M, channels, heads, tokens, Q, K_out, V, Scale, 1);
 }
 
+#else
 /* 5a2. 64x32 Register-Blocked Bottleneck ViT QKV (256-GRF, 16 DPAS per B load/unpack!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_vit_e4m3_64x32(
@@ -1077,6 +1087,9 @@ kernel void gemm_qkv_vit_e4m3_64x32(
     qkv_epilogue_strip(acc70, acc71, row0 + 56, col0, M, channels, heads, tokens, Q, K_out, V, Scale, 1);
 }
 
+#endif
+
+#ifndef NR_GRF_256
 /* 5b. Window-Gathered FP16 QKV (C=64, 128, 256; 16x32 per SG16, WG=(8x2) -> zero spills, 3x faster!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_win_fp16(
@@ -1135,6 +1148,7 @@ kernel void gemm_qkv_win_fp16(
     qkv_epilogue_strip(acc10, acc11, row0 + 8, col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
 }
 
+#else
 /* 5c. Window-Gathered E4M3 QKV (C=512 Split blocks; 32x32 per SG16, hardware 2D-block zero-pad!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_win_e4m3(
@@ -1310,6 +1324,9 @@ kernel void ffn_fused_c32(
     #undef STF32
 }
 
+#endif
+
+#ifndef NR_GRF_256
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void ffn_fused_stem(
     global half *Feat, global half *Adapter, global half *W1, global half *W2,
@@ -1385,6 +1402,7 @@ kernel void ffn_fused_stem(
     }
 }
 
+#else
 /* Block 70 Fused Merge+FFN: ZERO divisions in loops! Uses 2D-Block read for 8 contiguous Above pixels! */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void ffn_fused_merge(
@@ -1571,6 +1589,9 @@ kernel void ffn_fused_branched(
     #undef STBH
 }
 
+#endif
+
+#ifndef NR_GRF_256
 /* Fused Branched FFN + Mix GEMM + Residual for C=64 (16 SGs, 8 KB SLM) and C=128 (32 SGs, 16 KB SLM):
  * Keeps full X row in registers (4x fewer X reads), eliminates ffn16 DRAM + Skip re-read! */
 #define DEFINE_FFN_MIX_REG(NAME, C_DIM, G_GROUPS) \
@@ -3340,3 +3361,4 @@ kernel void unary_op(
     else if (kind == 2u) u_store(c, idx, half_round(val), flags);
     else                 u_store(c, idx, val, flags);
 }
+#endif /* !NR_GRF_256 */
