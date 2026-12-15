@@ -2209,14 +2209,11 @@ kernel void mega_merge_window_head(
             intel_sub_group_2d_block_read_16b_8r16x2c(
                 Skip0 + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u, 64, 8, 64, (int2)(0, 0), (ushort *)&sk);
             global half *ap = Above + ((size_t)(wy >> 1) * (size_t)above_w + (size_t)(wx0 >> 1)) * 32u;
-            float a00 = (float)ap[0 * 32 + lane], a01 = (float)ap[0 * 32 + 16 + lane];
-            float a10 = (float)ap[1 * 32 + lane], a11 = (float)ap[1 * 32 + 16 + lane];
-            float a20 = (float)ap[2 * 32 + lane], a21 = (float)ap[2 * 32 + 16 + lane];
-            float a30 = (float)ap[3 * 32 + lane], a31 = (float)ap[3 * 32 + 16 + lane];
+            float8 av = convert_float8(as_half8(intel_sub_group_block_read_us8((const global ushort *)ap)));
             m0 = fma(convert_float8(as_half8(sk.lo)), cos0,
-                     (float8)(a00, a00, a10, a10, a20, a20, a30, a30) * sin0);
+                     (float8)(av.s0, av.s0, av.s2, av.s2, av.s4, av.s4, av.s6, av.s6) * sin0);
             m1 = fma(convert_float8(as_half8(sk.hi)), cos1,
-                     (float8)(a01, a01, a11, a11, a21, a21, a31, a31) * sin1);
+                     (float8)(av.s1, av.s1, av.s3, av.s3, av.s5, av.s5, av.s7, av.s7) * sin1);
         } else {
             float s0v[8], s1v[8], a0v[8], a1v[8];
             global half *srp = Skip0 + (size_t)wy * (size_t)W * 32u;
@@ -2541,13 +2538,10 @@ kernel void mega_upsample_ffn_window_c32(
                 sk0 = as_float8(s0); sk1 = as_float8(s1);
             }
             global float *ap = Above + ((size_t)(wy >> 1) * (size_t)above_w + (size_t)(wx0 >> 1)) * 32u;
-            float a00 = ap[0 * 32 + lane], a01 = ap[0 * 32 + 16 + lane];
-            float a10 = ap[1 * 32 + lane], a11 = ap[1 * 32 + 16 + lane];
-            float a20 = ap[2 * 32 + lane], a21 = ap[2 * 32 + 16 + lane];
-            float a30 = ap[3 * 32 + lane], a31 = ap[3 * 32 + 16 + lane];
+            float8 av = as_float8(intel_sub_group_block_read8((const global uint *)ap));
             float8 sc0 = sk0 * f0, sc1 = sk1 * f1;
-            m0 = (float8)(a00, a00, a10, a10, a20, a20, a30, a30) + sc0;
-            m1 = (float8)(a01, a01, a11, a11, a21, a21, a31, a31) + sc1;
+            m0 = (float8)(av.s0, av.s0, av.s2, av.s2, av.s4, av.s4, av.s6, av.s6) + sc0;
+            m1 = (float8)(av.s1, av.s1, av.s3, av.s3, av.s5, av.s5, av.s7, av.s7) + sc1;
         } else {
             float s0v[8], s1v[8], a0v[8], a1v[8];
             global float *arp = Above + (size_t)(wy >> 1) * (size_t)above_w * 32u;
