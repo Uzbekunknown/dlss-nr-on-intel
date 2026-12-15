@@ -154,15 +154,6 @@ uint shuffle_pair_u32(float16_t a, float16_t b, uint mask, bool take_hi) {
     return take_hi ? ((peer >> 16u) | (own & 0xffff0000u)) : ((own & 0xffffu) | (peer << 16u));
 }
 
-vec2 unpack_f16x2(uint w) {
-#if BITS16
-    return vec2(float(uint16BitsToFloat16(uint16_t(w & 0xffffu))),
-                float(uint16BitsToFloat16(uint16_t(w >> 16u))));
-#else
-    return unpackHalf2x16(w);
-#endif
-}
-
 float16_t weight_scalar(float logit) {
     precise float scaled = half_round(logit) * 0.044921875;
     scaled += 1.30078125;
@@ -443,84 +434,20 @@ void main() {
             for (uint k = 0u; k < 4u; k++)
                 for (uint e = 0u; e < 4u; e++)
                     w[k][e] = weight_scalar(acc[k][e]);
-            if (SLM_MODE != 0u) barrier();       // K in [0..1024) finished across all subgroups
-            bool odd = (local & 1u) != 0u;
-            uint col_pair = (local & 14u) >> 1u;
-            if (SLM_MODE != 2u) {
-                uint p_base = (SLM_MODE == 0u) ? 2048u : 0u;
-                for (uint k = 0u; k < 4u; k++) {
-                    for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
-                        uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
-                        u32[p_base + row_g * 32u + k * 8u + col_pair] = shuffle_pair_u32(w[k][e0], w[k][e0 + 1u], 1u, odd);
-                    }
-                }
-                barrier();
-                if (SLM_MODE == 0u) {
-                    if (!FUSED_BY_COLUMN) {
-                        if (gl_LocalInvocationIndex < 128u)
-                            u4[(OUT_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.projection).v[gl_LocalInvocationIndex];
-                    } else if (gl_LocalInvocationIndex < 64u) {
-                        uint l = gl_LocalInvocationIndex;
-                        uint k = (l % 16u) * 2u, n0 = (l / 16u) * 8u;
-                        uvec4 upper = Uvec4Buf(pc.projection).v[(k * 32u + n0) >> 3];
-                        uvec4 lower = Uvec4Buf(pc.projection).v[((k + 1u) * 32u + n0) >> 3];
-                        for (uint e = 0u; e < 8u; e++) {
-                            uint shift = 16u * (e & 1u);
-                            u32[(OUT_BASE_HALVES + (n0 + e) * 32u + k) >> 1] =
-                                ((upper[e >> 1] >> shift) & 0xffffu) | (((lower[e >> 1] >> shift) & 0xffffu) << 16);
-                        }
-                    }
-                    if ((operation_flags() & 0x1000000u) != 0u && gl_LocalInvocationIndex < 64u)
-                        u4[(HEAD_BASE_U32 >> 2) + gl_LocalInvocationIndex] = Uvec4Buf(pc.pooled).v[gl_LocalInvocationIndex];
-                }
-                if (sub < 2u) {
-                    uint r = sub * 32u + local;
-                    precise float total = 0.0;
-                    for (uint q = 0u; q < 32u; q++) {
-                        vec2 two = unpack_f16x2(u32[p_base + r * 32u + q]);
-                        total += two.x;
-                        total += two.y;
-                    }
-                    f32[(SLM_MODE == 0u) ? r : (r * 32u)] = half_round(1.0 / half_round(total));
-                }
-                barrier();
-            } else {
-                precise float total = 0.0;
-                uint r = sub * 32u + local;
-                for (uint hp = 0u; hp < 2u; hp++) {
-                    for (uint kk = 0u; kk < 2u; kk++) {
-                        uint k = hp * 2u + kk;
-                        for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
-                            uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
-                            u32[row_g * 16u + kk * 8u + col_pair] = shuffle_pair_u32(w[k][e0], w[k][e0 + 1u], 1u, odd);
-                        }
-                    }
-                    barrier();
-                    if (sub < 2u) {
-                        for (uint q = 0u; q < 16u; q++) {
-                            vec2 two = unpack_f16x2(u32[r * 16u + q]);
-                            total += two.x;
-                            total += two.y;
-                        }
-                    }
-                    if (hp == 0u) barrier();
-                    else {
-                        if (sub < 2u) f32[r * 16u] = half_round(1.0 / half_round(total));
-                        barrier();
-                    }
-                }
-            }
-            uint inv_stride = (SLM_MODE == 0u) ? 1u : ((SLM_MODE == 1u) ? 32u : 16u);
             for (uint e = 0u; e < 4u; e++) {
-                float inv_s = f32[(row + (local >> 4u) + 2u * e) * inv_stride];
+                float s = (float(w[0][e]) + float(w[1][e])) + (float(w[2][e]) + float(w[3][e]));
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                s += subgroupShuffleXor(s, 8u);
+                float inv_s = half_round(1.0 / half_round(s));
                 for (uint k = 0u; k < 4u; k++) {
                     precise float scaled = float(w[k][e]) * inv_s;
                     p_mat[k][e] = float16_t(e4m3(half_round(scaled)));
                 }
             }
-            barrier();                           // every subgroup finished reading K and inv_s before out_proj overwrites them
+            barrier();                           // every subgroup finished reading K before out_proj overwrites [0..1024)
             load_out_head_weights();
-            barrier();
         } else {
             uint kept[8];
             for (uint half_keys = 0u; half_keys < 2u; half_keys++) {
@@ -596,6 +523,7 @@ void main() {
         for (uint j = 0u; j < 2u; j++)
             for (uint e = 0u; e < 4u; e++)
                 attended[j][e] = float16_t(e4m3(context[j][e]));
+        barrier();                               // out_proj / head weights ready in SLM
     } else {
         subgroupMemoryBarrierShared();
         subgroupBarrier();

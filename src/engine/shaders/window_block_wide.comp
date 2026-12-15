@@ -122,15 +122,6 @@ uint shuffle_pair_u32(float16_t a, float16_t b, uint mask, bool take_hi) {
     return take_hi ? ((peer >> 16u) | (own & 0xffff0000u)) : ((own & 0xffffu) | (peer << 16u));
 }
 
-vec2 unpack_f16x2(uint w) {
-#if BITS16
-    return vec2(float(uint16BitsToFloat16(uint16_t(w & 0xffffu))),
-                float(uint16BitsToFloat16(uint16_t(w >> 16u))));
-#else
-    return unpackHalf2x16(w);
-#endif
-}
-
 float16_t weight_scalar(float logit) {
     precise float scaled = half_round(logit) * 0.044921875;
     scaled += 1.30078125;
@@ -306,35 +297,13 @@ void main() {
             for (uint k = 0u; k < 4u; k++)
                 for (uint e = 0u; e < 4u; e++)
                     w[k][e] = weight_scalar(acc[k][e]);
-            barrier();
-
-            precise float total = 0.0;
-            uint r = sub * 32u + local;
-            for (uint hp = 0u; hp < 2u; hp++) {
-                for (uint kk = 0u; kk < 2u; kk++) {
-                    uint k = hp * 2u + kk;
-                    for (uint e0 = 0u; e0 < 4u; e0 += 2u) {
-                        uint row_g = row + (local >> 4u) + 2u * (e0 + uint(odd));
-                        u32[row_g * 16u + kk * 8u + col_pair] = shuffle_pair_u32(
-                            w[k][e0], w[k][e0 + 1u], 1u, odd);
-                    }
-                }
-                barrier();
-                if (sub < 2u) {
-                    for (uint q = 0u; q < 16u; q++) {
-                        vec2 two = unpack_f16x2(u32[r * 16u + q]);
-                        total += two.x;
-                        total += two.y;
-                    }
-                }
-                if (hp == 0u) barrier();
-                else {
-                    if (sub < 2u) f32[r * 16u] = half_round(1.0 / half_round(total));
-                    barrier();
-                }
-            }
             for (uint e = 0u; e < 4u; e++) {
-                float inv_s = f32[(row + (local >> 4u) + 2u * e) * 16u];
+                float s = (float(w[0][e]) + float(w[1][e])) + (float(w[2][e]) + float(w[3][e]));
+                s += subgroupShuffleXor(s, 1u);
+                s += subgroupShuffleXor(s, 2u);
+                s += subgroupShuffleXor(s, 4u);
+                s += subgroupShuffleXor(s, 8u);
+                float inv_s = half_round(1.0 / half_round(s));
                 for (uint k = 0u; k < 4u; k++) {
                     precise float scaled = float(w[k][e]) * inv_s;
                     p_mat[k][e] = float16_t(e4m3(half_round(scaled)));
