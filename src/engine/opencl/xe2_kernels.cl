@@ -181,9 +181,9 @@ inline int8 unpack_e4m3_vnni8(ushort8 raw) {
 }
 
 /* Keep the square-sum pair in float to preserve the reference double rounding,
- * then run the binary16 reduction tree directly in native half registers.
- * Note: shuf_xor_h uses ushort shuffle to avoid an IGC half-butterfly miscompile. */
-inline half cosine_norm_sg16_h(half a0, half a1) {
+ * then butterfly transpose-reduce all 8 rows across lanes 0..7 in exact
+ * (xor 4 -> xor 2 -> xor 1) IEEE-754 order: 7 native scalar shuffles vs 32. */
+inline half cosine_partial_h(half a0, half a1) {
     half a0_o = shuf_xor_h(a0, 8u);
     half a1_o = shuf_xor_h(a1, 8u);
     float f0_o = convert_float(a0_o), f1_o = convert_float(a1_o);
@@ -191,19 +191,37 @@ inline half cosine_norm_sg16_h(half a0, half a1) {
     half p1 = a1 * a1;
     half first  = convert_half_rte(f0_o * f0_o + convert_float(p0));
     half second = convert_half_rte(f1_o * f1_o + convert_float(p1));
-    half partial = first + second;
-    half two  = partial + shuf_xor_h(partial, 4u);
-    half one0 = two + shuf_xor_h(two, 2u);
-    half s0 = sub_group_broadcast(one0, 0);
-    half s1 = sub_group_broadcast(one0, 1);
-    return max(s0 + s1, COSINE_NORM_FLOOR_H);
+    return first + second;
 }
 
-inline half8 rsqrt_uniform8_h(half n0, half n1, half n2, half n3, half n4, half n5, half n6, half n7) {
-    uint l3 = get_sub_group_local_id() & 7u;
-    half nl = (l3 < 4u)
-        ? ((l3 < 2u) ? ((l3 == 0u) ? n0 : n1) : ((l3 == 2u) ? n2 : n3))
-        : ((l3 < 6u) ? ((l3 == 4u) ? n4 : n5) : ((l3 == 6u) ? n6 : n7));
+inline half reduce8_h_to_lane(half p0, half p1, half p2, half p3,
+                              half p4, half p5, half p6, half p7) {
+    uint lane = get_sub_group_local_id();
+    bool b4 = (lane & 4u) != 0u;
+    half k0 = b4 ? p4 : p0, s0 = b4 ? p0 : p4;
+    half k1 = b4 ? p5 : p1, s1 = b4 ? p1 : p5;
+    half k2 = b4 ? p6 : p2, s2 = b4 ? p2 : p6;
+    half k3 = b4 ? p7 : p3, s3 = b4 ? p3 : p7;
+    half t0 = k0 + shuf_xor_h(s0, 4u);
+    half t1 = k1 + shuf_xor_h(s1, 4u);
+    half t2 = k2 + shuf_xor_h(s2, 4u);
+    half t3 = k3 + shuf_xor_h(s3, 4u);
+    bool b2 = (lane & 2u) != 0u;
+    half m0 = b2 ? t2 : t0, n0 = b2 ? t0 : t2;
+    half m1 = b2 ? t3 : t1, n1 = b2 ? t1 : t3;
+    half o0 = m0 + shuf_xor_h(n0, 2u);
+    half o1 = m1 + shuf_xor_h(n1, 2u);
+    bool b1 = (lane & 1u) != 0u;
+    half q0 = b1 ? o1 : o0, r0 = b1 ? o0 : o1;
+    return max(q0 + shuf_xor_h(r0, 1u), COSINE_NORM_FLOOR_H);
+}
+
+inline half8 cosine_rcp_8_h(half8 h0v, half8 h1v) {
+    half nl = reduce8_h_to_lane(
+        cosine_partial_h(h0v.s0, h1v.s0), cosine_partial_h(h0v.s1, h1v.s1),
+        cosine_partial_h(h0v.s2, h1v.s2), cosine_partial_h(h0v.s3, h1v.s3),
+        cosine_partial_h(h0v.s4, h1v.s4), cosine_partial_h(h0v.s5, h1v.s5),
+        cosine_partial_h(h0v.s6, h1v.s6), cosine_partial_h(h0v.s7, h1v.s7));
     half rl = convert_half_rte(rsqrt(convert_float(nl)));
     return (half8)(
         sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
@@ -212,21 +230,27 @@ inline half8 rsqrt_uniform8_h(half n0, half n1, half n2, half n3, half n4, half 
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
 }
 
-inline half8 cosine_rcp_8_h(half8 h0v, half8 h1v) {
-    return rsqrt_uniform8_h(
-        cosine_norm_sg16_h(h0v.s0, h1v.s0), cosine_norm_sg16_h(h0v.s1, h1v.s1),
-        cosine_norm_sg16_h(h0v.s2, h1v.s2), cosine_norm_sg16_h(h0v.s3, h1v.s3),
-        cosine_norm_sg16_h(h0v.s4, h1v.s4), cosine_norm_sg16_h(h0v.s5, h1v.s5),
-        cosine_norm_sg16_h(h0v.s6, h1v.s6), cosine_norm_sg16_h(h0v.s7, h1v.s7));
-}
-
-inline half8 inv_half_round8_uniform(float8 rs) {
+inline half8 inv_half_reduce_sum8(float8 v) {
     uint lane = get_sub_group_local_id();
-    uint l3 = lane & 7u;
-    float v = (l3 < 4u)
-        ? ((l3 < 2u) ? ((l3 == 0u) ? rs.s0 : rs.s1) : ((l3 == 2u) ? rs.s2 : rs.s3))
-        : ((l3 < 6u) ? ((l3 == 4u) ? rs.s4 : rs.s5) : ((l3 == 6u) ? rs.s6 : rs.s7));
-    half h = sub_group_shuffle(convert_half_rte(v), lane);
+    bool b4 = (lane & 4u) != 0u;
+    float k0 = b4 ? v.s4 : v.s0, s0 = b4 ? v.s0 : v.s4;
+    float k1 = b4 ? v.s5 : v.s1, s1 = b4 ? v.s1 : v.s5;
+    float k2 = b4 ? v.s6 : v.s2, s2 = b4 ? v.s2 : v.s6;
+    float k3 = b4 ? v.s7 : v.s3, s3 = b4 ? v.s3 : v.s7;
+    float t0 = k0 + sub_group_shuffle_xor(s0, 4u);
+    float t1 = k1 + sub_group_shuffle_xor(s1, 4u);
+    float t2 = k2 + sub_group_shuffle_xor(s2, 4u);
+    float t3 = k3 + sub_group_shuffle_xor(s3, 4u);
+    bool b2 = (lane & 2u) != 0u;
+    float m0 = b2 ? t2 : t0, n0 = b2 ? t0 : t2;
+    float m1 = b2 ? t3 : t1, n1 = b2 ? t1 : t3;
+    float o0 = m0 + sub_group_shuffle_xor(n0, 2u);
+    float o1 = m1 + sub_group_shuffle_xor(n1, 2u);
+    bool b1 = (lane & 1u) != 0u;
+    float q0 = b1 ? o1 : o0, r0 = b1 ? o0 : o1;
+    float s = q0 + sub_group_shuffle_xor(r0, 1u);
+    s = s + sub_group_shuffle_xor(s, 8u);
+    half h = sub_group_shuffle(convert_half_rte(s), lane);
     half rl = convert_half_rte(1.0f / convert_float(h));
     return (half8)(
         sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
@@ -235,27 +259,19 @@ inline half8 inv_half_round8_uniform(float8 rs) {
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
 }
 
-inline half vit_norm_sg16_h(half a0, half a1) {
+inline half vit_partial_h(half a0, half a1) {
     float f0 = convert_float(a0);
     half p1 = a1 * a1;
     half r = convert_half_rte(f0 * f0 + convert_float(p1));
-    r = r + shuf_xor_h(r, 8u);
-    r = r + shuf_xor_h(r, 4u);
-    half pair_even = r + shuf_xor_h(r, 2u);
-    half s0 = sub_group_broadcast(pair_even, 0);
-    half s1 = sub_group_broadcast(pair_even, 1);
-    return max(s0 + s1, COSINE_NORM_FLOOR_H);
+    return r + shuf_xor_h(r, 8u);
 }
 
 inline half8 vit_rcp_8_h(half8 h0v, half8 h1v) {
-    half n0 = vit_norm_sg16_h(h0v.s0, h1v.s0), n1 = vit_norm_sg16_h(h0v.s1, h1v.s1);
-    half n2 = vit_norm_sg16_h(h0v.s2, h1v.s2), n3 = vit_norm_sg16_h(h0v.s3, h1v.s3);
-    half n4 = vit_norm_sg16_h(h0v.s4, h1v.s4), n5 = vit_norm_sg16_h(h0v.s5, h1v.s5);
-    half n6 = vit_norm_sg16_h(h0v.s6, h1v.s6), n7 = vit_norm_sg16_h(h0v.s7, h1v.s7);
-    uint l3 = get_sub_group_local_id() & 7u;
-    half nl = (l3 < 4u)
-        ? ((l3 < 2u) ? ((l3 == 0u) ? n0 : n1) : ((l3 == 2u) ? n2 : n3))
-        : ((l3 < 6u) ? ((l3 == 4u) ? n4 : n5) : ((l3 == 6u) ? n6 : n7));
+    half nl = reduce8_h_to_lane(
+        vit_partial_h(h0v.s0, h1v.s0), vit_partial_h(h0v.s1, h1v.s1),
+        vit_partial_h(h0v.s2, h1v.s2), vit_partial_h(h0v.s3, h1v.s3),
+        vit_partial_h(h0v.s4, h1v.s4), vit_partial_h(h0v.s5, h1v.s5),
+        vit_partial_h(h0v.s6, h1v.s6), vit_partial_h(h0v.s7, h1v.s7));
     half rl = convert_half_rte(1.0f / sqrt(convert_float(nl)));
     return (half8)(
         sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
@@ -295,14 +311,6 @@ inline half8 vit_weight_h8(float8 logit) {
     ushort8 bits = as_ushort8(affine);
     ushort8 exp_bits = (bits << (ushort)4) + (ushort)0x4000;
     return as_half8(exp_bits);
-}
-
-inline float8 sg_reduce_add8(float8 v) {
-    return (float8)(
-        sub_group_reduce_add(v.s0), sub_group_reduce_add(v.s1),
-        sub_group_reduce_add(v.s2), sub_group_reduce_add(v.s3),
-        sub_group_reduce_add(v.s4), sub_group_reduce_add(v.s5),
-        sub_group_reduce_add(v.s6), sub_group_reduce_add(v.s7));
 }
 
 /* ============================================================================
@@ -1867,8 +1875,7 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
         w_att[kt] = window_weight_h8(logit); \
         row_sum += convert_float8(w_att[kt]); \
     } \
-    row_sum = sg_reduce_add8(row_sum); \
-    half8 inv_h = inv_half_round8_uniform(row_sum); \
+    half8 inv_h = inv_half_reduce_sum8(row_sum); \
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
     for (int kt = 0; kt < 4; ++kt) { \
         short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h)); \
@@ -2765,8 +2772,7 @@ kernel void mega_upsample_ffn_window_c32(
         w_att[kt] = window_weight_h8(logit); \
         row_sum += convert_float8(w_att[kt]); \
     } \
-    row_sum = sg_reduce_add8(row_sum); \
-    half8 inv_h = inv_half_round8_uniform(row_sum); \
+    half8 inv_h = inv_half_reduce_sum8(row_sum); \
     \
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
     _Pragma("unroll") \
@@ -2967,8 +2973,7 @@ kernel void window_attention(
         w_att[kt] = window_weight_h8(logit);
         row_sum += convert_float8(w_att[kt]);
     }
-    row_sum = sg_reduce_add8(row_sum);
-    half8 inv_h = inv_half_round8_uniform(row_sum);
+    half8 inv_h = inv_half_reduce_sum8(row_sum);
 
     float8 ctx0 = 0.0f, ctx1 = 0.0f;
     #pragma unroll
