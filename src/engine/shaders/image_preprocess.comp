@@ -25,8 +25,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RGB
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Noise {
     float16_t v[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer Features {
-    float16_t v[];
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer FeaturesU4 {
+    uvec4 v[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer RGBOutput {
     float v[];
@@ -47,41 +47,42 @@ layout(push_constant, std430) uniform Push {
 
 float decoded_byte(uint value) {
     // Vulkan OpFDiv permits a small error even with precise. For the 256 codec
-    // values build the correctly rounded FP32 significand using exact integers.
-    // n<<shift fits uint32; /255 has no tie because its denominator is odd.
+    // values, value/255 has a period-8 repeating binary expansion (value * 0x01010101),
+    // so the 24-bit significand and rounding bit come straight from a shift, no division.
     if (value == 0u) return 0.0;
     uint highest = uint(findMSB(value));
-    uint numerator = value << (31u - highest);
-    uint mantissa = numerator / 255u + ((numerator % 255u) >= 128u ? 1u : 0u);
+    uint repeated = value * 0x01010101u;
+    uint mantissa = (repeated >> (highest + 1u)) + ((repeated >> highest) & 1u);
     return uintBitsToFloat(((highest + 119u) << 23u) + (mantissa - 0x800000u));
 }
 
 #include "image_mask.glsl"
 
-float source_at(uint y, uint x, uint c) {
-    if ((p.flags & 4u) != 0u)
-        return RGB(p.raw).v[((p.top + y) * p.source_w + p.left + x) * 3u + c];
+vec3 source_rgb(uint y, uint x) {
+    if ((p.flags & 4u) != 0u) {
+        uint base = ((p.top + y) * p.source_w + p.left + x) * 3u;
+        RGB src = RGB(p.raw);
+        return vec3(src.v[base], src.v[base + 1u], src.v[base + 2u]);
+    }
     uint word = Raw(p.raw).v[(p.top + y) * p.source_w + p.left + x];
     /* TEN=16: A2B10G10R10, red in the low ten bits, decoded as nr_daemon.decode does. */
-    if ((p.flags & 16u) != 0u) return decoded_ten((word >> (c * 10u)) & 1023u);
-    uint channel = ((p.flags & 1u) != 0u) ? 2u - c : c;
-    return decoded_byte((word >> (channel * 8u)) & 255u);
+    if ((p.flags & 16u) != 0u)
+        return vec3(decoded_ten(word & 1023u),
+                    decoded_ten((word >> 10u) & 1023u),
+                    decoded_ten((word >> 20u) & 1023u));
+    float b0 = decoded_byte(word & 255u);
+    float b1 = decoded_byte((word >> 8u) & 255u);
+    float b2 = decoded_byte((word >> 16u) & 255u);
+    return ((p.flags & 1u) != 0u) ? vec3(b2, b1, b0) : vec3(b0, b1, b2);
 }
 
 // A separable bilinear resize rounds to float32 between the axes. In particular,
 // never replace these two multiplies plus add with mix() or a contracted FMA.
-float row_sample(uint y, uint x, uint c) {
-    if (p.active_h == p.inner_h) return source_at(y, x, c);
-    precise float ratio = p.ratio_y;
-    precise float centre = (float(y) + 0.5) * ratio - 0.5;
-    uint low = uint(clamp(floor(centre), 0.0, float(p.active_h - 1u)));
-    uint high = min(low + 1u, p.active_h - 1u);
-    precise float weight = clamp(centre - float(low), 0.0, 1.0);
-    precise float other = 1.0 - weight;
-    precise float a = source_at(low, x, c) * other;
-    precise float b = source_at(high, x, c) * weight;
-    precise float result = a + b;
-    return result;
+vec3 bilinear_mix(vec3 s0, vec3 s1, float other, float weight) {
+    precise float a0 = s0.x * other, b0 = s1.x * weight, r0 = a0 + b0;
+    precise float a1 = s0.y * other, b1 = s1.y * weight, r1 = a1 + b1;
+    precise float a2 = s0.z * other, b2 = s1.z * weight, r2 = a2 + b2;
+    return vec3(r0, r1, r2);
 }
 
 float area_divide(float total, float count) {
@@ -100,31 +101,52 @@ float area_divide(float total, float count) {
 #endif
 }
 
-float inner_at(uint y, uint x, uint c) {
+vec3 inner_rgb(uint y, uint x) {
     if (p.active_h == p.inner_h && p.active_w == p.inner_w)
-        return source_at(y, x, c);
+        return source_rgb(y, x);
     if (p.active_h > p.inner_h && p.active_w > p.inner_w &&
         p.active_h % p.inner_h == 0u && p.active_w % p.inner_w == 0u) {
         uint fy = p.active_h / p.inner_h, fx = p.active_w / p.inner_w;
-        precise float total = source_at(y * fy, x * fx, c);
+        vec3 first = source_rgb(y * fy, x * fx);
+        precise float t0 = first.x, t1 = first.y, t2 = first.z;
         for (uint dy = 0u; dy < fy; ++dy)
             for (uint dx = 0u; dx < fx; ++dx)
-                if (dy != 0u || dx != 0u)
-                    total = total + source_at(y * fy + dy, x * fx + dx, c);
-        precise float result = area_divide(total, float(fy * fx));
-        return result;
+                if (dy != 0u || dx != 0u) {
+                    vec3 s = source_rgb(y * fy + dy, x * fx + dx);
+                    t0 = t0 + s.x;
+                    t1 = t1 + s.y;
+                    t2 = t2 + s.z;
+                }
+        float cnt = float(fy * fx);
+        return vec3(area_divide(t0, cnt), area_divide(t1, cnt), area_divide(t2, cnt));
     }
-    if (p.active_w == p.inner_w) return row_sample(y, x, c);
-    precise float ratio = p.ratio_x;
-    precise float centre = (float(x) + 0.5) * ratio - 0.5;
-    uint low = uint(clamp(floor(centre), 0.0, float(p.active_w - 1u)));
-    uint high = min(low + 1u, p.active_w - 1u);
-    precise float weight = clamp(centre - float(low), 0.0, 1.0);
-    precise float other = 1.0 - weight;
-    precise float a = row_sample(y, low, c) * other;
-    precise float b = row_sample(y, high, c) * weight;
-    precise float result = a + b;
-    return result;
+    uint y_low = y, y_high = y;
+    precise float y_weight = 0.0, y_other = 1.0;
+    bool scale_y = (p.active_h != p.inner_h);
+    if (scale_y) {
+        precise float ratio = p.ratio_y;
+        precise float centre = (float(y) + 0.5) * ratio - 0.5;
+        y_low = uint(clamp(floor(centre), 0.0, float(p.active_h - 1u)));
+        y_high = min(y_low + 1u, p.active_h - 1u);
+        y_weight = clamp(centre - float(y_low), 0.0, 1.0);
+        y_other = 1.0 - y_weight;
+    }
+    if (p.active_w == p.inner_w)
+        return scale_y ? bilinear_mix(source_rgb(y_low, x), source_rgb(y_high, x), y_other, y_weight)
+                       : source_rgb(y, x);
+    precise float ratio_x = p.ratio_x;
+    precise float centre_x = (float(x) + 0.5) * ratio_x - 0.5;
+    uint x_low = uint(clamp(floor(centre_x), 0.0, float(p.active_w - 1u)));
+    uint x_high = min(x_low + 1u, p.active_w - 1u);
+    precise float x_weight = clamp(centre_x - float(x_low), 0.0, 1.0);
+    precise float x_other = 1.0 - x_weight;
+    vec3 r_low = scale_y
+        ? bilinear_mix(source_rgb(y_low, x_low), source_rgb(y_high, x_low), y_other, y_weight)
+        : source_rgb(y, x_low);
+    vec3 r_high = scale_y
+        ? bilinear_mix(source_rgb(y_low, x_high), source_rgb(y_high, x_high), y_other, y_weight)
+        : source_rgb(y, x_high);
+    return bilinear_mix(r_low, r_high, x_other, x_weight);
 }
 
 uint source_index(uint index, uint extent) {
@@ -153,27 +175,41 @@ void main() {
     if (pixel >= p.network_w * p.network_h) return;
     uint y = source_index(pixel / p.network_w, p.inner_h);
     uint x = source_index(pixel % p.network_w, p.inner_w);
+    vec3 col = inner_rgb(y, x);
     if ((p.flags & 8u) != 0u) {
         RGBOutput output_colour = RGBOutput(p.features);
-        for (uint c = 0u; c < 3u; ++c)
-            output_colour.v[pixel * 3u + c] = inner_at(y, x, c);
+        uint base = pixel * 3u;
+        output_colour.v[base] = col.x;
+        output_colour.v[base + 1u] = col.y;
+        output_colour.v[base + 2u] = col.z;
         return;
     }
-    Features output_features = Features(p.features);
     Noise noise = Noise(p.noise);
-    for (uint c = 0u; c < 3u; ++c) {
-        float scaled = scaled_colour(inner_at(y, x, c));
-        output_features.v[pixel * 16u + c] = noise.v[pixel * 3u + c];
-        output_features.v[pixel * 16u + 4u + c] = float16_t(scaled);
-        float old = (p.flags & 2u) != 0u
-            ? scaled_colour(RGB(p.history).v[(y * p.inner_w + x) * 3u + c]) : scaled;
-        output_features.v[pixel * 16u + 7u + c] = float16_t(old);
+    uint nb = pixel * 3u;
+    float n0 = float(noise.v[nb]);
+    float n1 = float(noise.v[nb + 1u]);
+    float n2 = float(noise.v[nb + 2u]);
+    float s0 = scaled_colour(col.x);
+    float s1 = scaled_colour(col.y);
+    float s2 = scaled_colour(col.z);
+    float o0 = s0, o1 = s1, o2 = s2;
+    if ((p.flags & 2u) != 0u) {
+        RGB hist = RGB(p.history);
+        uint hb = (y * p.inner_w + x) * 3u;
+        o0 = scaled_colour(hist.v[hb]);
+        o1 = scaled_colour(hist.v[hb + 1u]);
+        o2 = scaled_colour(hist.v[hb + 2u]);
     }
-    output_features.v[pixel * 16u + 3u] = float16_t(1.0);
-    output_features.v[pixel * 16u + 10u] = float16_t(p.style);
-    output_features.v[pixel * 16u + 11u] = float16_t(p.tone);
-    output_features.v[pixel * 16u + 12u] = float16_t(p.structure);
-    output_features.v[pixel * 16u + 13u] = float16_t(p.skin);
-    output_features.v[pixel * 16u + 14u] = float16_t(p.automatic);
-    output_features.v[pixel * 16u + 15u] = float16_t(0.0);
+    FeaturesU4 out4 = FeaturesU4(p.features);
+    uint ob = pixel * 2u;
+    out4.v[ob] = uvec4(
+        packHalf2x16(vec2(n0, n1)),
+        packHalf2x16(vec2(n2, 1.0)),
+        packHalf2x16(vec2(s0, s1)),
+        packHalf2x16(vec2(s2, o0)));
+    out4.v[ob + 1u] = uvec4(
+        packHalf2x16(vec2(o1, o2)),
+        packHalf2x16(vec2(p.style, p.tone)),
+        packHalf2x16(vec2(p.structure, p.skin)),
+        packHalf2x16(vec2(p.automatic, 0.0)));
 }
