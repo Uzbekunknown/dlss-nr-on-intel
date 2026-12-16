@@ -2390,12 +2390,14 @@ static int record_pre_pass(struct nr_img_pipe *p, int raw_buf,
 		set_err(err, err_cap, "xmx_rec_timestamp(0): %s", xmx_error());
 		return -1;
 	}
-	if (history && !follow) {
+	int same_hist = (p->aw == p->iw && p->ah == p->ih);
+	if (history && !follow && !same_hist) {
 		if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
 						p->history_inner_buf, err, err_cap) != 0)
 			return -1;
 	}
-	int hist_arg = history ? (follow ? p->follower.inner_buf : p->history_inner_buf) : -1;
+	int hist_arg = history ? (follow ? p->follower.inner_buf
+					 : (same_hist ? p->previous_neural_buf : p->history_inner_buf)) : -1;
 	const struct nr_profile_desc *prof = nr_profile_find(live->profile);
 	if (nr_img_prep_record(&p->prep, raw_buf, nr_resident_frame_input_buf(&p->frame),
 			       hist_arg, prof->normalized_style,
@@ -2920,13 +2922,15 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 	if (net_graph >= 0 && xmx_rec_timestamp(0) != 0) {
 		xmx_abort(); set_err(err, err_cap, "xmx_rec_timestamp(0): %s", xmx_error()); goto fail;
 	}
-	if (history && !follow) {
+	int same_hist = (p->aw == p->iw && p->ah == p->ih);
+	if (history && !follow && !same_hist) {
 		if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
 						p->history_inner_buf, err, err_cap) != 0) {
 			xmx_abort(); goto fail;
 		}
 	}
-	int hist_arg = history ? (follow ? p->follower.inner_buf : p->history_inner_buf) : -1;
+	int hist_arg = history ? (follow ? p->follower.inner_buf
+					 : (same_hist ? p->previous_neural_buf : p->history_inner_buf)) : -1;
 	const struct nr_profile_desc *prof = nr_profile_find(live->profile);
 	if (nr_img_prep_record(&p->prep, raw_buf, nr_resident_frame_input_buf(&p->frame),
 			       hist_arg, prof->normalized_style,

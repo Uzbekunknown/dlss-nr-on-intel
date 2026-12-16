@@ -236,6 +236,7 @@ class GPUImagePipeline:
             # pipeline is cleared: both are freed with the pipeline's own buffers.
             self.buffers.append(self.compose.neural)
             self.key=key
+        self._same_extent=(aw==iw and ah==ih)
         self.geometry=geometry
         # The last frame kept as bytes or as float32 (RAW_PREVIOUS): a change starts over.
         hkey=(width,height,fmt,crop,live.profile,ih,iw,self._raw_mode)
@@ -350,8 +351,10 @@ class GPUImagePipeline:
     def _record_pre(self, raw, live, history, follow=False):
         """`follow`: the history the follower resampled along the motion in the first submission."""
         self.rt.rec_timestamp(0)
-        if history and not follow: self.history_resize.record(self.previous_neural,self.history_inner)
-        inner_history=(self.follower.inner if follow else self.history_inner) if history else None
+        if history and not follow and not self._same_extent:
+            self.history_resize.record(self.previous_neural,self.history_inner)
+        inner_history=(self.follower.inner if follow else
+                       (self.previous_neural if self._same_extent else self.history_inner)) if history else None
         self.prep.record(raw,self.frame.input_buffer(),history=inner_history,**nr_frame.PROFILES[live.profile])
         self.rt.rec_timestamp(1)
 
@@ -700,8 +703,10 @@ class GPUImagePipeline:
             self.compose.set_mask(mask,limit)
         self.rt.begin()
         if graph is not None: self.rt.rec_timestamp(0)
-        if history and not follow: self.history_resize.record(self.previous_neural,self.history_inner)
-        inner_history=(self.follower.inner if follow else self.history_inner) if history else None
+        if history and not follow and not self._same_extent:
+            self.history_resize.record(self.previous_neural,self.history_inner)
+        inner_history=(self.follower.inner if follow else
+                       (self.previous_neural if self._same_extent else self.history_inner)) if history else None
         self.prep.record(raw,self.frame.input_buffer(),
             history=inner_history,**nr_frame.PROFILES[live.profile])
         if graph is not None:

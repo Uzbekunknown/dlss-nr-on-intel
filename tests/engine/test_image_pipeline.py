@@ -291,6 +291,23 @@ class HostChecks(unittest.TestCase):
         self.assertFalse(pipe.compose.calls[-1]["previous_raw"])
         self.assertIs(pipe.compose.calls[-1]["previous"],pipe.active)   # traded places since
 
+    def test_same_extent_skips_history_resize(self):
+        """At 1:1 (active == inner), prep reads previous_neural directly without an identity resize."""
+        pipe,live=self.pipe,settings(render_scale=1.0)
+        resizes=[]
+        pipe.process_device(self.raw,256,192,37,live)
+        pipe.history_resize.record=lambda *args: resizes.append(args)
+        previous=pipe.previous_neural
+        pipe.process_device(self.raw,256,192,37,live)
+        self.assertFalse(resizes)
+        self.assertIs(pipe.prep.calls[-1]["history"],previous)
+        live_scaled=settings(render_scale=0.5)
+        pipe.process_device(self.raw,256,192,37,live_scaled)
+        pipe.history_resize.record=lambda *args: resizes.append(args)
+        pipe.process_device(self.raw,256,192,37,live_scaled)
+        self.assertEqual(len(resizes),1)
+        self.assertIs(pipe.prep.calls[-1]["history"],pipe.history_inner)
+
     def test_change_metric_off_records_neither_the_copy_nor_its_reduction(self):
         # NR_CHANGE_METRIC=0: the composition is asked for no float32 copy, the change's
         # reduction is never recorded, and the frame line's figure reads "off"
