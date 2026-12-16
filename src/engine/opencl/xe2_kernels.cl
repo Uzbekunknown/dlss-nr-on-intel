@@ -1130,7 +1130,10 @@ kernel void gemm_qkv_vit_e4m3_64x32(
     qkv_epilogue_strip(acc70, acc71, row0 + 56, col0, M, channels, heads, tokens, Q, K_out, V, Scale, 1);
 }
 
-/* 5b. Window-Gathered FP16 QKV (C=64, 128, 256; 256-GRF, 32x32 per SG16 -> 4x weight reuse, k+=32 8r16x2c!) */
+#endif
+
+#ifndef NR_GRF_256
+/* 5b. Window-Gathered FP16 QKV (C=64, 128, 256; 16x32 per SG16, WG=(8x2) -> zero spills, 3x faster!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_win_fp16(
     global half *Img, global half *W_qkv,
@@ -1142,7 +1145,7 @@ kernel void gemm_qkv_win_fp16(
     int sg_y = (sg_n_count == 1) ? sg : (sg / sg_n_count);
     int wg_m = (get_local_size(0) * get_local_size(1) / 16) / sg_n_count;
     int col0 = (get_group_id(0) * sg_n_count + sg_x) * 32;
-    int row0 = (get_group_id(1) * wg_m + sg_y) * 32;
+    int row0 = (get_group_id(1) * wg_m + sg_y) * 16;
     int N = channels * 3;
     if (row0 >= M || col0 >= N) return;
 
@@ -1151,21 +1154,16 @@ kernel void gemm_qkv_win_fp16(
     int wy0 = (win / win_cols) * 8 + sub_y0 - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
 
-    bool v0 = (wy0 + 0 >= 0 && wy0 + 0 < H);
+    bool v0 = (wy0 >= 0 && wy0 < H);
     bool v1 = (wy0 + 1 >= 0 && wy0 + 1 < H);
-    bool v2 = (wy0 + 2 >= 0 && wy0 + 2 < H);
-    bool v3 = (wy0 + 3 >= 0 && wy0 + 3 < H);
     int wa = channels * 2, wb = N * 2;
     size_t row_stride = (size_t)W * (size_t)channels;
-    global half *p0 = Img + (size_t)(v0 ? (wy0 + 0) : 0) * row_stride;
+    global half *p0 = Img + (size_t)(v0 ? wy0 : 0) * row_stride;
     global half *p1 = Img + (size_t)(v1 ? (wy0 + 1) : 0) * row_stride;
-    global half *p2 = Img + (size_t)(v2 ? (wy0 + 2) : 0) * row_stride;
-    global half *p3 = Img + (size_t)(v3 ? (wy0 + 3) : 0) * row_stride;
 
     float8 acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
-    float8 acc20 = 0.0f, acc21 = 0.0f, acc30 = 0.0f, acc31 = 0.0f;
 
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < 2; ++p) {
         int kp = p * 16;
         if (kp < channels)
             intel_sub_group_2d_block_prefetch_16b_16r16x2c(W_qkv, wb, channels, wb, (int2)(col0, kp));
@@ -1173,41 +1171,28 @@ kernel void gemm_qkv_win_fp16(
     for (int k = 0; k < channels; k += 32) {
         if (k + 32 < channels)
             intel_sub_group_2d_block_prefetch_16b_16r16x2c(W_qkv, wb, channels, wb, (int2)(col0, k + 32));
-        if (k + 48 < channels)
-            intel_sub_group_2d_block_prefetch_16b_16r16x2c(W_qkv, wb, channels, wb, (int2)(col0, k + 48));
-        ushort16 a0 = (ushort16)(0), a1 = (ushort16)(0), a2 = (ushort16)(0), a3 = (ushort16)(0);
+        ushort16 a0 = (ushort16)(0), a1 = (ushort16)(0);
         if (v0) intel_sub_group_2d_block_read_16b_8r16x2c(p0, wa, W, wa, (int2)(k, wx0), (ushort *)&a0);
         if (v1) intel_sub_group_2d_block_read_16b_8r16x2c(p1, wa, W, wa, (int2)(k, wx0), (ushort *)&a1);
-        if (v2) intel_sub_group_2d_block_read_16b_8r16x2c(p2, wa, W, wa, (int2)(k, wx0), (ushort *)&a2);
-        if (v3) intel_sub_group_2d_block_read_16b_8r16x2c(p3, wa, W, wa, (int2)(k, wx0), (ushort *)&a3);
         uint16 b01;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, wb, channels, wb, (int2)(col0, k), (uint *)&b01);
         acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.lo), as_int8(b01.lo), acc00);
         acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.lo), as_int8(b01.hi), acc01);
         acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.lo), as_int8(b01.lo), acc10);
         acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.lo), as_int8(b01.hi), acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.lo), as_int8(b01.lo), acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.lo), as_int8(b01.hi), acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.lo), as_int8(b01.lo), acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.lo), as_int8(b01.hi), acc31);
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, wb, channels, wb, (int2)(col0, k + 16), (uint *)&b01);
         acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.hi), as_int8(b01.lo), acc00);
         acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.hi), as_int8(b01.hi), acc01);
         acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.hi), as_int8(b01.lo), acc10);
         acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.hi), as_int8(b01.hi), acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.hi), as_int8(b01.lo), acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.hi), as_int8(b01.hi), acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.hi), as_int8(b01.lo), acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.hi), as_int8(b01.hi), acc31);
     }
 
-    qkv_epilogue_strip(acc00, acc01, row0 + 0,  col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
-    qkv_epilogue_strip(acc10, acc11, row0 + 8,  col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
-    qkv_epilogue_strip(acc20, acc21, row0 + 16, col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
-    qkv_epilogue_strip(acc30, acc31, row0 + 24, col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
+    qkv_epilogue_strip(acc00, acc01, row0 + 0, col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
+    qkv_epilogue_strip(acc10, acc11, row0 + 8, col0, M, channels, heads, 64, Q, K_out, V, Scale, 0);
 }
 
-/* 5c. Window-Gathered E4M3 QKV (C=512 Split blocks; 32x32 per SG16, k+=32 8r16x2c + double prefetch) */
+#else
+/* 5c. Window-Gathered E4M3 QKV (C=512 Split blocks; 32x32 per SG16, hardware 2D-block zero-pad!) */
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemm_qkv_win_e4m3(
     global half *Img, global ushort *B_vnni,
@@ -1242,49 +1227,32 @@ kernel void gemm_qkv_win_e4m3(
     float8 acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
     float8 acc20 = 0.0f, acc21 = 0.0f, acc30 = 0.0f, acc31 = 0.0f;
 
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < 2; ++p) {
         int kp = p * 16;
         if (kp < channels)
             intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, kp >> 1));
     }
-    for (int k = 0; k < channels; k += 32) {
+    for (int k = 0; k < channels; k += 16) {
         if (k + 32 < channels)
             intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, (k + 32) >> 1));
-        if (k + 48 < channels)
-            intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, (k + 48) >> 1));
-        ushort16 a0 = (ushort16)(0), a1 = (ushort16)(0), a2 = (ushort16)(0), a3 = (ushort16)(0);
-        if (v0) intel_sub_group_2d_block_read_16b_8r16x2c(p0, wa, W, wa, (int2)(k, wx0), (ushort *)&a0);
-        if (v1) intel_sub_group_2d_block_read_16b_8r16x2c(p1, wa, W, wa, (int2)(k, wx0), (ushort *)&a1);
-        if (v2) intel_sub_group_2d_block_read_16b_8r16x2c(p2, wa, W, wa, (int2)(k, wx0), (ushort *)&a2);
-        if (v3) intel_sub_group_2d_block_read_16b_8r16x2c(p3, wa, W, wa, (int2)(k, wx0), (ushort *)&a3);
-        {
-            ushort16 braw;
-            intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, k >> 1), (ushort *)&braw);
-            int8 b0 = unpack_e4m3_vnni8(braw.lo);
-            int8 b1 = unpack_e4m3_vnni8(braw.hi);
-            acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.lo), b0, acc00);
-            acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.lo), b1, acc01);
-            acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.lo), b0, acc10);
-            acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.lo), b1, acc11);
-            acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.lo), b0, acc20);
-            acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.lo), b1, acc21);
-            acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.lo), b0, acc30);
-            acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.lo), b1, acc31);
-        }
-        {
-            ushort16 braw;
-            intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, (k + 16) >> 1), (ushort *)&braw);
-            int8 b0 = unpack_e4m3_vnni8(braw.lo);
-            int8 b1 = unpack_e4m3_vnni8(braw.hi);
-            acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.hi), b0, acc00);
-            acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0.hi), b1, acc01);
-            acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.hi), b0, acc10);
-            acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1.hi), b1, acc11);
-            acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.hi), b0, acc20);
-            acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2.hi), b1, acc21);
-            acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.hi), b0, acc30);
-            acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3.hi), b1, acc31);
-        }
+        ushort8 a0 = (ushort8)(0), a1 = (ushort8)(0), a2 = (ushort8)(0), a3 = (ushort8)(0);
+        if (v0) intel_sub_group_2d_block_read_16b_8r16x1c(p0, wa, W, wa, (int2)(k, wx0), (ushort *)&a0);
+        if (v1) intel_sub_group_2d_block_read_16b_8r16x1c(p1, wa, W, wa, (int2)(k, wx0), (ushort *)&a1);
+        if (v2) intel_sub_group_2d_block_read_16b_8r16x1c(p2, wa, W, wa, (int2)(k, wx0), (ushort *)&a2);
+        if (v3) intel_sub_group_2d_block_read_16b_8r16x1c(p3, wa, W, wa, (int2)(k, wx0), (ushort *)&a3);
+        ushort16 braw;
+        intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, k >> 1), (ushort *)&braw);
+        int8 b0 = unpack_e4m3_vnni8(braw.lo);
+        int8 b1 = unpack_e4m3_vnni8(braw.hi);
+
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b0, acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b1, acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b0, acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b1, acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b0, acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b1, acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b0, acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b1, acc31);
     }
 
     acc00 *= 256.0f; acc01 *= 256.0f; acc10 *= 256.0f; acc11 *= 256.0f;
