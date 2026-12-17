@@ -287,9 +287,16 @@ int nr_img_stats_eval_region_check(const struct nr_img_stats *s, int *out_holds,
 int nr_img_stats_record_delta(struct nr_img_stats *s, int a_buf, int b_buf,
 			      int width, int height, int channels, const char *slot_name,
 			      char *err, size_t err_cap);
+int nr_img_stats_record_raw_delta(struct nr_img_stats *s, int a_buf, int b_buf,
+				  int width, int height, const struct nr_crop *bounds,
+				  int vk_format, const char *slot_name,
+				  char *err, size_t err_cap);
 int nr_img_stats_eval_delta(struct nr_img_stats *s, int width, int height, int channels,
 			    const char *slot_name, int has_threshold, double threshold,
 			    double *out_val, char *err, size_t err_cap);
+int nr_img_stats_eval_raw_delta(struct nr_img_stats *s, int active_w, int active_h,
+				const char *slot_name, int has_threshold, double threshold,
+				double *out_val, char *err, size_t err_cap);
 int nr_img_stats_delta(struct nr_img_stats *s, int a_buf, int b_buf,
 		       int width, int height, int channels,
 		       int has_threshold, double threshold, double *out_val,

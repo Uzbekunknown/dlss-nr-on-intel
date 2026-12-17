@@ -109,22 +109,26 @@ class GPUImageStats:
         elements=width*height*channels
         if elements>0xffffffff or width+height>0xffffffff:
             raise ValueError("invalid metadata extent")
-        if mode not in (0,1,2,3):
+        if mode not in (0,1,2,3,7):
             raise ValueError("invalid metadata mode")
-        if mode==3 and (bounds is None or len(bounds)!=4 or
+        if mode in (3,7) and (bounds is None or len(bounds)!=4 or
                 not all(isinstance(v,(int,np.integer)) for v in bounds) or
                 not (0<=bounds[0]<bounds[1]<=height and 0<=bounds[2]<bounds[3]<=width)):
             raise ValueError("cached metadata bounds must lie inside the image")
-        required=width*height*4 if mode in (0,3) else elements*4
+        required=width*height*4 if mode in (0,3,7) else elements*4
         for name,buffer in (("source",a),("previous",b)):
-            if buffer is None and name=="previous" and mode!=1:
+            if buffer is None and name=="previous" and mode not in (1,7):
                 continue
             if (buffer is None or getattr(buffer,"id",-1)<0 or
                     getattr(buffer,"nbytes",0)<required):
                 raise ValueError(f"{name} must be a live buffer of at least {required} bytes")
             if getattr(buffer,"_lib",self.rt.lib) is not self.rt.lib:
                 raise ValueError(f"{name} belongs to another Vulkan runtime")
-        count=width+height if mode==0 else 8 if mode==3 else (elements+1023)//1024
+        if mode==7:
+            aw,ah=int(bounds[3])-int(bounds[2]),int(bounds[1])-int(bounds[0])
+            count=(aw*ah+1023)//1024
+        else:
+            count=width+height if mode==0 else 8 if mode==3 else (elements+1023)//1024
         if mode in (0,3):
             out,scalars=self._storage(count),None
         else:
@@ -142,12 +146,13 @@ class GPUImageStats:
         # (`xmx_rec_image_pipeline`), so a reduction sees what the passes before it wrote.
         self.pipeline.record(push,count)
         self.rt.recorded+=1
-        if mode in (1,2):
-            final=_Push(out.address,0,scalars.address,width,height,
-                        5 if mode==1 else 4,channels,(ctypes.c_uint32*4)(0,0,0,0))
+        if mode in (1,2,7):
+            fw,fh,fch=(push.bounds[3]-push.bounds[2],push.bounds[1]-push.bounds[0],1) if mode==7 else (width,height,channels)
+            final=_Push(out.address,0,scalars.address,fw,fh,
+                        5 if mode in (1,7) else 4,fch,(ctypes.c_uint32*4)(0,0,0,0))
             self.pipeline.record(final,1)
             self.rt.recorded+=1
-            return lambda: scalars.download(np.uint32,3 if mode==1 else 1)
+            return lambda: scalars.download(np.uint32,3 if mode in (1,7) else 1)
         return lambda: out.download(np.uint32,count)
 
     def delta(self,a,b,width,height,channels=3,*,decision_threshold=None):
@@ -164,10 +169,20 @@ class GPUImageStats:
         words=self._run(a,b,width,height,1,channels)
         return self._delta_value(words,width,height,channels,decision_threshold,self.partials)
 
-    def record_delta(self,a,b,width,height,channels=3,*,slot):
+    def record_delta(self,a,b,width,height,channels=3,*,slot,raw_bounds=None,vk_format=None):
         """`delta`, recorded into the commands the caller is recording, on a scratch of its own.
         Returns the call that gives the value, given the same optional decision threshold, once
         the caller has submitted those commands and waited for them."""
+        if raw_bounds is not None:
+            aw,ah=int(raw_bounds[3])-int(raw_bounds[2]),int(raw_bounds[1])-int(raw_bounds[0])
+            count=(aw*ah+1023)//1024
+            read=self._record(a,b,width,height,7,_scan_channels(vk_format),bounds=raw_bounds,slot=slot)
+            def finish_raw(decision_threshold=None):
+                if decision_threshold is not None and not np.isfinite(decision_threshold):
+                    raise ValueError("delta decision threshold must be finite")
+                return self._delta_value(read(),aw,ah,3,decision_threshold,
+                                         self.slots[slot][0],partial_count=count)
+            return finish_raw
         read=self._record(a,b,width,height,1,channels,slot=slot)
         def finish(decision_threshold=None):
             if decision_threshold is not None and not np.isfinite(decision_threshold):
@@ -181,9 +196,9 @@ class GPUImageStats:
         read=self._record(a,None,width,height,2,channels,slot=slot)
         return lambda: int(read()[0])
 
-    def _delta_value(self,words,width,height,channels,decision_threshold,partials):
+    def _delta_value(self,words,width,height,channels,decision_threshold,partials,*,partial_count=None):
         elements=int(width)*int(height)*int(channels)
-        count=(elements+1023)//1024
+        count=int(partial_count) if partial_count is not None else (elements+1023)//1024
         status=int(words[2])
         self.last_delta_fallback=False
         if status==1:

@@ -359,13 +359,11 @@ void nr_stats_scan_letterbox(const uint32_t *maxima, int width, int height,
 	out_crop->right = right;
 }
 
-int nr_stats_delta_eval(const uint32_t words[3], int width, int height, int channels,
-			int has_threshold, double threshold,
-			double *out_value, double *out_error_bound, int *out_needs_exact)
+static int stats_delta_eval_counted(const uint32_t words[3], uint64_t elements, uint64_t count,
+				    int has_threshold, double threshold,
+				    double *out_value, double *out_error_bound, int *out_needs_exact)
 {
-	if (width < 1 || height < 1 || channels < 1 || !words) return -1;
-	uint64_t elements = (uint64_t)width * (uint64_t)height * (uint64_t)channels;
-	uint64_t count = (elements + 1023ull) / 1024ull;
+	if (!elements || !count || !words) return -1;
 	uint32_t status = words[2];
 	*out_needs_exact = 0;
 	if (status == 1u) {
@@ -392,6 +390,17 @@ int nr_stats_delta_eval(const uint32_t words[3], int width, int height, int chan
 	int uncertain = has_threshold && (fabs(value - threshold) <= bound);
 	if (status == 3u || uncertain) *out_needs_exact = 1;
 	return 0;
+}
+
+int nr_stats_delta_eval(const uint32_t words[3], int width, int height, int channels,
+			int has_threshold, double threshold,
+			double *out_value, double *out_error_bound, int *out_needs_exact)
+{
+	if (width < 1 || height < 1 || channels < 1 || !words) return -1;
+	uint64_t elements = (uint64_t)width * (uint64_t)height * (uint64_t)channels;
+	uint64_t count = (elements + 1023ull) / 1024ull;
+	return stats_delta_eval_counted(words, elements, count, has_threshold, threshold,
+					out_value, out_error_bound, out_needs_exact);
 }
 
 /* ============================================================================
@@ -1230,7 +1239,7 @@ static int stats_plan_and_emit(struct nr_img_stats *s, int a_buf, int b_buf,
 		set_err(err, err_cap, "GPUImageStats is closed");
 		return -1;
 	}
-	if (width < 1 || height < 1 || channels < 1 || mode < 0 || mode > 3) {
+	if (width < 1 || height < 1 || channels < 1 || (mode < 0 || (mode > 3 && mode != 7))) {
 		set_err(err, err_cap, "invalid stats extent or mode");
 		return -1;
 	}
@@ -1240,23 +1249,26 @@ static int stats_plan_and_emit(struct nr_img_stats *s, int a_buf, int b_buf,
 		return -1;
 	}
 	struct nr_crop bnd = bounds ? *bounds : (struct nr_crop){ 0, 0, 0, 0 };
-	if (mode == 3) {
+	if (mode == 3 || mode == 7) {
 		if (!bounds || bnd.top < 0 || bnd.top >= bnd.bottom || bnd.bottom > height ||
 		    bnd.left < 0 || bnd.left >= bnd.right || bnd.right > width) {
 			set_err(err, err_cap, "cached metadata bounds outside image");
 			return -1;
 		}
 	}
-	uint64_t req = (mode == 0 || mode == 3) ? ((uint64_t)width * (uint64_t)height * 4ull)
-						: (elements * 4ull);
+	uint64_t req = (mode == 0 || mode == 3 || mode == 7) ? ((uint64_t)width * (uint64_t)height * 4ull)
+							     : (elements * 4ull);
 	if (check_buf_ok(a_buf, req, "source", err, err_cap) != 0) return -1;
-	if (mode == 1) {
+	if (mode == 1 || mode == 7) {
 		if (check_buf_ok(b_buf, req, "previous", err, err_cap) != 0) return -1;
 	} else if (b_buf >= 0) {
 		if (check_buf_ok(b_buf, req, "previous", err, err_cap) != 0) return -1;
 	}
+	uint32_t aw = (mode == 7) ? (uint32_t)(bnd.right - bnd.left) : 0u;
+	uint32_t ah = (mode == 7) ? (uint32_t)(bnd.bottom - bnd.top) : 0u;
 	uint32_t count = (mode == 0) ? (uint32_t)(width + height)
 			 : (mode == 3) ? 8u
+			 : (mode == 7) ? (uint32_t)(((uint64_t)aw * (uint64_t)ah + 1023ull) / 1024ull)
 			 : (uint32_t)((elements + 1023ull) / 1024ull);
 
 	int out_buf = -1, scalars_buf = -1;
@@ -1290,18 +1302,21 @@ static int stats_plan_and_emit(struct nr_img_stats *s, int a_buf, int b_buf,
 		set_err(err, err_cap, "xmx_rec_image_pipeline(stats): %s", xmx_error());
 		return -1;
 	}
-	if (mode == 1 || mode == 2) {
+	if (mode == 1 || mode == 2 || mode == 7) {
 		struct image_stats_push fin = {
 			xmx_buf_address(out_buf), 0ULL, xmx_buf_address(scalars_buf),
-			(uint32_t)width, (uint32_t)height,
-			(mode == 1) ? 5u : 4u, (uint32_t)channels, { 0u, 0u, 0u, 0u }
+			(mode == 7) ? aw : (uint32_t)width,
+			(mode == 7) ? ah : (uint32_t)height,
+			(mode == 1 || mode == 7) ? 5u : 4u,
+			(mode == 7) ? 1u : (uint32_t)channels,
+			{ 0u, 0u, 0u, 0u }
 		};
 		if (xmx_rec_image_pipeline(s->pipeline_id, &fin, sizeof(fin), 1u, 1u, 1u) != 0) {
 			set_err(err, err_cap, "xmx_rec_image_pipeline(stats final): %s", xmx_error());
 			return -1;
 		}
 		if (out_read_buf) *out_read_buf = scalars_buf;
-		if (out_read_words) *out_read_words = (mode == 1) ? 3u : 1u;
+		if (out_read_words) *out_read_words = (mode == 1 || mode == 7) ? 3u : 1u;
 		if (out_partials_buf) *out_partials_buf = out_buf;
 	} else {
 		if (out_read_buf) *out_read_buf = out_buf;
@@ -1497,23 +1512,30 @@ int nr_img_stats_record_delta(struct nr_img_stats *s, int a_buf, int b_buf,
 				   NULL, slot_name, NULL, NULL, NULL, err, err_cap);
 }
 
-static int finish_delta_words(struct nr_img_stats *s, const uint32_t words[3],
-			      int partials_buf, int width, int height, int channels,
-			      int has_threshold, double threshold, double *out_val,
-			      char *err, size_t err_cap)
+int nr_img_stats_record_raw_delta(struct nr_img_stats *s, int a_buf, int b_buf,
+				  int width, int height, const struct nr_crop *bounds,
+				  int vk_format, const char *slot_name,
+				  char *err, size_t err_cap)
+{
+	return stats_plan_and_emit(s, a_buf, b_buf, width, height, 7, scan_channels(vk_format),
+				   bounds, slot_name, NULL, NULL, NULL, err, err_cap);
+}
+
+static int finish_delta_words_counted(struct nr_img_stats *s, const uint32_t words[3],
+				      int partials_buf, uint64_t elements, uint32_t count,
+				      int has_threshold, double threshold, double *out_val,
+				      char *err, size_t err_cap)
 {
 	double val = 0.0, bound = 0.0;
 	int needs_exact = 0;
-	if (nr_stats_delta_eval(words, width, height, channels, has_threshold, threshold,
-				&val, &bound, &needs_exact) != 0) {
+	if (stats_delta_eval_counted(words, elements, (uint64_t)count, has_threshold, threshold,
+				     &val, &bound, &needs_exact) != 0) {
 		set_err(err, err_cap, "invalid delta dimensions");
 		return -1;
 	}
 	s->last_delta_fallback = 0;
 	s->last_delta_error_bound = bound;
 	if (needs_exact) {
-		uint64_t elements = (uint64_t)width * (uint64_t)height * (uint64_t)channels;
-		uint32_t count = (uint32_t)((elements + 1023ull) / 1024ull);
 		if (nr_img_stats_exact_delta(s, elements, count, partials_buf, &val, err, err_cap) != 0)
 			return -1;
 		s->last_delta_error_bound = 0.0;
@@ -1521,6 +1543,21 @@ static int finish_delta_words(struct nr_img_stats *s, const uint32_t words[3],
 	}
 	*out_val = val;
 	return 0;
+}
+
+static int finish_delta_words(struct nr_img_stats *s, const uint32_t words[3],
+			      int partials_buf, int width, int height, int channels,
+			      int has_threshold, double threshold, double *out_val,
+			      char *err, size_t err_cap)
+{
+	if (width < 1 || height < 1 || channels < 1) {
+		set_err(err, err_cap, "invalid delta dimensions");
+		return -1;
+	}
+	uint64_t elements = (uint64_t)width * (uint64_t)height * (uint64_t)channels;
+	uint32_t count = (uint32_t)((elements + 1023ull) / 1024ull);
+	return finish_delta_words_counted(s, words, partials_buf, elements, count,
+					  has_threshold, threshold, out_val, err, err_cap);
 }
 
 int nr_img_stats_eval_delta(struct nr_img_stats *s, int width, int height, int channels,
@@ -1545,6 +1582,36 @@ int nr_img_stats_eval_delta(struct nr_img_stats *s, int width, int height, int c
 	}
 	return finish_delta_words(s, words, partials, width, height, channels,
 				  has_threshold, threshold, out_val, err, err_cap);
+}
+
+int nr_img_stats_eval_raw_delta(struct nr_img_stats *s, int active_w, int active_h,
+				const char *slot_name, int has_threshold, double threshold,
+				double *out_val, char *err, size_t err_cap)
+{
+	if (active_w < 1 || active_h < 1) {
+		set_err(err, err_cap, "invalid delta dimensions");
+		return -1;
+	}
+	if (has_threshold && !isfinite(threshold)) {
+		set_err(err, err_cap, "delta decision threshold must be finite");
+		return -1;
+	}
+	struct nr_stats_slot *sl = slot_name ? find_slot(s, slot_name) : NULL;
+	int scalars = sl ? sl->scalars_buf : s->scalars_buf;
+	int partials = sl ? sl->partials_buf : s->partials_buf;
+	if (scalars < 0 || partials < 0) {
+		set_err(err, err_cap, "missing stats reduction slot");
+		return -1;
+	}
+	uint32_t words[3];
+	if (xmx_buf_download(scalars, words, 0, sizeof(words)) != 0) {
+		set_err(err, err_cap, "xmx_buf_download(raw delta): %s", xmx_error());
+		return -1;
+	}
+	uint64_t pixels = (uint64_t)active_w * (uint64_t)active_h;
+	uint32_t count = (uint32_t)((pixels + 1023ull) / 1024ull);
+	return finish_delta_words_counted(s, words, partials, pixels * 3ull, count,
+					  has_threshold, threshold, out_val, err, err_cap);
 }
 
 int nr_img_stats_delta(struct nr_img_stats *s, int a_buf, int b_buf,
@@ -2267,7 +2334,8 @@ static int ensure_fg_ready(struct nr_img_pipe *p, int raw_buf, int out_buf,
 	uint32_t nw = (uint32_t)p->net_w, nh = (uint32_t)p->net_h;
 	uint32_t ch = p->rt->compact_head ? 4u : 16u;
 
-	uint32_t cut_cnt = (iw * ih * 3u + 1023u) / 1024u;
+	int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih && !has_follower) ? 1 : 0;
+	uint32_t cut_cnt = raw_cut ? ((iw * ih + 1023u) / 1024u) : ((iw * ih * 3u + 1023u) / 1024u);
 	uint32_t chg_cnt = (aw * ah * 3u + 1023u) / 1024u;
 	uint32_t head_cnt = (nw * nh * ch + 1023u) / 1024u;
 	uint32_t fsh_cnt = (iw * ih + 1023u) / 1024u;
@@ -2363,8 +2431,11 @@ static int record_first_pass(struct nr_img_pipe *p, int raw_buf, int width, int 
 		if (nr_img_prep_record_resample(&p->decode, raw_buf, p->active_buf, err, err_cap) != 0)
 			return -1;
 	}
-	if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0)
-		return -1;
+	int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih && motion_addr == 0ULL) ? 1 : 0;
+	if (!raw_cut) {
+		if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0)
+			return -1;
+	}
 	if (motion_addr != 0ULL) {
 		if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
 						p->follower.resampled_buf, err, err_cap) != 0)
@@ -2376,6 +2447,11 @@ static int record_first_pass(struct nr_img_pipe *p, int raw_buf, int width, int 
 		return nr_img_follow_record_cut(&p->follower, &p->stats, p->inner_buf, err, err_cap);
 	}
 	if (cut) {
+		if (raw_cut) {
+			return nr_img_stats_record_raw_delta(&p->stats, raw_buf, p->previous_raw_buf,
+							     width, height, &p->cfg_crop, p->cfg_fmt,
+							     "cut", err, err_cap);
+		}
 		return nr_img_stats_record_delta(&p->stats, p->inner_buf, p->previous_inner_buf,
 						 p->iw, p->ih, 3, "cut", err, err_cap);
 	}
@@ -2847,8 +2923,11 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 				xmx_abort(); goto fail;
 			}
 		}
-		if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0) {
-			xmx_abort(); goto fail;
+		int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih && !follow) ? 1 : 0;
+		if (!raw_cut) {
+			if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0) {
+				xmx_abort(); goto fail;
+			}
 		}
 		if (follow) {
 			if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
@@ -2861,8 +2940,13 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 				xmx_abort(); goto fail;
 			}
 		} else if (p->history_frames > 0) {
-			if (nr_img_stats_record_delta(&p->stats, p->inner_buf, p->previous_inner_buf,
-						      p->iw, p->ih, 3, "cut", err, err_cap) != 0) {
+			int drc = raw_cut
+				? nr_img_stats_record_raw_delta(&p->stats, raw_buf, p->previous_raw_buf,
+								width, height, &crop, vk_format,
+								"cut", err, err_cap)
+				: nr_img_stats_record_delta(&p->stats, p->inner_buf, p->previous_inner_buf,
+							    p->iw, p->ih, 3, "cut", err, err_cap);
+			if (drc != 0) {
 				xmx_abort(); goto fail;
 			}
 		}
@@ -2895,8 +2979,13 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 		if (!has_cut) cut = 0.0;
 	} else {
 		if (p->history_frames > 0) {
-			if (nr_img_stats_eval_delta(&p->stats, p->iw, p->ih, 3, "cut", 1,
-						    (double)live->cut_limit, &cut, err, err_cap) != 0)
+			int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih) ? 1 : 0;
+			int erc = raw_cut
+				? nr_img_stats_eval_raw_delta(&p->stats, p->aw, p->ah, "cut", 1,
+							      (double)live->cut_limit, &cut, err, err_cap)
+				: nr_img_stats_eval_delta(&p->stats, p->iw, p->ih, 3, "cut", 1,
+							  (double)live->cut_limit, &cut, err, err_cap);
+			if (erc != 0)
 				goto fail;
 		}
 		history = (live->temporal > 0.0f && p->history_frames > 0 &&

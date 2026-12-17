@@ -305,7 +305,8 @@ class GPUImagePipeline:
         # The stats' scratch the captured passes read and write, made now at its final size: a
         # later, larger one would move under them. Their ids are in the key besides.
         channels=4 if self.rt.compact_head else 16
-        counts={"cut":-(-iw*ih*3//1024),"change":-(-aw*ah*3//1024),
+        raw_cut=self._raw_mode and self._same_extent and follower is None
+        counts={"cut":-(-iw*ih//1024) if raw_cut else -(-iw*ih*3//1024),"change":-(-aw*ah*3//1024),
                 "head":-(-self.geometry.network_width*self.geometry.network_height*channels//1024)}
         if follower is not None:
             counts.update(follow_share=-(-iw*ih//1024),follow_apart=-(-iw*ih*3//1024))
@@ -339,14 +340,20 @@ class GPUImagePipeline:
         last output resampled, both follow passes and the follower's cut test, where the cut was."""
         self.stats.record_region_check(raw,width,height)
         if not self._raw_mode or self.change_metric: self.decode.record(raw,self.active)
-        self.inner_decode.record(raw,self.inner)
+        raw_cut=self._raw_mode and self._same_extent and motion is None
+        if not raw_cut: self.inner_decode.record(raw,self.inner)
         if motion is not None:
             follower=self.follower
             self.history_resize.record(self.previous_neural,follower.resampled)
             follower.record(motion,neural=self.previous_neural,previous=self.previous_active,active=self.active,
                             previous_inner=self.previous_inner,inner=self.inner,active_pass=False)
             follower.record_cut(self.stats,self.inner)
-        elif cut: self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
+        elif cut:
+            if raw_cut:
+                self.stats.record_delta(raw,self.previous_raw,width,height,slot="cut",
+                                        raw_bounds=self.key[3],vk_format=self.key[2])
+            else:
+                self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
 
     def _record_pre(self, raw, live, history, follow=False):
         """`follow`: the history the follower resampled along the motion in the first submission."""
@@ -660,7 +667,8 @@ class GPUImagePipeline:
             holds=self.stats.record_region_check(raw,width,height) if check else None
             # Without motion only the change metric reads the frame as float32 at its full extent.
             if not raw_mode or self.change_metric: self.decode.record(raw,self.active)
-            self.inner_decode.record(raw,self.inner)
+            raw_cut=raw_mode and self._same_extent and not follow
+            if not raw_cut: self.inner_decode.record(raw,self.inner)
             cut_of=None
             if follow:
                 self.history_resize.record(self.previous_neural,follower.resampled)
@@ -669,7 +677,11 @@ class GPUImagePipeline:
                                 active_pass=not FOLLOW_IN_COMPOSE)
                 cut_of=follower.record_cut(self.stats,self.inner)
             elif self.history_frames:
-                cut_of=self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
+                if raw_cut:
+                    cut_of=self.stats.record_delta(raw,self.previous_raw,width,height,slot="cut",
+                                                   raw_bounds=crop,vk_format=fmt)
+                else:
+                    cut_of=self.stats.record_delta(self.inner,self.previous_inner,iw,ih,slot="cut")
             if joined_first: own.submit_first(self.rt)
             else: self.rt.submit()
             first=False

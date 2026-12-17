@@ -500,6 +500,38 @@ class DeviceChecks(unittest.TestCase):
                 self.assertEqual(want>0,min(height,width)>=7,(height,width,want))
             finally: buffer.free()
 
+    def test_device_raw_delta_matches_decoded_float_delta(self):
+        """Mode 7 raw active-region delta matches float32 decoded delta for RGBA8/BGRA8 and A2B10G10R10."""
+        rng=np.random.default_rng(707)
+        for height,width,bounds,vk_format in ((37,53,(0,37,0,53),44),(64,96,(5,59,7,89),37),
+                                              (48,72,(4,44,6,66),64)):
+            top,bottom,left,right=bounds
+            a=rng.integers(0,1<<32,(height,width),dtype=np.uint32)
+            b=a.copy()
+            change=rng.random((height,width))<.65
+            b[change]=rng.integers(0,1<<32,int(change.sum()),dtype=np.uint32)
+            fa=nr_daemon.decode(a.tobytes(),width,height,vk_format)[top:bottom,left:right]
+            fb=nr_daemon.decode(b.tobytes(),width,height,vk_format)[top:bottom,left:right]
+            expected=float(np.abs(fa-fb).mean(dtype=np.float64))
+            ba=self.rt.buffer(a.size,np.uint32,kind=X.DEVICE).upload(a)
+            bb=self.rt.buffer(b.size,np.uint32,kind=X.DEVICE).upload(b)
+            try:
+                self.rt.begin()
+                read=self.stats.record_delta(ba,bb,width,height,slot="raw_cut",
+                                             raw_bounds=bounds,vk_format=vk_format)
+                self.rt.submit()
+                aw,ah=right-left,bottom-top
+                old=self.stats._exact_delta(aw*ah*3,(aw*ah+1023)//1024,self.stats.slots["raw_cut"][0])
+                self.assertAlmostEqual(old,expected,places=6)
+                got=read(decision_threshold=old)
+                self.assertTrue(self.stats.last_delta_fallback)
+                self.assertEqual(got,old)
+                got_fast=read(decision_threshold=old+0.25)
+                self.assertFalse(self.stats.last_delta_fallback)
+                self.assertAlmostEqual(got_fast,old,places=10)
+            finally:
+                ba.free();bb.free()
+
 
 if __name__=="__main__":
     host_only="--host-only" in sys.argv

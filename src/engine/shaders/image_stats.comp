@@ -36,8 +36,51 @@ vec2 add_pair(vec2 a,vec2 b) {
 
 #include "image_mask.glsl"
 
+float decoded_byte(uint value) {
+    if(value==0u) return 0.0;
+    uint highest=uint(findMSB(value));
+    uint repeated=value*0x01010101u;
+    uint mantissa=(repeated>>(highest+1u))+((repeated>>highest)&1u);
+    return uintBitsToFloat(((highest+119u)<<23u)+(mantissa-0x800000u));
+}
+
 void main() {
     uint lane=gl_LocalInvocationID.x;
+    if(p.mode==7u) {
+        // Active-region mean absolute difference straight from two raw pixel buffers (RGBA8/BGRA8
+        // or A2B10G10R10 when channels==10): avoids decoding a 1:1 full-scale float32 inner copy.
+        uint aw=p.right-p.left,ah=p.bottom-p.top,pixels=aw*ah;
+        uint start=gl_WorkGroupID.x*1024u+lane;
+        bool ten=p.channels==10u;
+        precise float value=0.0;
+        for(uint k=0u;k<4u;k++) {
+            uint idx=start+k*256u;
+            if(idx<pixels) {
+                uint py=idx/aw,px=idx-py*aw;
+                uint at=(p.top+py)*p.width+p.left+px;
+                uint wa=U(p.a).v[at],wb=U(p.b).v[at];
+                if(wa!=wb) {
+                    if(ten) {
+                        value+=abs(decoded_ten(wa&1023u)-decoded_ten(wb&1023u));
+                        value+=abs(decoded_ten((wa>>10u)&1023u)-decoded_ten((wb>>10u)&1023u));
+                        value+=abs(decoded_ten((wa>>20u)&1023u)-decoded_ten((wb>>20u)&1023u));
+                    } else {
+                        value+=abs(decoded_byte(wa&255u)-decoded_byte(wb&255u));
+                        value+=abs(decoded_byte((wa>>8u)&255u)-decoded_byte((wb>>8u)&255u));
+                        value+=abs(decoded_byte((wa>>16u)&255u)-decoded_byte((wb>>16u)&255u));
+                    }
+                }
+            }
+        }
+        sums[lane]=value;
+        barrier();
+        for(uint step=128u;step>0u;step>>=1u) {
+            if(lane<step) sums[lane]+=sums[lane+step];
+            barrier();
+        }
+        if(lane==0u) O(p.outbuf).v[gl_WorkGroupID.x]=floatBitsToUint(sums[0]);
+        return;
+    }
     if(p.mode==6u) {
         // The interface mask's held pixels inside the active region (bounds: top, bottom, left,
         // right), counted into the mask buffer's first word: `a` the mask buffer, the extent the

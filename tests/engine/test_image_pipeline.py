@@ -292,20 +292,24 @@ class HostChecks(unittest.TestCase):
         self.assertIs(pipe.compose.calls[-1]["previous"],pipe.active)   # traded places since
 
     def test_same_extent_skips_history_resize(self):
-        """At 1:1 (active == inner), prep reads previous_neural directly without an identity resize."""
+        """At 1:1 (active == inner), prep reads previous_neural directly and raw_mode skips inner_decode."""
         pipe,live=self.pipe,settings(render_scale=1.0)
-        resizes=[]
+        resizes,inner_decodes=[],[]
         pipe.process_device(self.raw,256,192,37,live)
         pipe.history_resize.record=lambda *args: resizes.append(args)
+        pipe.inner_decode.record=lambda *args: inner_decodes.append(args)
         previous=pipe.previous_neural
         pipe.process_device(self.raw,256,192,37,live)
         self.assertFalse(resizes)
+        self.assertFalse(inner_decodes)
         self.assertIs(pipe.prep.calls[-1]["history"],previous)
         live_scaled=settings(render_scale=0.5)
         pipe.process_device(self.raw,256,192,37,live_scaled)
         pipe.history_resize.record=lambda *args: resizes.append(args)
+        pipe.inner_decode.record=lambda *args: inner_decodes.append(args)
         pipe.process_device(self.raw,256,192,37,live_scaled)
         self.assertEqual(len(resizes),1)
+        self.assertEqual(len(inner_decodes),1)
         self.assertIs(pipe.prep.calls[-1]["history"],pipe.history_inner)
 
     def test_change_metric_off_records_neither_the_copy_nor_its_reduction(self):
