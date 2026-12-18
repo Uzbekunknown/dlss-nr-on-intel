@@ -80,7 +80,11 @@ ms less a frame at 1440p and 15 at 4K, 2026-11-22). The proxy reads the render s
 daemon's settings and the panel once a second, so the panel's slider works as before. Not with the
 edit cache or an 8-bit output. `mode=deferred`, which setup does not offer, lets a second XeSS
 context of the proxy's own enlarge NR's answer to the render-size colour; it leaves halos at edges,
-as `mode=before` does.
+as `mode=before` does. An XeSS output in `R16G16B16A16_FLOAT` is read and updated in place through
+a typed UAV (`shrink_texture=0` keeps the two full-size copies of before); the game's motion
+vectors are followed in `R16G16_FLOAT` and `R16G16B16A16_FLOAT`. A session's first frame goes to
+the daemon without the game's queue waiting for it (`prime`, on unless `prime=0`): the daemon
+prepares for the frame's size in 0.3-1.5 s, and the game goes on without NR until it is done.
 
 **Experimental; first run on Windows on 2026-09-29/30** (Arc 140V, Intel's driver 101.8991,
 then 101.9033). The compute side builds and runs there, and since PR #3 joined (2026-10-02) the

@@ -234,6 +234,17 @@ If the format or driver lacks typed UAV loads and stores, the proxy uses the
 existing copy path. To compare or troubleshoot, set `shrink_texture=0` in
 `nr-xess.txt` beside the game and restart. This keeps the same render scale.
 
+The daemon needs 0.3–1.5 s for the first frame of each session while it
+prepares for the frame size. The proxy hands that frame over without making
+the game wait, and the game runs without NR until the daemon is ready.
+`nr-xess.log` then says `the daemon has made its first frame of the session`.
+Set `prime=0` in `nr-xess.txt` to wait for that frame as older versions did.
+
+The proxy follows the game's motion vectors in `R16G16_FLOAT` or
+`R16G16B16A16_FLOAT` (Cyberpunk 2077 uses the latter), so the daemon's history
+follows the picture. `nr-xess.log` names their format in `following motion
+vectors`, and the daemon's frame lines say `history=moved`.
+
 On a normal D3D12 frame, Setup and `work\nr_daemon.log` separate two intervals.
 
 - `ready_wait` measures how long the daemon waited for the game to finish the

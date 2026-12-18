@@ -248,8 +248,14 @@ static struct {
 	 * with the edit cache, nor an 8-bit output. Read once, as the mode is. */
 	int shrink;
 	int shrink_texture;  /* direct access to XeSS's FP16 output when typed UAV loads are available */
+	/* A session's first frame costs the daemon 0.3 s offline and 1.4 s beside Cyberpunk 2077
+	 * (its passes and buffers made for the frame's size; 2026-12-19). With `prime`, that frame is
+	 * handed over without the game's queue waiting for the answer, and frames go to the upscaler
+	 * whole until the daemon is done with it: NR starts that much later instead of the game
+	 * stopping for it. With mode=after or mode=before, not with the edit cache or mode=deferred. */
+	int prime;
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1, 1 };
+	     20.0f, 0, 0, 0.000732f, 1, 1, 1 };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -322,6 +328,8 @@ static void read_settings(int first)
 			config.shrink = atoi(value) != 0;
 		else if (!strcmp(line, "shrink_texture") && first)
 			config.shrink_texture = atoi(value) != 0;
+		else if (!strcmp(line, "prime") && first)
+			config.prime = atoi(value) != 0;
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
@@ -1231,6 +1239,7 @@ static struct {
 	/* the game's motion vectors, copied every frame: this frame's and the last one's */
 	UINT motion_width, motion_height;
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT motion_footprint;
+	DXGI_FORMAT motion_format;   /* R16G16_FLOAT, or R16G16B16A16_FLOAT with x and y in its first word */
 	ID3D12Resource *motion[2];
 	int motion_next;             /* the one this frame's copy goes to */
 	int motion_previous;         /* the other holds the last frame's */
@@ -1589,6 +1598,7 @@ static void release_motion(void)
 	drop(&nr.motion[0]);
 	drop(&nr.motion[1]);
 	nr.motion_width = nr.motion_height = 0;
+	nr.motion_format = DXGI_FORMAT_UNKNOWN;
 	nr.motion_previous = 0;
 }
 
@@ -1812,6 +1822,7 @@ static struct {
 	wchar_t dir[MAX_PATH];
 	HANDLE wake, thread;
 	UINT width, height, motion_width, motion_height;
+	UINT64 bytes, motion_bytes;  /* the buffers' sizes: a format of another size needs new ones */
 	ID3D12Resource *colour[RECORD_SLOTS], *motion[RECORD_SLOTS];
 	struct {
 		volatile LONG full;
@@ -1842,7 +1853,11 @@ static void record_write(int s)
 	ID3D12Resource *parts[2] = { rec.colour[s], rec.motion[s] };
 	const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout[2] = { &nr.footprint, &nr.motion_footprint };
 	UINT rows[2] = { rec.height, rec.motion_height };
-	UINT row_bytes[2] = { rec.width * nr.texel, rec.motion_width * 4 };
+	/* R16G16B16A16_FLOAT vectors are written as R16G16_FLOAT, their first word, which is what a
+	 * recording holds and replay_nr_xess reads */
+	UINT vector_bytes = nr.motion_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+	UINT row_bytes[2] = { rec.width * nr.texel, rec.motion_width * vector_bytes };
+	uint32_t *narrow = vector_bytes == 8 ? malloc((size_t)rec.motion_width * 4) : NULL;
 	for (int i = 0; i < 2; i++) {
 		const uint8_t *mapped = NULL;
 		/* To the last row's last texel: the colour's buffer ends there, short of a whole
@@ -1857,11 +1872,18 @@ static void record_write(int s)
 		}
 		for (UINT y = 0; y < rows[i]; y++) {
 			DWORD written;
-			WriteFile(file, mapped + layout[i]->Offset + (size_t)y * layout[i]->Footprint.RowPitch,
-				  row_bytes[i], &written, NULL);
+			const uint8_t *row = mapped + layout[i]->Offset + (size_t)y * layout[i]->Footprint.RowPitch;
+			if (i == 1 && vector_bytes == 8) {
+				if (!narrow) break;
+				for (UINT x = 0; x < rec.motion_width; x++) memcpy(narrow + x, row + (size_t)x * 8, 4);
+				WriteFile(file, narrow, rec.motion_width * 4, &written, NULL);
+			} else {
+				WriteFile(file, row, row_bytes[i], &written, NULL);
+			}
 		}
 		ID3D12Resource_Unmap(parts[i], 0, &none);
 	}
+	free(narrow);
 	CloseHandle(file);
 	char line[160];
 	snprintf(line, sizeof line, "%u %u %.6f %.6f %.6f %u\n", rec.slot[s].index, rec.slot[s].sequence,
@@ -1888,16 +1910,16 @@ static int record_start(int frames, UINT motion_width, UINT motion_height)
 {
 	for (int s = 0; s < RECORD_SLOTS; s++)          /* the last recording's writes are done */
 		for (int waited = 0; rec.slot[s].full && waited < 5000; waited++) Sleep(1);
+	UINT64 motion_bytes = nr.motion_footprint.Offset + (UINT64)motion_height * nr.motion_footprint.Footprint.RowPitch;
 	if (rec.width != nr.width || rec.height != nr.height || rec.motion_width != motion_width
-	    || rec.motion_height != motion_height) {
+	    || rec.motion_height != motion_height || rec.bytes != nr.bytes || rec.motion_bytes != motion_bytes) {
 		for (int s = 0; s < RECORD_SLOTS; s++) {
 			drop(&rec.colour[s]);
 			drop(&rec.motion[s]);
 			rec.colour[s] = make_buffer(D3D12_HEAP_TYPE_READBACK, nr.bytes, D3D12_RESOURCE_FLAG_NONE,
 						    D3D12_RESOURCE_STATE_COPY_DEST);
-			rec.motion[s] = make_buffer(D3D12_HEAP_TYPE_READBACK,
-				nr.motion_footprint.Offset + (UINT64)motion_height * nr.motion_footprint.Footprint.RowPitch,
-				D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+			rec.motion[s] = make_buffer(D3D12_HEAP_TYPE_READBACK, motion_bytes, D3D12_RESOURCE_FLAG_NONE,
+						    D3D12_RESOURCE_STATE_COPY_DEST);
 			if (!rec.colour[s] || !rec.motion[s]) {
 				rec.width = 0;
 				return 0;
@@ -1907,6 +1929,8 @@ static int record_start(int frames, UINT motion_width, UINT motion_height)
 		rec.height = nr.height;
 		rec.motion_width = motion_width;
 		rec.motion_height = motion_height;
+		rec.bytes = nr.bytes;
+		rec.motion_bytes = motion_bytes;
 	}
 	SYSTEMTIME t;
 	GetLocalTime(&t);
@@ -1957,9 +1981,11 @@ static void flush(ID3D12GraphicsCommandList *list, struct batch *b)
 }
 
 /* The region of the motion texture XeSS reads: the output's size with high-resolution
- * vectors, the colour's otherwise. 0 when the vectors cannot be followed here. */
+ * vectors, the colour's otherwise, and its format. 0 when the vectors cannot be followed here.
+ * R16G16_FLOAT, or R16G16B16A16_FLOAT, whose first two channels are the vector (Cyberpunk 2077
+ * hands XeSS its vectors so): both have x and y as halves in a texel's first word. */
 static int motion_region(const xess_d3d12_execute_params_t *p, UINT width, UINT height,
-			 UINT *motion_width, UINT *motion_height)
+			 UINT *motion_width, UINT *motion_height, DXGI_FORMAT *motion_format)
 {
 	static int told;
 	if (!p->pVelocityTexture) return 0;
@@ -1970,7 +1996,7 @@ static int motion_region(const xess_d3d12_execute_params_t *p, UINT width, UINT 
 		w = xess.output.x;
 		h = xess.output.y;
 	}
-	if (desc.Format != DXGI_FORMAT_R16G16_FLOAT || !w || !h
+	if ((desc.Format != DXGI_FORMAT_R16G16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) || !w || !h
 	    || (UINT64)p->inputMotionVectorBase.x + w > desc.Width
 	    || (UINT64)p->inputMotionVectorBase.y + h > desc.Height) {
 		if (!told++)
@@ -1982,20 +2008,30 @@ static int motion_region(const xess_d3d12_execute_params_t *p, UINT width, UINT 
 	}
 	*motion_width = w;
 	*motion_height = h;
+	*motion_format = desc.Format;
 	return 1;
 }
 
-/* Two buffers for the vectors, sized to their region; the trackers start over with them. */
-static int ensure_motion(UINT width, UINT height)
+/* The vectors' row pitch as the passes take it (nr_xess.hlsl `vector_in`), with the texel's size
+ * in its low byte, which a D3D12 row pitch leaves free (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, 256):
+ * 1 for R16G16B16A16_FLOAT's eight bytes. */
+static uint32_t motion_pitch_word(void)
 {
-	if (width == nr.motion_width && height == nr.motion_height) return 0;
+	return nr.motion_footprint.Footprint.RowPitch | (nr.motion_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u);
+}
+
+/* Two buffers for the vectors, sized to their region and laid out in their format; the trackers
+ * start over with them. */
+static int ensure_motion(UINT width, UINT height, DXGI_FORMAT format)
+{
+	if (width == nr.motion_width && height == nr.motion_height && format == nr.motion_format) return 0;
 	if (nr.marker && !wait_for(nr.sequence, 1000))
 		say("the GPU had not finished with the old motion buffers after 1 s; going on\n");
 	release_motion();
 	for (int t = 0; t < TRACKERS; t++) nr.tracker[t].live = 0;
 	D3D12_RESOURCE_DESC desc = {
 		.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height,
-		.DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16_FLOAT,
+		.DepthOrArraySize = 1, .MipLevels = 1, .Format = format,
 		.SampleDesc = { 1, 0 },
 	};
 	UINT rows;
@@ -2010,8 +2046,9 @@ static int ensure_motion(UINT width, UINT height)
 		}
 	nr.motion_width = width;
 	nr.motion_height = height;
-	say("following motion vectors %ux%u; velocity scale (%g, %g), jitter scale (%g, %g)\n",
-	    width, height, xess.velocity[0], xess.velocity[1], xess.jitter[0], xess.jitter[1]);
+	nr.motion_format = format;
+	say("following motion vectors %ux%u, format %d; velocity scale (%g, %g), jitter scale (%g, %g)\n",
+	    width, height, format, xess.velocity[0], xess.velocity[1], xess.jitter[0], xess.jitter[1]);
 	return 0;
 }
 
@@ -2099,8 +2136,9 @@ static ID3D12Resource *record(ID3D12GraphicsCommandList *list, const xess_d3d12_
 		return NULL;
 	}
 	UINT motion_width = 0, motion_height = 0;
-	int warp = config.warp && motion_region(p, width, height, &motion_width, &motion_height)
-		   && ensure_motion(motion_width, motion_height) == 0;
+	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
+	int warp = config.warp && motion_region(p, width, height, &motion_width, &motion_height, &motion_format)
+		   && ensure_motion(motion_width, motion_height, motion_format) == 0;
 	float jitter[2] = { p->jitterOffsetX * xess.jitter[0], p->jitterOffsetY * xess.jitter[1] };
 	int recording = 0, slot = 0;
 	LONG asked = InterlockedExchange(&record_asked, 0);
@@ -2309,7 +2347,7 @@ static ID3D12Resource *record(ID3D12GraphicsCommandList *list, const xess_d3d12_
 	if (jobs) {
 		struct constants k = {
 			.width = width, .height = height,
-			.motion_pitch = nr.motion_footprint.Footprint.RowPitch,
+			.motion_pitch = motion_pitch_word(),
 			.motion_size = { motion_width, motion_height },
 			.motion_scale = { xess.velocity[0] * width / motion_width,
 					  xess.velocity[1] * height / motion_height },
@@ -2372,7 +2410,7 @@ static ID3D12Resource *record(ID3D12GraphicsCommandList *list, const xess_d3d12_
 			.jitter = { jitter[0], jitter[1] }, .vectors = (uint32_t)warp,
 		};
 		if (warp) {             /* REDUCE and APPLY fill by the vectors too */
-			k.motion_pitch = nr.motion_footprint.Footprint.RowPitch;
+			k.motion_pitch = motion_pitch_word();
 			k.motion_size[0] = motion_width;
 			k.motion_size[1] = motion_height;
 			k.motion_scale[0] = xess.velocity[0] * width / motion_width;
@@ -2528,6 +2566,7 @@ struct handover {
 	uint64_t value, session, previous;
 	int reset;
 	int shrunk;                    /* `shrink` made the frame: the daemon takes it at scale 1 */
+	int prime;                     /* the session's first frame: the game's queue does not wait for it */
 	LARGE_INTEGER queued;
 };
 
@@ -2565,6 +2604,9 @@ static struct {
 	uint64_t calls, last_call;   /* executes so far, and the one that handed `last` over */
 	float last_jitter[2];        /* that frame's jitter */
 	int followed;                /* that frame carries offsets for the daemon's history */
+	int primed;                  /* `prime`: 0 none yet, 1 the first frame handed over, 2 answered */
+	uint64_t prime_value;        /* that frame's V */
+	int prime_gap;               /* frames went whole after it: the next handed over starts the history */
 	char said[384];              /* the last reason a frame went through whole */
 	uint32_t answered, declined, failed;
 	uint64_t window_start, window_frames;
@@ -2751,8 +2793,9 @@ static void run_between(void *user, ID3D12CommandQueue *queue)
 	ReleaseSRWLockExclusive(&cut.lock);
 	if (room) {
 		SetEvent(cut.wake);
-		/* the continuation waits for the daemon's V + 1: its answer, or its word there is none */
-		ID3D12CommandQueue_Wait(queue, h->fence, h->value + 1);
+		/* the continuation waits for the daemon's V + 1: its answer, or its word there is none;
+		 * not for a session's first frame (`prime`), whose answer nothing reads */
+		if (!h->prime) ID3D12CommandQueue_Wait(queue, h->fence, h->value + 1);
 	} else {
 		/* the daemon is sixteen frames behind: this one goes on unanswered */
 		ID3D12CommandQueue_Signal(queue, h->fence, h->value + 1);
@@ -2823,6 +2866,7 @@ static int cut_reopen(void)
 	HRESULT hr = nr_gpu_d3d12_renew_fence(&cut.gpu);
 	cut.gpu.session = cut.session = session;
 	cut.last = cut.last_call = 0;
+	cut.primed = cut.prime_gap = 0;
 	InterlockedExchange(&cut.hello, 0);
 	InterlockedExchange(&cut.broken, 0);
 	cut.retry = 0;
@@ -2854,6 +2898,7 @@ static int cut_rebuild(ID3D12Device *device, UINT width, UINT height, DXGI_FORMA
 	HRESULT hr = nr_gpu_d3d12_open(&cut.gpu, device, width, height, 37, session, 1);
 	if (SUCCEEDED(hr)) cut.session = cut.gpu.session;
 	cut.last = cut.last_call = 0;   /* a new session's frames lead back to none of the old's */
+	cut.primed = cut.prime_gap = 0;
 	ReleaseSRWLockExclusive(&cut.lock);
 	if (FAILED(hr)) {
 		say("could not make the buffers and fence the daemon shares (0x%08lx)\n", (unsigned long)hr);
@@ -2893,6 +2938,7 @@ static void bind_cut(ID3D12GraphicsCommandList *list, const struct cut_constants
 /* What one execute gives the cache, worked out by after_upscale. */
 struct cache_frame {
 	UINT motion_width, motion_height;    /* the vectors' region */
+	DXGI_FORMAT motion_format;           /* ... and their format (motion_region) */
 	D3D12_RESOURCE_STATES vectors_at, depth_at;
 	ID3D12Resource *depth;               /* the game's depth to copy and read, or NULL */
 	UINT depth_base[2], depth_size[2];   /* the region of it the upscaler reads */
@@ -3174,7 +3220,7 @@ static struct constants cache_constants(const xess_d3d12_execute_params_t *p, co
 		.width = nr.width, .height = nr.height, .pitch = nr.footprint.Footprint.RowPitch,
 		.kind = (uint32_t)nr.kind, .white = white, .strength = config.strength,
 		.change_pitch = nr.width * 16, .warp = 1,
-		.motion_pitch = nr.motion_footprint.Footprint.RowPitch,
+		.motion_pitch = motion_pitch_word(),
 		.motion_size = { f->motion_width, f->motion_height },
 		.motion_scale = { xess.velocity[0] * nr.width / f->motion_width,
 				  xess.velocity[1] * nr.height / f->motion_height },
@@ -4044,6 +4090,19 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		}
 		return NULL;
 	}
+	/* `prime`: the session's first frame is with the daemon, which reads the input until its V + 1;
+	 * frames go whole until then, and the first handed over after them starts the daemon's
+	 * history again. */
+	if (cut.primed == 1) {
+		if (ID3D12Fence_GetCompletedValue(cut.gpu.fence) < cut.prime_value + 1) {
+			cut.prime_gap = 1;
+			cut_said("the daemon is preparing for this session's frames (its first frame)");
+			return NULL;
+		}
+		cut.primed = 2;
+		say("the daemon has made its first frame of the session; NR is on\n");
+	}
+	int prime = config.prime && cut.primed == 0 && !f && variant != CUT_DEFERRED;
 	char why[160];
 	ID3D12DescriptorHeap *texture = shrink && frame_at == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
 		? texture_view(frame, &desc) : NULL;
@@ -4064,7 +4123,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	 * is a plain cut, and the cache starts over at the next refresh. */
 	if (f && after) {
 		UINT had_width = nr.motion_width, had_height = nr.motion_height;
-		if ((!cache.ready && cache_build() != 0) || ensure_motion(f->motion_width, f->motion_height) != 0) {
+		if ((!cache.ready && cache_build() != 0) || ensure_motion(f->motion_width, f->motion_height, f->motion_format) != 0) {
 			f = NULL;
 		} else if (had_width != nr.motion_width || had_height != nr.motion_height) {
 			cache.newest = cache.older = -1;   /* the vectors' buffers are new: nothing to follow */
@@ -4086,6 +4145,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	 * vectors, and its own history, say where. With the cache, the frame NR was given before is
 	 * the newest change's, and its tracker says where, when every execute since followed it. */
 	UINT motion_width = 0, motion_height = 0;
+	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
 	int follow;
 	if (f) {
 		motion_width = f->motion_width;
@@ -4094,8 +4154,8 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 			 && !p->resetHistory;
 	} else {
 		follow = config.motion_history && cut.last && cut.last_call == call - 1 && !p->resetHistory
-			 && motion_region(p, render_width, render_height, &motion_width, &motion_height)
-			 && ensure_motion(motion_width, motion_height) == 0;
+			 && motion_region(p, render_width, render_height, &motion_width, &motion_height, &motion_format)
+			 && ensure_motion(motion_width, motion_height, motion_format) == 0;
 	}
 	AcquireSRWLockExclusive(&cut.lock);
 	uint64_t value = nr_gpu_d3d12_next(&cut.gpu);
@@ -4110,7 +4170,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		.previous_jitter = { cut.last_jitter[0], cut.last_jitter[1] },
 	};
 	if (follow) {
-		k.motion_pitch = nr.motion_footprint.Footprint.RowPitch;
+		k.motion_pitch = motion_pitch_word();
 		k.motion_size[0] = motion_width;
 		k.motion_size[1] = motion_height;
 		k.motion_scale[0] = xess.velocity[0] * width / motion_width;
@@ -4228,8 +4288,10 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	h->value = value;
 	h->session = cut.session;
 	h->previous = follow ? cut.last : 0;
-	h->reset = p->resetHistory != 0;
+	/* after frames that went whole while the daemon made its first, its history starts again */
+	h->reset = p->resetHistory != 0 || (cut.prime_gap && !follow);
 	h->shrunk = shrink;
+	h->prime = prime;
 	if (!nr_split_cut(list, run_between, drop_handover, h, state, why, sizeof why)) {
 		ID3D12Fence_Release(h->fence);
 		free(h);
@@ -4245,6 +4307,16 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	cut.last_jitter[1] = jitter[1];
 	cut.followed = follow;
 	cut.said[0] = '\0';
+	cut.prime_gap = 0;
+	if (prime) {
+		/* the daemon makes this frame while the game goes on; its answer is not laid on */
+		cut.primed = 1;
+		cut.prime_value = value;
+		cut_now = 0;
+		if (texture) nr_split_snapshot_free(state);   /* nothing of ours on the continuation */
+		say("the session's first frame is handed to the daemon without the game waiting for it\n");
+		return NULL;
+	}
 	cut_now = 1;
 	if (variant == CUT_DEFERRED) {
 		own_lay(l, p, &k, call);
@@ -4365,7 +4437,8 @@ static int record_carry(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 	/* anything new about the frame or its vectors is the cut's to set up */
 	if (!cache.ready || cache.newest < 0 || device != nr.device || width != nr.width || height != nr.height
 	    || desc.Format != nr.format || (UINT64)base.x + width > desc.Width || (UINT64)base.y + height > desc.Height
-	    || f->motion_width != nr.motion_width || f->motion_height != nr.motion_height)
+	    || f->motion_width != nr.motion_width || f->motion_height != nr.motion_height
+	    || f->motion_format != nr.motion_format)
 		return 0;
 	if (f->depth && !ensure_depth(f->depth)) f->depth = NULL;
 	char why[160];
@@ -4603,6 +4676,7 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 {
 	int chained = cache.chain && cache.chain + 1 == upscales;
 	UINT motion_width = 0, motion_height = 0;
+	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
 	D3D12_RESOURCE_DESC colour_desc;
 	/* the cache's passes work in scene light: a display picture gets NR on every frame */
 	int display = 0;
@@ -4621,9 +4695,9 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 		ID3D12Resource_GetDesc(p->pColorTexture, &colour_desc);
 		UINT render_width = p->inputWidth ? p->inputWidth : (UINT)colour_desc.Width;
 		UINT render_height = p->inputHeight ? p->inputHeight : colour_desc.Height;
-		if (motion_region(p, render_width, render_height, &motion_width, &motion_height)) {
+		if (motion_region(p, render_width, render_height, &motion_width, &motion_height, &motion_format)) {
 			struct cache_frame f = {
-				.motion_width = motion_width, .motion_height = motion_height,
+				.motion_width = motion_width, .motion_height = motion_height, .motion_format = motion_format,
 				.vectors_at = vectors_at, .depth_at = depth_at, .chained = chained,
 			};
 			cache.reversed = reversed;

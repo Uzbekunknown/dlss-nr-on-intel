@@ -170,7 +170,10 @@ cbuffer Constants : register(b0)
 float2 vector_in(ByteAddressBuffer vectors_of, float2 u)
 {
     int2 t = clamp(int2(floor((u + 0.5) * motion_texels)), 0, int2(motion_size) - 1);
-    uint v = vectors_of.Load(t.y * motion_pitch + t.x * 4);
+    /* motion_pitch's low byte, which a row pitch leaves free (nr_xess.c `motion_pitch_word`): 1
+     * for R16G16B16A16_FLOAT vectors, eight bytes a texel with x and y in the first word as
+     * R16G16_FLOAT has them */
+    uint v = vectors_of.Load(t.y * (motion_pitch & ~0xFFu) + t.x * ((motion_pitch & 1u) ? 8u : 4u));
     return float2(f16tof32(v), f16tof32(v >> 16)) * motion_scale;
 }
 
@@ -310,7 +313,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #ifdef CLAIM
 
-ByteAddressBuffer motion : register(t0);    /* this frame's vectors, R16G16_FLOAT */
+ByteAddressBuffer motion : register(t0);    /* this frame's vectors (vector_in reads their format) */
 RWByteAddressBuffer claims : register(u0);
 
 /* Each pixel of this frame claims the last frame's pixel nearest to where its surface was,
@@ -337,7 +340,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #ifdef TRACK
 
-ByteAddressBuffer motion : register(t0);    /* this frame's vectors, R16G16_FLOAT */
+ByteAddressBuffer motion : register(t0);    /* this frame's vectors (vector_in reads their format) */
 ByteAddressBuffer before : register(t1);    /* the tracker as of the last frame */
 ByteAddressBuffer claims : register(t2);    /* this frame's claims, when `vectors & 1` */
 ByteAddressBuffer last_motion : register(t3);  /* the last frame's vectors, when `vectors & 2` */
@@ -780,7 +783,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #ifdef MOTION
 
-ByteAddressBuffer motion : register(t0);       /* this frame's vectors, R16G16_FLOAT; the tracker with OPTION_TRACKED */
+ByteAddressBuffer motion : register(t0);       /* this frame's vectors (vector_in); the tracker with OPTION_TRACKED */
 RWByteAddressBuffer shared_input : register(u0);   /* the frame NR is given, then the offsets */
 
 /* For each pixel of the frame NR is given, the offset in its pixels to where its surface was

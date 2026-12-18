@@ -37,6 +37,7 @@
  *                       shrinks the output to the daemon's frame at its render scale (`shrink`)
  *     --no-shrink       mode=after's `shrink=0`: the daemon given the whole output
  *     --shrink-buffer   keep shrink but use the original full-resolution copies
+ *     --no-prime        the session's first frame waited for, as before `prime`
  *
  * Writes <out>\%04u.ppm: XeSS's output for each frame through the proxy's display encode,
  * so a change to the proxy can be seen, and compared with XeSS alone, without anyone
@@ -190,6 +191,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--times") && i + 1 < argc) times_path = argv[++i];
 		else if (!strcmp(argv[i], "--no-shrink")) config.shrink = 0;
 		else if (!strcmp(argv[i], "--shrink-buffer")) config.shrink_texture = 0;
+		else if (!strcmp(argv[i], "--no-prime")) config.prime = 0;
 		else if (!strcmp(argv[i], "--settings") && i + 1 < argc
 			 && MultiByteToWideChar(CP_UTF8, 0, argv[++i], -1, daemon_scale.path, MAX_PATH))
 			read_daemon_scale(1);
@@ -404,6 +406,14 @@ int main(int argc, char **argv)
 		uint64_t cut_value = cut.last;
 		int followed = cut.followed;
 		if (submit()) return 1;
+		/* a session's first frame (`prime`) goes on without its answer: the replay waits for the
+		 * daemon here, so that every run hands it the same frames */
+		if (cut.primed == 1) {
+			HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+			if (event && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, cut.prime_value + 1, event)))
+				WaitForSingleObject(event, 30000);
+			if (event) CloseHandle(event);
+		}
 		if (times) {
 			LARGE_INTEGER done;
 			QueryPerformanceCounter(&done);

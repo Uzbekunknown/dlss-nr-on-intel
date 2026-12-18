@@ -318,6 +318,15 @@ static void fill_motion(int x, int y, uint8_t *out, const void *how)
 	memcpy(out, v, 4);
 }
 
+/* fill_motion's vectors in R16G16B16A16_FLOAT, as Cyberpunk 2077 hands XeSS its vectors: the
+ * vector in the first two channels, the other two holding something else */
+static void fill_motion4(int x, int y, uint8_t *out, const void *how)
+{
+	fill_motion(x, y, out, how);
+	uint16_t rest[2] = { to_half(1000.0f), to_half(-7.5f) };
+	memcpy(out + 4, rest, 4);
+}
+
 /* Until the worker has published a change from a capture after `after` and is idle again. */
 static int wait_change(uint32_t after)
 {
@@ -942,8 +951,9 @@ static int run_rise(ID3D12Resource *still_motion)
 
 /* `record=2`: two frames on disk as the game handed them, the colour's rows and then the
  * vectors' rows, packed tight. In R11G11B10, whose rows a copy pads: the game's format, and
- * the one whose colour went missing from the first recording out of Hogwarts. */
-static int run_record(ID3D12Resource *motion)
+ * the one whose colour went missing from the first recording out of Hogwarts. Vectors handed
+ * in R16G16B16A16_FLOAT are written as R16G16_FLOAT, their first two channels. */
+static int run_record(ID3D12Resource *motion, const char *vectors_format)
 {
 	UINT texel;
 	int kind = kind_of(DXGI_FORMAT_R11G11B10_FLOAT, &texel), failures = 0;
@@ -961,8 +971,12 @@ static int run_record(ID3D12Resource *motion)
 		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 		if (submit()) return 1;
 	}
-	for (ULONGLONG until = GetTickCount64() + 10000;
-	     GetTickCount64() < until && (rec.left || rec.slot[0].full || rec.slot[1].full); Sleep(5)) {}
+	/* every slot: a second recording in the same run goes on from the slots the first used */
+	for (ULONGLONG until = GetTickCount64() + 10000; GetTickCount64() < until; Sleep(5)) {
+		int busy = rec.left != 0;
+		for (int s = 0; s < RECORD_SLOTS; s++) busy |= rec.slot[s].full != 0;
+		if (!busy) break;
+	}
 
 	size_t colour_bytes = (size_t)IN_W * IN_H * texel, motion_bytes = (size_t)MOTION_W * MOTION_H * 4;
 	uint8_t *data = malloc(colour_bytes + motion_bytes + 1);
@@ -1013,8 +1027,8 @@ static int run_record(ID3D12Resource *motion)
 	RemoveDirectoryW(L"test_nr_xess_recording");
 	config.record_dir[0] = '\0';
 	ID3D12Resource_Release(tex);
-	printf("%s recording: two frames of %dx%d R11G11B10 colour and %dx%d vectors, as handed\n",
-	       failures ? "FAIL" : "ok  ", IN_W, IN_H, MOTION_W, MOTION_H);
+	printf("%s recording: two frames of %dx%d R11G11B10 colour and %dx%d %s vectors, as handed\n",
+	       failures ? "FAIL" : "ok  ", IN_W, IN_H, MOTION_W, MOTION_H, vectors_format);
 	return failures != 0;
 }
 
@@ -1188,6 +1202,7 @@ static struct {
 	uint32_t shrunk_bytes;            /* run_shrink's frame, which a HELLO may name too */
 	uint32_t bytes;                   /* the session's frame */
 	int decline, down, dies, frames, hellos;
+	int delay_ms;                     /* how long the stand-in takes over a frame */
 	int reset;                        /* the last FRAME's reset (nr_gpu_wire.h) */
 	uint64_t input_alloc, previous;   /* the HELLO's input, the last FRAME's motion */
 	uint64_t session, released;       /* the session taken, the last one released */
@@ -1246,6 +1261,7 @@ static int stand_in_gpu(const struct nr_gpu_packet *p, struct nr_gpu_reply *repl
 							   stand.bytes + sizeof stamp);
 	}
 	ID3D12GraphicsCommandList_Close(stand.list);
+	if (stand.delay_ms) Sleep(stand.delay_ms);
 	ID3D12CommandQueue_Wait(stand.queue, cut.gpu.fence, value);
 	ID3D12CommandQueue_ExecuteCommandLists(stand.queue, 1, (ID3D12CommandList **)&stand.list);
 	ID3D12CommandQueue_Signal(stand.queue, cut.gpu.fence, value + 1);
@@ -1355,14 +1371,14 @@ static int run_cut(DXGI_FORMAT format, const char *name, float strength, int dec
  * each pixel's offset to where its surface was on the first â€” the game's vector, (3, -2)
  * pixels here, and the two frames' jitter â€” NaN where that was off screen, and names the first
  * frame in its FRAME. The first names none. */
-static int run_cut_motion(ID3D12Resource *motion)
+static int run_cut_motion(ID3D12Resource *motion, const char *name)
 {
 	UINT texel;
 	int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel), failures = 0;
 	struct colour_how how = { kind, 0, 0 };
 	ID3D12Resource *tex = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, texel, fill_colour, &how);
 	if (!tex) {
-		printf("FAIL cut, motion: no texture\n");
+		printf("FAIL %s: no texture\n", name);
 		return 1;
 	}
 	nr.width = 0;
@@ -1376,7 +1392,7 @@ static int run_cut_motion(ID3D12Resource *motion)
 		Sleep(20);
 	}
 	if (cut.hello != 2) {
-		printf("FAIL cut, motion: the session was not opened\n");
+		printf("FAIL %s: the session was not opened\n", name);
 		return 1;
 	}
 	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
@@ -1390,12 +1406,12 @@ static int run_cut_motion(ID3D12Resource *motion)
 	ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, 0, cut.gpu.input, cut.gpu.motion, bytes);
 	if (submit()) return 1;
 	if (stand.input_alloc != (UINT64)IN_W * IN_H * 4 + bytes) {
-		printf("FAIL cut, motion: the session's input is %llu bytes, with no room for the offsets\n",
+		printf("FAIL %s: the session's input is %llu bytes, with no room for the offsets\n", name,
 		       (unsigned long long)stand.input_alloc);
 		failures++;
 	}
 	if (named_first != 0 || !earlier || stand.previous != earlier) {
-		printf("FAIL cut, motion: the frames named %llu and %llu, not 0 and %llu\n",
+		printf("FAIL %s: the frames named %llu and %llu, not 0 and %llu\n", name,
 		       (unsigned long long)named_first, (unsigned long long)stand.previous,
 		       (unsigned long long)earlier);
 		failures++;
@@ -1411,7 +1427,7 @@ static int run_cut_motion(ID3D12Resource *motion)
 			int right = off ? isnan(o[0]) && isnan(o[1]) : o[0] == dx && o[1] == dy;
 			known += !off;
 			if (!right && wrong++ < 3)
-				printf("FAIL cut, motion: pixel (%d, %d) has (%g, %g)\n", x, y, o[0], o[1]);
+				printf("FAIL %s: pixel (%d, %d) has (%g, %g)\n", name, x, y, o[0], o[1]);
 		}
 	ID3D12Resource_Unmap(readback, 0, NULL);
 	ID3D12Resource_Release(readback);
@@ -1428,13 +1444,99 @@ static int run_cut_motion(ID3D12Resource *motion)
 	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 	if (submit()) return 1;
 	if (said_before != 2 || said != 3 || named_at_reset != 0 || stand.reset != 2) {
-		printf("FAIL cut, motion: the resets said %d, %d, %d over three frames (2, 3, 2), and the reset "
-		       "frame named %llu\n", said_before, said, stand.reset, (unsigned long long)named_at_reset);
+		printf("FAIL %s: the resets said %d, %d, %d over three frames (2, 3, 2), and the reset "
+		       "frame named %llu\n", name, said_before, said, stand.reset, (unsigned long long)named_at_reset);
 		failures++;
 	}
 	ID3D12Resource_Release(tex);
-	printf("%s cut, motion: (%.2f, %.2f) to the frame before over %d pixels, the rest off screen; "
-	       "the game's reset said on its frame alone\n", failures ? "FAIL" : "ok  ", dx, dy, known);
+	printf("%s %s: (%.2f, %.2f) to the frame before over %d pixels, the rest off screen; "
+	       "the game's reset said on its frame alone\n", failures ? "FAIL" : "ok  ", name, dx, dy, known);
+	return failures != 0;
+}
+
+/* `prime`: the session's first frame goes to the daemon without the game's queue waiting for its
+ * answer, and frames go to XeSS whole until the daemon is done with it; the first one handed over
+ * after those starts the daemon's history again, and its answer is laid on. The stand-in takes
+ * 400 ms over each frame while it is told to. */
+static int run_prime(void)
+{
+	const char *name = "prime";
+	UINT texel;
+	int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel), failures = 0;
+	struct colour_how how = { kind, 0, 0 };
+	ID3D12Resource *tex = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, texel, fill_colour, &how);
+	ID3D12Resource *out = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, texel, fill_colour, &how,
+					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	if (!tex || !out) {
+		printf("FAIL %s: no texture\n", name);
+		return 1;
+	}
+	xess_d3d12_init_params_t init = { .outputResolution = { IN_W, IN_H } };
+	xessD3D12Init((xess_context_handle_t)1, &init);
+	nr.width = 0;
+	config.strength = 1;
+	config.prime = 1;
+	stand.decline = 0;
+	static uint8_t given[IN_W * IN_H * 4];
+	for (int y = 0; y < IN_H; y++)
+		for (int x = 0; x < IN_W; x++)
+			given_at(kind, x, y, given + ((size_t)y * IN_W + x) * 4);
+	brighten(given, NULL, stand.answer, IN_W, IN_H);
+	xess_d3d12_execute_params_t params = params_for(tex, NULL, NULL);
+	params.pOutputTexture = out;
+	params.outputColorBase.x = BASE_X;
+	params.outputColorBase.y = BASE_Y;
+	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		Sleep(20);
+	}
+	if (cut.hello != 2) {
+		printf("FAIL %s: the session was not opened\n", name);
+		config.prime = 0;
+		return 1;
+	}
+	stand.delay_ms = 400;
+	int before = stand.frames;
+	ULONGLONG start = GetTickCount64();
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	int primed = cut.primed, laid = cut_now;
+	uint64_t first = cut.prime_value;
+	if (submit()) return 1;
+	ULONGLONG took = GetTickCount64() - start;
+	if (primed != 1 || laid || took >= 300) {
+		printf("FAIL %s: the first frame handed over %d, laid on %d, the game's queue took %llu ms (the "
+		       "stand-in 400)\n", name, primed, laid, took);
+		failures++;
+	}
+	/* while the stand-in is at it, a frame goes whole */
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	if (cut_now || cut.primed != 1 || !strstr(cut.said, "preparing")) {
+		printf("FAIL %s: a frame was cut while the daemon made its first (%s)\n", name, cut.said);
+		failures++;
+	}
+	if (submit()) return 1;
+	for (ULONGLONG until = GetTickCount64() + 5000;
+	     GetTickCount64() < until && ID3D12Fence_GetCompletedValue(cut.gpu.fence) < first + 1; Sleep(5)) {}
+	stand.delay_ms = 0;
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	int laid_next = cut_now, state = cut.primed;
+	if (submit()) return 1;
+	int reset_next = stand.reset;
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	if (submit()) return 1;
+	if (!laid_next || state != 2 || stand.frames != before + 3 || reset_next != 3 || stand.reset != 2) {
+		printf("FAIL %s: after it, laid on %d, state %d, %d frames to the stand-in (3), resets told %d "
+		       "and %d (3 and 2)\n", name, laid_next, state, stand.frames - before, reset_next, stand.reset);
+		failures++;
+	}
+	config.prime = 0;
+	ID3D12Resource_Release(tex);
+	ID3D12Resource_Release(out);
+	printf("%s %s: the session's first frame handed over in %llu ms with the stand-in taking 400, frames "
+	       "whole until its answer, then NR on with the history started again\n", failures ? "FAIL" : "ok  ",
+	       name, took);
 	return failures != 0;
 }
 
@@ -3074,6 +3176,7 @@ static int test_missing_pipe(void)
 
 int main(int argc, char **argv)
 {
+	config.prime = 0;   /* every case but run_prime's waits for its first frame, as each case expects */
 	if (test_missing_pipe()) return 1;
 	_snwprintf(log_path, MAX_PATH + 16, L"test_nr_xess.log");
 	build_tables();
@@ -3137,6 +3240,7 @@ int main(int argc, char **argv)
 	float block[6] = { 20, 0, BLOCK_X0, BLOCK_Y0, BLOCK_X1, BLOCK_Y1 }; /* 10 pixels, in it only */
 	ID3D12Resource *none = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, rest);
 	ID3D12Resource *moving = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, uniform);
+	ID3D12Resource *moving4 = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, MOTION_W, MOTION_H, 8, fill_motion4, uniform);
 	ID3D12Resource *partly = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, block);
 	float half_left[2] = { 0.5f, 0 };
 	failed += run(DXGI_FORMAT_R16G16B16A16_FLOAT, "motion (3, -2), the picture with it", 1, 3, -2,
@@ -3158,7 +3262,8 @@ int main(int argc, char **argv)
 	failed += run_fade(none);
 	failed += run_uncovered();
 	failed += run_rise(none);
-	failed += run_record(moving);
+	failed += run_record(moving, "R16G16_FLOAT");
+	failed += run_record(moving4, "R16G16B16A16_FLOAT");
 	failed += run_carry_display();
 
 	/* mode=cut, with the stand-in for the daemon on a queue of its own */
@@ -3185,7 +3290,8 @@ int main(int argc, char **argv)
 	failed += run_cut(DXGI_FORMAT_R8G8B8A8_UNORM, "cut, R8G8B8A8_UNORM, strength 0.5", 0.5f, 0);
 	failed += run_cut(DXGI_FORMAT_R8G8B8A8_UNORM, "cut, R8G8B8A8_UNORM, strength 0", 0, 0);
 	failed += run_cut(DXGI_FORMAT_B8G8R8A8_UNORM, "cut, B8G8R8A8_UNORM, declined by the daemon", 1, 1);
-	failed += run_cut_motion(moving);
+	failed += run_cut_motion(moving, "cut, motion");
+	failed += run_cut_motion(moving4, "cut, motion in R16G16B16A16_FLOAT");
 	config.cut = AFTER;
 	failed += run_after(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, R16G16B16A16_FLOAT");
 	failed += run_after(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, R11G11B10_FLOAT");
@@ -3193,6 +3299,7 @@ int main(int argc, char **argv)
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_UNORM, "after XeSS, R8G8B8A8_UNORM");
 	failed += run_after(DXGI_FORMAT_B8G8R8A8_UNORM, "after XeSS, B8G8R8A8_UNORM");
 	failed += run_after(DXGI_FORMAT_R8G8B8A8_TYPELESS, "after XeSS, R8G8B8A8_TYPELESS");
+	failed += run_prime();
 	config.cut = DEFERRED;
 	failed += run_deferred(DXGI_FORMAT_R16G16B16A16_FLOAT, "deferred, R16G16B16A16_FLOAT");
 	failed += run_deferred(DXGI_FORMAT_R11G11B10_FLOAT, "deferred, R11G11B10_FLOAT");
