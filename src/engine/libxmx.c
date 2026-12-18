@@ -113,6 +113,7 @@ static struct {
 	int rec_cl;
 	int cl_shadow_count;
 	int cl_fallback_logged;
+	uint64_t next_buf_gen;
 #ifdef _WIN32
 	PFN_vkGetMemoryWin32HandleKHR get_mem_win32;
 #else
@@ -156,7 +157,7 @@ static unsigned prof_each_n;
  * is HOST_CACHED, so the host can still write inputs and read outputs in place. */
 #define MAX_RBUF 8192
 struct rbuf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress addr;
-		 VkDeviceSize size; int live, mapped;
+		 VkDeviceSize size; uint64_t gen; int live, mapped;
 		 int e4m3;   /* E4M3 bytes, a GEMM's B only (xmx_buf_mark_e4m3) */
 		 int by_column;   /* N x K, a GEMM's B only (xmx_buf_mark_by_column) */
 		 int cl_buf_plus1;   /* 0 = none, id+1 = OpenCL buffer id */
@@ -934,6 +935,9 @@ int xmx_weights_by_column(void) { return g.weights_by_column; }
 /* Whether plain GEMMs go to the tiled kernel rather than the staged one: `XMX_PREFER_TILED=1`,
  * the experimental switch for Arc A-series cards (xmx_init). */
 int xmx_prefer_tiled(void) { return g.prefer_tiled; }
+
+/* Active compute backend: 0 = Vulkan, 1 = OpenCL Xe2 exact/e4m3, 2 = OpenCL Xe2 fast/no-e4m3. */
+int xmx_opencl_mode(void) { return g.cl_active ? (nr_cl_fast() ? 2 : 1) : 0; }
 
 /* Whether the device runs the network's float16 8x16x16 without offering it: every Arc A-series
  * card (Xe-HPG), which offers 8x8x16 only (xmx_init). */
@@ -1948,6 +1952,7 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 		if (cid < 0) FAIL(nr_cl_error(), -1);
 		rb->cl_buf_plus1 = cid + 1;
 		rb->size = sz;
+		rb->gen = ++g.next_buf_gen;
 		rb->live = 1;
 		return id;
 	}
@@ -2018,6 +2023,7 @@ int xmx_buf_create_kind(unsigned long long bytes, int kind)
 	VkBufferDeviceAddressInfo ai2 = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = rb->b };
 	rb->addr = vkGetBufferDeviceAddress(g.dev, &ai2);
 	rb->size = bi.size;
+	rb->gen = ++g.next_buf_gen;
 	rb->live = 1;
 	return id;
 failed_kind:
@@ -2339,6 +2345,13 @@ static void barrier(void)
 unsigned long long xmx_buf_address(int id)
 {
 	return (unsigned long long)addr_any(id);
+}
+
+/* Monotonic generation counter assigned on each buffer creation/import so callers that
+ * cache recorded command buffers by slot id detect when a freed slot is reused. */
+unsigned long long xmx_buf_generation(int id)
+{
+	return (id >= 0 && id < MAX_RBUF && rbufs[id].live) ? (unsigned long long)rbufs[id].gen : 0ULL;
 }
 
 int xmx_image_pipeline_init(const char *path)
@@ -3819,7 +3832,7 @@ static int import_buffer(unsigned pid, unsigned long long handle, unsigned long 
 	VkBufferDeviceAddressInfo address={.sType=VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,.buffer=rb->b};
 	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
 	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
-	rb->size=bytes;rb->mapped=0;rb->live=1;
+	rb->size=bytes;rb->mapped=0;rb->gen=++g.next_buf_gen;rb->live=1;
 	CloseHandle(copy);
 	return id;
 import_failed:
@@ -3911,7 +3924,7 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 	VkBufferDeviceAddressInfo address={.sType=VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,.buffer=rb->b};
 	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
 	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
-	rb->size=bytes;rb->mapped=0;rb->live=1;
+	rb->size=bytes;rb->mapped=0;rb->gen=++g.next_buf_gen;rb->live=1;
 	return id;
 import_failed:
 	if(fd>=0) close(fd);
@@ -4884,7 +4897,7 @@ int xmx_serve(struct xmx_serve_args *s)
 
 int xmx_graph_destroy(int id)
 {
-	if (g.resident_pending) FAIL("resident submit still pending; graph retained", -1);
+	if (g.resident_pending || g.external_pending) FAIL("resident submit still pending; graph retained", -1);
 	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1)) return 0;
 	if (graphs[id].cl_id_plus1 > 0) {
 		nr_cl_graph_destroy(graphs[id].cl_id_plus1 - 1);

@@ -126,6 +126,7 @@ def _load():
             ("xmx_staged32_calls", []),
             ("xmx_staged_calls", []),
             ("xmx_prefer_tiled", []),
+            ("xmx_opencl_mode", []),
             ("xmx_prefer_tiled_set", [ctypes.c_uint]),
             ("xmx_shape_unoffered", []),
             ("xmx_staged32_init", [ctypes.c_char_p, ctypes.c_char_p]),
@@ -1086,6 +1087,11 @@ class Runtime:
         (`xmx_prefer_tiled`, `XMX_PREFER_TILED=1`): the experimental switch for Arc A-series
         cards, the same bytes either way."""
         return bool(self.lib.xmx_prefer_tiled())
+
+    @property
+    def opencl_mode(self):
+        """Active compute backend: 0 = Vulkan, 1 = OpenCL Xe2 exact, 2 = OpenCL Xe2 fast."""
+        return int(self.lib.xmx_opencl_mode())
 
     @property
     def shape_unoffered(self):

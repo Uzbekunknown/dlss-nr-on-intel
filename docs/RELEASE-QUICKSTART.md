@@ -48,13 +48,9 @@ A game that has NR from an older release says **NR needs updating**: choose it a
 **Update NR**, which puts this release's files in, even when the old release's folder is gone.
 
 Then select your own `nvngx_dlssnr.dll`.
-The window chooses the release's own Python in `python\`; you can choose another native
-Windows x64 interpreter. **Install NR** runs **Check** first, then says what it will do (where
-NR's files go, which of the game's files it sets aside, and any warning, such as an anti-cheat)
-and writes nothing until you agree. If a Python you chose lacks
-the packages, installation prepares a private Python environment inside this release
-from it, and the separate **Prepare Python** button does the same; neither installs
-packages globally, and neither is needed with the release's own Python.
+Setup uses the release's own bundled Python in `python\` automatically. **Install NR** runs
+**Check** first, then says what it will do (where NR's files go, which of the game's files it
+sets aside, and any warning, such as an anti-cheat) and writes nothing until you agree.
 
 Choose **Vulkan** for a game with its own Vulkan renderer, **DirectX 8–11** for those, and
 **DirectX 12 (games with XeSS, FSR 3.1 or OptiScaler)** for a DirectX 12 game that offers
@@ -197,17 +193,17 @@ Arc 140V the game went from 16.2 frames a second to 18.8 (2026-11-20). Fine deta
 faintly. **Smooth in each new answer of the network**, under it, fades each answer in over the
 frames until the next: it pulses less, and costs most of the gain (16.7).
 
-**Experimental: another matrix kernel for Arc A-series** runs the network's plain matrix
-multiplications on another kernel, from the next game start; the picture is the same. It is
-there for A-series owners to try and report, and is slower on Arc B-series and Core Ultra.
-
-**Experimental: OpenCL Xe2 backend (Arc B-series & Core Ultra)** runs the network on Intel's
-OpenCL 3.0 Xe2 kernels (2D-Block-IO + DPAS, `XMX_OPENCL=1`) instead of Vulkan compute, from the
-next game start. It produces the exact same picture as Vulkan (bit-exact) and automatically falls
-back to Vulkan if the GPU or OpenCL runtime does not support it. On the Arc 140V (Windows driver
-32.0.101.9261, network B, `speed_test --path gpu`), it reaches 8.4 ms (119.5 fps) at 1280×720 and
-13.4 ms (74.7 fps) at 1920×1080 at render scale 0.4, and has run live in Mortal Kombat 11 (DXVK),
-Cyberpunk 2077 (DirectX 12 XeSS) and Hogwarts Legacy (DirectX 12 FSR 3.1).
+**Compute backend** chooses which compute runtime executes the neural network from the next
+game start (available in both **NR controls** and the in-game panel):
+- **Vulkan (default, all Intel GPUs)** (`XMX_OPENCL=0`): standard Vulkan compute path.
+- **OpenCL Xe2 — exact (Arc B-series & Core Ultra)** (`XMX_OPENCL=1`): Intel OpenCL 3.0 Xe2
+  kernels (2D-Block-IO + DPAS), bit-exact with Vulkan, falling back to Vulkan if unsupported.
+  On the Arc 140V (Windows driver 32.0.101.9261, network B, `speed_test --path gpu`), it
+  reaches 8.4 ms (119.5 fps) at 1280×720 and 13.4 ms (74.7 fps) at 1920×1080 at render scale
+  0.4, and has run live in Mortal Kombat 11 (DXVK), Cyberpunk 2077 (DirectX 12 XeSS) and
+  Hogwarts Legacy (DirectX 12 FSR 3.1).
+- **OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)** (`XMX_OPENCL=fast`):
+  skips intermediate E4M3 quantization for extra speed with slightly lower numerical precision.
 
 **Network.** `nvngx_dlssnr.dll` 310.9.16 carries two networks: **A**, the one NR has always
 run, and **B**, a smaller one NVIDIA added. With that DLL, **Install NR** takes B out of it

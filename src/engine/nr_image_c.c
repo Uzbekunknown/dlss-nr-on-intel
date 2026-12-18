@@ -2090,7 +2090,10 @@ int nr_img_pipe_init(struct nr_img_pipe *p, struct nr_rt *rt,
 
 void nr_img_pipe_reset_history(struct nr_img_pipe *p)
 {
-	if (p) p->history_frames = 0;
+	if (!p) return;
+	p->history_frames = 0;
+	p->c_last_valid = 0;
+	fg_destroy_all(p);
 }
 
 /* The noise's halves at this field, made once for it (`noise`); NULL where there is no memory
@@ -2371,10 +2374,21 @@ static int ensure_fg_ready(struct nr_img_pipe *p, int raw_buf, int out_buf,
 	p->c_last_follow_share_count = fsh_cnt;
 	p->c_last_follow_apart_count = fap_cnt;
 
+	uint64_t raw_gen = xmx_buf_generation(raw_buf);
+	uint64_t out_gen = out_buf >= 0 ? xmx_buf_generation(out_buf) : 0ULL;
+	uint64_t stats_out_gen = xmx_buf_generation(p->stats.output_buf);
+	uint64_t slot_gens[NR_STATS_MAX_SLOTS * 2];
+	int gens_live = raw_gen != 0ULL && (out_buf < 0 || out_gen != 0ULL) && stats_out_gen != 0ULL;
+	for (int i = 0; i < scount; ++i) {
+		slot_gens[i] = xmx_buf_generation(slot_bufs[i]);
+		if (slot_gens[i] == 0ULL) gens_live = 0;
+	}
+
 	int temporal = live->temporal > 0.0f ? 1 : 0;
 	int detailed = (p->compose.detail_strength != 1.0f || p->compose.colour_strength != 1.0f);
-	int valid = p->fg_valid &&
-		    p->fg_raw_buf == raw_buf && p->fg_out_buf == out_buf &&
+	int valid = p->fg_valid && gens_live &&
+		    p->fg_raw_buf == raw_buf && p->fg_raw_gen == raw_gen &&
+		    p->fg_out_buf == out_buf && p->fg_out_gen == out_gen &&
 		    p->fg_width == p->cfg_width && p->fg_height == p->cfg_height &&
 		    p->fg_fmt == p->cfg_fmt &&
 		    p->fg_crop.top == p->cfg_crop.top && p->fg_crop.bottom == p->cfg_crop.bottom &&
@@ -2389,14 +2403,18 @@ static int ensure_fg_ready(struct nr_img_pipe *p, int raw_buf, int out_buf,
 		    memcmp(&p->fg_stats_bounds, &p->stats.bounds, sizeof(p->stats.bounds)) == 0 &&
 		    p->fg_has_follower == (has_follower ? 1 : 0) &&
 		    p->fg_stats_out_buf == p->stats.output_buf &&
+		    p->fg_stats_out_gen == stats_out_gen &&
 		    p->fg_slot_count == scount &&
-		    memcmp(p->fg_slot_bufs, slot_bufs, (size_t)scount * sizeof(int)) == 0;
+		    memcmp(p->fg_slot_bufs, slot_bufs, (size_t)scount * sizeof(int)) == 0 &&
+		    memcmp(p->fg_slot_gens, slot_gens, (size_t)scount * sizeof(uint64_t)) == 0;
 
 	if (!valid) {
 		fg_destroy_all(p);
 		p->fg_valid = 1;
 		p->fg_raw_buf = raw_buf;
+		p->fg_raw_gen = raw_gen;
 		p->fg_out_buf = out_buf;
+		p->fg_out_gen = out_gen;
 		p->fg_width = p->cfg_width;
 		p->fg_height = p->cfg_height;
 		p->fg_fmt = p->cfg_fmt;
@@ -2416,8 +2434,10 @@ static int ensure_fg_ready(struct nr_img_pipe *p, int raw_buf, int out_buf,
 		p->fg_stats_bounds = p->stats.bounds;
 		p->fg_has_follower = has_follower ? 1 : 0;
 		p->fg_stats_out_buf = p->stats.output_buf;
+		p->fg_stats_out_gen = stats_out_gen;
 		p->fg_slot_count = scount;
 		memcpy(p->fg_slot_bufs, slot_bufs, (size_t)scount * sizeof(int));
+		memcpy(p->fg_slot_gens, slot_gens, (size_t)scount * sizeof(uint64_t));
 	}
 	return 0;
 }
@@ -3212,6 +3232,12 @@ int nr_img_pipe_serve_table(struct nr_img_pipe *p, struct xmx_serve_args *s,
 		return 0;
 	int raw_buf = p->c_last_raw_buf;
 	int out_buf = p->c_last_out_buf;
+	if (p->fg_raw_gen == 0ULL || xmx_buf_generation(raw_buf) != p->fg_raw_gen ||
+	    (out_buf >= 0 && (p->fg_out_gen == 0ULL || xmx_buf_generation(out_buf) != p->fg_out_gen))) {
+		p->c_last_valid = 0;
+		fg_destroy_all(p);
+		return 0;
+	}
 	int width = p->c_last_width;
 	int height = p->c_last_height;
 	int temporal = live->temporal > 0.0f ? 1 : 0;

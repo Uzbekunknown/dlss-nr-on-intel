@@ -68,6 +68,36 @@ static LRESULT CALLBACK probe_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     return DefWindowProcA(hwnd, msg, wp, lp);
 }
+
+struct mt_step {
+    int op;          /* 0=start, 1=keep, 2=take, 3=stop */
+    int ret;
+    int dx, dy;
+    HWND mouse_hwnd;
+    HWND kbd_hwnd;
+};
+
+static DWORD WINAPI mt_worker(LPVOID arg)
+{
+    struct mt_step *s = (struct mt_step *)arg;
+    RAWINPUTDEVICE reg;
+    if (s->op == 0) s->ret = nr_raw_mouse_start();
+    else if (s->op == 1) s->ret = nr_raw_mouse_keep();
+    else if (s->op == 2) s->ret = nr_raw_mouse_take(&s->dx, &s->dy);
+    else if (s->op == 3) nr_raw_mouse_stop();
+    s->mouse_hwnd = read_registration(0x01, 0x02, &reg) ? reg.hwndTarget : NULL;
+    s->kbd_hwnd = read_registration(0x01, 0x06, &reg) ? reg.hwndTarget : NULL;
+    return 0;
+}
+
+static void run_on_worker(struct mt_step *s)
+{
+    HANDLE th = CreateThread(NULL, 0, mt_worker, s, 0, NULL);
+    if (th) {
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+    }
+}
 #endif
 
 int main(void)
@@ -79,9 +109,15 @@ int main(void)
      *
      * These are the facts the two structs' sizes rest on. If a future edit renames the argument or
      * the header changes, this is what says so without anyone having to remember the bug. */
+#ifdef _WIN64
     check(sizeof(RAWINPUTDEVICE) == 16,
-          "a RAWINPUTDEVICE is 16 bytes",
+          "a RAWINPUTDEVICE is 16 bytes on x64",
           sizeof(RAWINPUTDEVICE) == 16 ? "16" : "unexpected size");
+#else
+    check(sizeof(RAWINPUTDEVICE) == 12,
+          "a RAWINPUTDEVICE is 12 bytes on x86",
+          sizeof(RAWINPUTDEVICE) == 12 ? "12" : "unexpected size");
+#endif
     check(sizeof(RAWINPUTDEVICE) != sizeof(RAWINPUTHEADER),
           "and is not the size of a RAWINPUTHEADER",
           sizeof(RAWINPUTDEVICE) != sizeof(RAWINPUTHEADER)
@@ -173,7 +209,13 @@ int main(void)
     {
         char detail[160];
         RAWINPUTDEVICE now;
-        nr_raw_mouse_start();
+        check(nr_raw_mouse_start() == 1, "nr_raw_mouse_start succeeds", "");
+        {
+            int dx = 99, dy = 99;
+            nr_raw_mouse_take(&dx, &dy);
+            check(dx == 0 && dy == 0,
+                  "nr_raw_mouse_take drains cleanly via WM_INPUT + GetRawInputData", "");
+        }
         int in = read_registration(0x01, 0x02, &now);
         HWND panel = in ? now.hwndTarget : NULL;
         check(panel && panel != game, "the panel's registration goes in over the game's",
@@ -215,6 +257,61 @@ int main(void)
         check(in && now.hwndTarget == game && now.dwFlags == kbd_device.dwFlags,
               "and the keyboard's, which the game left alone, as it was",
               in ? (now.hwndTarget == game ? "the game's" : "other") : "none");
+    }
+
+    /* ---- multi-threaded Present() (Cyberpunk 2077 / DX12 job pool regression) ----
+     *
+     * Calling start, keep, take, and stop from DIFFERENT worker threads must keep one single
+     * dedicated hidden window (never recreating or leaking HWNDs across threads), report
+     * nr_raw_mouse_keep() == 0 when nothing else stole the registration, and restore both the
+     * game's mouse and keyboard registrations cleanly when stop runs from yet another thread. */
+    {
+        RAWINPUTDEVICE game_mouse = { 0x01, 0x02, RIDEV_NOLEGACY, game };
+        RAWINPUTDEVICE game_kbd   = { 0x01, 0x06, RIDEV_NOLEGACY | RIDEV_NOHOTKEYS, game };
+        check(RegisterRawInputDevices(&game_mouse, 1, sizeof game_mouse) != 0,
+              "mt: game registers RIDEV_NOLEGACY mouse", "");
+        check(RegisterRawInputDevices(&game_kbd, 1, sizeof game_kbd) != 0,
+              "mt: game registers RIDEV_NOLEGACY|RIDEV_NOHOTKEYS keyboard", "");
+
+        struct mt_step s_start = { 0, 0, 0, 0, NULL, NULL };
+        run_on_worker(&s_start);
+        check(s_start.ret == 1 && s_start.mouse_hwnd && s_start.mouse_hwnd != game,
+              "mt: start on worker 1 installs the dedicated hidden window", "");
+        check(s_start.kbd_hwnd == s_start.mouse_hwnd,
+              "mt: keyboard registration shares the same hidden window", "");
+
+        struct mt_step s_keep = { 1, -1, 0, 0, NULL, NULL };
+        run_on_worker(&s_keep);
+        check(s_keep.ret == 0 && s_keep.mouse_hwnd == s_start.mouse_hwnd,
+              "mt: keep on worker 2 does not recreate or churn the hidden window", "");
+
+        struct mt_step s_take = { 2, -1, 77, 77, NULL, NULL };
+        run_on_worker(&s_take);
+        check(s_take.dx == 0 && s_take.dy == 0 && s_take.mouse_hwnd == s_start.mouse_hwnd,
+              "mt: take on worker 3 is lock-free and preserves the hidden window", "");
+
+        struct mt_step s_stop = { 3, 0, 0, 0, NULL, NULL };
+        run_on_worker(&s_stop);
+
+        RAWINPUTDEVICE after_m, after_k;
+        int ok_m = read_registration(0x01, 0x02, &after_m);
+        int ok_k = read_registration(0x01, 0x06, &after_k);
+        check(ok_m && after_m.hwndTarget == game && after_m.dwFlags == game_mouse.dwFlags,
+              "mt: stop on worker 4 restores game's mouse target and RIDEV_NOLEGACY flags", "");
+        check(ok_k && after_k.hwndTarget == game && after_k.dwFlags == game_kbd.dwFlags,
+              "mt: stop on worker 4 restores game's keyboard target and flags", "");
+
+        /* Re-open on a fifth worker: must reuse the exact same dedicated hidden window. */
+        struct mt_step s_reopen = { 0, 0, 0, 0, NULL, NULL };
+        run_on_worker(&s_reopen);
+        check(s_reopen.ret == 1 && s_reopen.mouse_hwnd == s_start.mouse_hwnd,
+              "mt: second open reuses the same persistent hidden window", "");
+        struct mt_step s_stop2 = { 3, 0, 0, 0, NULL, NULL };
+        run_on_worker(&s_stop2);
+        ok_m = read_registration(0x01, 0x02, &after_m);
+        ok_k = read_registration(0x01, 0x06, &after_k);
+        check(ok_m && after_m.hwndTarget == game && ok_k && after_k.hwndTarget == game,
+              "mt: second close restores game mouse and keyboard cleanly", "");
     }
 
     DestroyWindow(game);

@@ -192,6 +192,15 @@ def check_pipeline_gpu(exe: pathlib.Path) -> None:
 
     # No table of the C daemon's stands in for Python's any more: both are nr_detmath.h's.
     _run_pipeline_parity(exe, st_path, G, cpu_image_step, settings)
+    res = subprocess.run(
+        [str(exe), "--test-buf-reuse", str(ROOT / "work"), str(st_path)],
+        capture_output=True, text=True,
+    )
+    if res.returncode != 0:
+        raise AssertionError(
+            f"buf-reuse failed ({res.returncode}):\n{res.stdout}\n{res.stderr}"
+        )
+    print("test_image_c.py: OK buffer generation reuse")
 
 
 def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unused, settings) -> None:

@@ -641,6 +641,129 @@ static int cmd_run_pipeline(int argc, char **argv)
 	return 0;
 }
 
+static int cmd_test_buf_reuse(int argc, char **argv)
+{
+	if (argc != 4) {
+		fprintf(stderr, "usage: test_image_c --test-buf-reuse WORK_DIR WEIGHTS\n");
+		return 1;
+	}
+	const char *work_dir = argv[2];
+	const char *weights_path = argv[3];
+
+	char err[512] = "";
+	struct nr_rt rt;
+	if (nr_rt_init(&rt, work_dir, err, sizeof(err)) != 0) {
+		fprintf(stderr, "nr_rt_init: %s\n", err);
+		return 1;
+	}
+	struct nr_safetensors st;
+	if (nr_st_open(weights_path, &st, err, sizeof(err)) != 0) {
+		fprintf(stderr, "nr_st_open: %s\n", err);
+		return 1;
+	}
+	struct nr_img_pipe pipe;
+	if (nr_img_pipe_init(&pipe, &rt, &st, err, sizeof(err)) != 0) {
+		fprintf(stderr, "nr_img_pipe_init: %s\n", err);
+		nr_st_close(&st);
+		return 1;
+	}
+
+	const int w = 160, h = 96, fmt = 44;
+	const size_t rbytes = (size_t)w * (size_t)h * 4u;
+	uint8_t *in_host = (uint8_t *)malloc(rbytes);
+	uint8_t *out1 = (uint8_t *)malloc(rbytes);
+	uint8_t *out2 = (uint8_t *)malloc(rbytes);
+	CHECK(in_host && out1 && out2);
+	for (size_t i = 0; i < rbytes; ++i) in_host[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+
+	struct nr_live_settings live;
+	nr_live_settings_default(&live);
+	live.render_scale = 1.0f;
+	live.min_extent = 128;
+
+	int raw_buf = xmx_buf_create_kind(rbytes, XMX_BUF_DEVICE);
+	int out_buf = xmx_buf_create_kind(rbytes, XMX_BUF_DEVICE);
+	CHECK(raw_buf >= 0 && out_buf >= 0);
+	uint64_t raw_gen1 = xmx_buf_generation(raw_buf);
+	uint64_t out_gen1 = xmx_buf_generation(out_buf);
+	CHECK(raw_gen1 != 0ULL && out_gen1 != 0ULL && raw_gen1 != out_gen1);
+	CHECK(xmx_buf_upload(raw_buf, in_host, 0, rbytes) == 0);
+
+	struct nr_gpu_ownership own;
+	memset(&own, 0, sizeof(own));
+	own.enabled = 1;
+	own.external_a = -1;
+	own.external_b = -1;
+	own.wait_sem = -1;
+	own.signal_sem = -1;
+
+	/* Two frames so the first builds/caches region + network graph and the second captures
+	 * `first`/`pre`/`post` graphs in `run_frame_in_c` referencing `raw_buf` and `out_buf`. */
+	int ans = -1;
+	for (int f = 0; f < 2; ++f) {
+		own.acquired = own.released = 0;
+		CHECK(nr_img_pipe_process(&pipe, raw_buf, w, h, fmt, &live, 0ULL, out_buf,
+					  -1, 0, &own, &ans, err, sizeof(err)) == 0);
+		CHECK(ans == out_buf);
+	}
+	CHECK(pipe.fg_valid && pipe.c_last_valid);
+	CHECK(pipe.fg_raw_buf == raw_buf && pipe.fg_raw_gen == raw_gen1);
+	CHECK(pipe.fg_out_buf == out_buf && pipe.fg_out_gen == out_gen1);
+	CHECK(xmx_buf_download(out_buf, out1, 0, rbytes) == 0);
+
+	/* Destroy and immediately reallocate both buffers without resetting history:
+	 * libxmx reuses the same slot IDs, so generation tracking must reject stale graphs
+	 * both in `nr_img_pipe_serve_table` and in `ensure_fg_ready`. */
+	int old_raw = raw_buf, old_out = out_buf;
+	CHECK(xmx_buf_destroy(raw_buf) == 0);
+	CHECK(xmx_buf_destroy(out_buf) == 0);
+	CHECK(xmx_buf_generation(old_raw) == 0ULL && xmx_buf_generation(old_out) == 0ULL);
+
+	raw_buf = xmx_buf_create_kind(rbytes, XMX_BUF_DEVICE);
+	out_buf = xmx_buf_create_kind(rbytes, XMX_BUF_DEVICE);
+	CHECK(raw_buf == old_raw && out_buf == old_out);
+	uint64_t raw_gen2 = xmx_buf_generation(raw_buf);
+	uint64_t out_gen2 = xmx_buf_generation(out_buf);
+	CHECK(raw_gen2 != raw_gen1 && out_gen2 != out_gen1);
+	CHECK(xmx_buf_upload(raw_buf, in_host, 0, rbytes) == 0);
+
+	struct xmx_serve_args sa;
+	memset(&sa, 0, sizeof(sa));
+	CHECK(nr_img_pipe_serve_table(&pipe, &sa, &live, err, sizeof(err)) == 0);
+
+	/* Re-capture graphs cleanly with the reused slot IDs WITHOUT calling reset_history
+	 * first (would have caused VK_ERROR_DEVICE_LOST with stale VkBuffer/BDA handles). */
+	own.acquired = own.released = 0;
+	CHECK(nr_img_pipe_process(&pipe, raw_buf, w, h, fmt, &live, 0ULL, out_buf,
+				  -1, 0, &own, &ans, err, sizeof(err)) == 0);
+	CHECK(ans == out_buf);
+	CHECK(pipe.fg_valid && pipe.fg_raw_buf == raw_buf && pipe.fg_raw_gen == raw_gen2);
+	CHECK(pipe.fg_out_buf == out_buf && pipe.fg_out_gen == out_gen2);
+
+	/* nr_img_pipe_reset_history must also drop captured graphs and c_last_valid, and
+	 * a fresh 2-frame sequence on the reused slots must produce identical bytes. */
+	nr_img_pipe_reset_history(&pipe);
+	CHECK(!pipe.fg_valid && !pipe.c_last_valid && pipe.history_frames == 0);
+	for (int f = 0; f < 2; ++f) {
+		own.acquired = own.released = 0;
+		CHECK(nr_img_pipe_process(&pipe, raw_buf, w, h, fmt, &live, 0ULL, out_buf,
+					  -1, 0, &own, &ans, err, sizeof(err)) == 0);
+		CHECK(ans == out_buf);
+	}
+	CHECK(xmx_buf_download(out_buf, out2, 0, rbytes) == 0);
+	CHECK(memcmp(out1, out2, rbytes) == 0);
+
+	free(in_host);
+	free(out1);
+	free(out2);
+	nr_img_pipe_free(&pipe);
+	CHECK(xmx_buf_destroy(raw_buf) == 0);
+	CHECK(xmx_buf_destroy(out_buf) == 0);
+	nr_st_close(&st);
+	printf("test_image_c: buffer generation reuse OK\n");
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc <= 1) return run_host_tests();
@@ -656,6 +779,8 @@ int main(int argc, char **argv)
 		return cmd_run_compose(argc, argv);
 	if (strcmp(argv[1], "--run-pipeline") == 0)
 		return cmd_run_pipeline(argc, argv);
+	if (strcmp(argv[1], "--test-buf-reuse") == 0)
+		return cmd_test_buf_reuse(argc, argv);
 	fprintf(stderr, "unknown option %s\n", argv[1]);
 	return 1;
 }

@@ -689,7 +689,8 @@ static void start_daemon(void)
 	}
 	size_t used = 0;
 	for (wchar_t *e = current; e && *e; e += wcslen(e) + 1) {
-		if (!_wcsnicmp(e, L"NR_", 3) || !_wcsnicmp(e, L"VK_", 3) || !_wcsnicmp(e, L"ENABLE_NR_LAYER=", 16)
+		if (!_wcsnicmp(e, L"NR_", 3) || !_wcsnicmp(e, L"VK_", 3) || !_wcsnicmp(e, L"XMX_", 4)
+		    || !_wcsnicmp(e, L"ENABLE_NR_LAYER=", 16)
 		    || !_wcsnicmp(e, L"DISABLE_NR_LAYER=", 17) || !_wcsnicmp(e, L"PYTHONHOME=", 11)
 		    || !_wcsnicmp(e, L"PYTHONPATH=", 11))
 			continue;
@@ -2581,12 +2582,19 @@ static void say_hello(void)
 		    width, height, reply.detail);
 		return;
 	}
-	cut.retry = GetTickCount64() + 5000;
-	InterlockedExchange(&cut.hello, 0);
 	if (!ok) start_daemon();
+	/* While a newly spawned daemon is still warming up its model (~0.5-2 s for nr_daemon.exe),
+	 * poll HELLO every 500 ms so toggling NR on shows the effect right away instead of sitting
+	 * idle for a full 5 s backoff. After 15 s or on an explicit decline, fall back to 5 s. */
+	const ULONGLONG now_tick = GetTickCount64();
+	const int warming = !ok && daemon_process && (now_tick - daemon_started < 15000)
+		&& WaitForSingleObject(daemon_process, 0) == WAIT_TIMEOUT;
+	cut.retry = now_tick + (warming ? 500 : 5000);
+	InterlockedExchange(&cut.hello, 0);
 	char why[96];
-	snprintf(why, sizeof why, "no daemon at %s took a D3D12 session (%s); asked again every 5 s",
-		 config.pipe, ok ? "it declined, and its log says why" : "no answer");
+	snprintf(why, sizeof why, "no daemon at %s took a D3D12 session (%s); asked again every %s",
+		 config.pipe, ok ? "it declined, and its log says why" : "no answer",
+		 warming ? "0.5 s while starting" : "5 s");
 	cut_said(why);
 }
 

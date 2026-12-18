@@ -253,9 +253,9 @@ struct nr_menu_bridge {
     int pacing_async;
     int pacing_gpu_image;
     int pacing_every;
-    /* `XMX_PREFER_TILED`, the experimental switch for Arc A-series cards: a start-up setting
-     * like the three above, kept in the same file and the profile the same way. */
-    int pacing_tiled;
+    /* `XMX_OPENCL`, the compute backend (NR_BACKEND_VULKAN / OPENCL / OPENCL_FAST): a start-up
+     * setting like the pacing ones above, kept in `nr-env.txt` and the profile the same way. */
+    int pacing_backend;
     /* **A is 0, B is 1, and `preset` is PREVIEWED state, not a pacing write.**
      *
      * Both are seeded from `NR_PRESET` in `nr-env.txt` at load, because that is what the layer will
@@ -430,8 +430,10 @@ static const char *const pacing_keys[] = {
      * pacing change rewrites the line with `preset_saved`, which is what the file already said,
      * so only Save or the setup window moves it. It is the one place the network is kept. */
     "NR_PRESET",
-    /* The experimental GEMM kernel for Arc A-series cards, which the daemon's libxmx reads. */
+    /* Cleared to 0 on write so older nr-env.txt entries do not keep the slower tiled kernel. */
     "XMX_PREFER_TILED",
+    /* Compute backend: 0 (Vulkan), 1 (OpenCL Xe2 exact), or fast (OpenCL Xe2 no-e4m3). */
+    "XMX_OPENCL",
 };
 #define NR_PACING_KEYS (sizeof pacing_keys / sizeof pacing_keys[0])
 
@@ -512,7 +514,7 @@ static void read_pacing(nr_menu_bridge *b)
     b->pacing_async = 0;
     b->pacing_gpu_image = 0;
     b->pacing_every = 1;
-    b->pacing_tiled = 0;
+    b->pacing_backend = NR_BACKEND_VULKAN;
     b->preset = 0;
     b->preset_saved = 0;
     b->release_root[0] = 0;
@@ -546,9 +548,15 @@ static void read_pacing(nr_menu_bridge *b)
                            strncmp(at, "NR_LAYER_LIVE", name_len) == 0) {
                     int every = atoi(value);
                     b->pacing_every = (every >= 1 && every <= 4) ? every : 1;
-                } else if (name_len == strlen("XMX_PREFER_TILED") &&
-                           strncmp(at, "XMX_PREFER_TILED", name_len) == 0) {
-                    b->pacing_tiled = on;
+                } else if (name_len == strlen("XMX_OPENCL") &&
+                           strncmp(at, "XMX_OPENCL", name_len) == 0) {
+                    if ((value_len == 4 && strncmp(value, "fast", 4) == 0) ||
+                        (value_len == 7 && strncmp(value, "no-e4m3", 7) == 0))
+                        b->pacing_backend = NR_BACKEND_OPENCL_FAST;
+                    else if (value_len == 0 || (value_len == 1 && value[0] == '0'))
+                        b->pacing_backend = NR_BACKEND_VULKAN;
+                    else
+                        b->pacing_backend = NR_BACKEND_OPENCL;
                 } else if (name_len == strlen("NR_PRESET") &&
                            strncmp(at, "NR_PRESET", name_len) == 0) {
                     /* A is 0, B is 1. Anything else reads as A, which is what the daemon does
@@ -614,6 +622,9 @@ static int write_pacing(nr_menu_bridge *b)
      * game cannot keep its frames on the GPU, NR takes its usual path"). Writing the path's value
      * here would have quietly put the panel back on the side of the bug the window fixed, and the
      * row that did it would be the one claiming to make things faster. */
+    const char *opencl_val = (b->pacing_backend == NR_BACKEND_OPENCL_FAST) ? "fast"
+                           : (b->pacing_backend == NR_BACKEND_OPENCL)      ? "1"
+                                                                            : "0";
     int added = snprintf(out + used, sizeof out - used,
                          "NR_LAYER_ASYNC=%d\n"
                          "NR_GPU_IMAGE=%d\n"
@@ -621,13 +632,14 @@ static int write_pacing(nr_menu_bridge *b)
                          "NR_GPU_ONLY=0\n"
                          "NR_LAYER_LIVE=%d\n"
                          "NR_PRESET=%s\n"
-                         "XMX_PREFER_TILED=%d\n",
+                         "XMX_PREFER_TILED=0\n"
+                         "XMX_OPENCL=%s\n",
                          b->pacing_async ? 1 : 0,
                          b->pacing_gpu_image ? 1 : 0,
                          b->pacing_gpu_image ? 1 : 0,
                          b->pacing_every,
                          b->preset_saved ? "B" : "A",
-                         b->pacing_tiled ? 1 : 0);
+                         opencl_val);
     if (added < 0 || used + (size_t)added >= sizeof out) return 0;
     used += (size_t)added;
     return nr_write_file_atomic(b->env_path, out, used);
@@ -681,7 +693,7 @@ static int write_profile_pacing(const nr_menu_bridge *b)
      * value back over the newer one. The window's `settings-save` path does not go through
      * `Merge-PacingFromProfile`, so wiring them there alone was not enough. */
     static const char *const keys[] = {"nr_async", "nr_every", "gpu_image_path", "preset",
-                                       "prefer_tiled", "menu_graphs", "menu_counter"};
+                                       "compute_backend", "menu_graphs", "menu_counter"};
     /* **The count comes from the table, everywhere it is used.** It was written out four times -
      * the array, the two loops and the "every key present" mask below - and #45 grew the table
      * from four keys to six while the mask stayed 2^4 - 1. With all six in the profile (which the
@@ -689,7 +701,7 @@ static int write_profile_pacing(const nr_menu_bridge *b)
      * add and returned before the write: the panel's pacing, network and corner never reached the
      * profile again. With only the first four, the two new keys were never added. */
     enum { profile_keys = (int)(sizeof keys / sizeof keys[0]) };
-    char values[profile_keys][16];
+    char values[profile_keys][24];
     snprintf(values[0], sizeof values[0], "%s", b->pacing_async ? "true" : "false");
     snprintf(values[1], sizeof values[1], "%d", b->pacing_every);
     snprintf(values[2], sizeof values[2], "%s", b->pacing_gpu_image ? "true" : "false");
@@ -699,7 +711,10 @@ static int write_profile_pacing(const nr_menu_bridge *b)
      * `NR_PRESET` from it. So it is the SAVED letter, the one `nr-env.txt` carries: the previewed
      * one here would make an unsaved switch the window's choice. */
     snprintf(values[3], sizeof values[3], "\"%s\"", b->preset_saved ? "B" : "A");
-    snprintf(values[4], sizeof values[4], "%s", b->pacing_tiled ? "true" : "false");
+    snprintf(values[4], sizeof values[4], "\"%s\"",
+             b->pacing_backend == NR_BACKEND_OPENCL_FAST ? "opencl-fast"
+             : b->pacing_backend == NR_BACKEND_OPENCL    ? "opencl"
+                                                         : "vulkan");
     /* The SAVED panel preferences, like `preset` above: an unsaved tick of the graphs switch is
      * a preview, and the window should go on showing what the file says. */
     snprintf(values[5], sizeof values[5], "%d", b->graphs_saved ? 1 : 0);
@@ -1941,7 +1956,7 @@ int nr_menu_bridge_pacing_available(const nr_menu_bridge *b)
 int nr_menu_bridge_pacing_async(const nr_menu_bridge *b) { return b ? b->pacing_async : 0; }
 int nr_menu_bridge_pacing_gpu_image(const nr_menu_bridge *b) { return b ? b->pacing_gpu_image : 0; }
 int nr_menu_bridge_pacing_every(const nr_menu_bridge *b) { return b ? b->pacing_every : 1; }
-int nr_menu_bridge_pacing_tiled(const nr_menu_bridge *b) { return b ? b->pacing_tiled : 0; }
+int nr_menu_bridge_pacing_backend(const nr_menu_bridge *b) { return b ? b->pacing_backend : NR_BACKEND_VULKAN; }
 
 int nr_menu_bridge_set_pacing(nr_menu_bridge *b, int what, int value)
 {
@@ -1973,11 +1988,14 @@ int nr_menu_bridge_set_pacing(nr_menu_bridge *b, int what, int value)
         if (every > 1) b->pacing_gpu_image = 0;
         break;
     }
-    case NR_PACING_TILED:
-        /* No constraint with the rows above: the kernel that runs the GEMMs, nothing about when
-         * a frame is taken. Read by the daemon's libxmx at its next start. */
-        b->pacing_tiled = value ? 1 : 0;
+    case NR_PACING_BACKEND: {
+        /* Compute backend (`XMX_OPENCL=0|1|fast`): read by the daemon's libxmx at its next start. */
+        int mode = value;
+        if (mode < NR_BACKEND_VULKAN) mode = NR_BACKEND_VULKAN;
+        if (mode >= NR_BACKEND_COUNT) mode = NR_BACKEND_OPENCL_FAST;
+        b->pacing_backend = mode;
         break;
+    }
     case NR_PACING_PRESET:
         /* **A preview, not a pacing write, and the early return is what says so.** The panel calls
          * this entry point because the Network row sits among the pacing rows, but nothing in

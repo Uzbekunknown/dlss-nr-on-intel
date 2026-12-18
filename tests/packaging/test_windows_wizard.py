@@ -1140,55 +1140,33 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(values()["NR_CHANGE_METRIC"], "0")
         self.assertTrue(core.uninstall(self.profile)["ok"])
 
-    def test_the_tiled_kernel_is_off_unless_the_experimental_switch_asks_for_it(self):
-        # Off by default, and a profile from before the switch ran the staged kernel.
-        self.assertFalse(self.profile.prefer_tiled)
+    def test_compute_backend_defaults_to_vulkan_and_writes_opencl_modes(self):
+        # Defaults to Vulkan; older profiles without compute_backend or with legacy opencl_xe2 /
+        # deprecated prefer_tiled still load cleanly.
+        self.assertEqual(self.profile.compute_backend, "vulkan")
         old = self.profile.to_dict()
-        del old["prefer_tiled"]
+        del old["compute_backend"]
         self.assertEqual(core.Profile.from_dict(old), self.profile)
-        for value in ("1", 1, None, ["yes"]):
+        self.assertEqual(core.Profile.from_dict({**old, "prefer_tiled": True}), self.profile)
+        self.assertEqual(core.Profile.from_dict({**old, "opencl_xe2": True}).compute_backend, "opencl")
+        for value in ("metal", 1, None, ["opencl"]):
             with self.assertRaises(ValueError, msg=value):
-                core.Profile.from_dict({**old, "prefer_tiled": value})
-        # Said either way, so a value the game inherits cannot turn it on.
-        with patch.dict(os.environ, {"XMX_PREFER_TILED": "1"}):
-            self.assertEqual(core.runtime_env(self.profile)["XMX_PREFER_TILED"], "0")
-        tiled = replace(self.profile, prefer_tiled=True)
-        self.assertEqual(core.Profile.from_dict(tiled.to_dict()), tiled)
-        self.assertEqual(core.layer_environment(tiled)["XMX_PREFER_TILED"], "1")
-        # The switch reaches an installed game's file, as the pacing does, and back.
-        self.assertTrue(core.install(self.profile)["ok"])
-        path = core.installed_path(self.profile) / core.ENV_FILE
-
-        def values():
-            return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines()
-                        if "=" in line and not line.startswith("#"))
-
-        self.assertEqual(values()["XMX_PREFER_TILED"], "0")
-        others = {k: v for k, v in values().items() if k != "XMX_PREFER_TILED"}
-        self.assertTrue(core.set_pacing(tiled)["applied"])
-        self.assertTrue(core.load_profile(self.root).prefer_tiled)
-        self.assertEqual(values()["XMX_PREFER_TILED"], "1")
-        self.assertEqual({k: v for k, v in values().items() if k != "XMX_PREFER_TILED"}, others)
-        core.set_pacing(self.profile)
-        self.assertEqual(values()["XMX_PREFER_TILED"], "0")
-        self.assertTrue(core.uninstall(self.profile)["ok"])
-
-    def test_opencl_xe2_is_off_unless_the_experimental_switch_asks_for_it(self):
-        # Off by default, and a profile from before the switch runs Vulkan compute.
-        self.assertFalse(self.profile.opencl_xe2)
-        old = self.profile.to_dict()
-        del old["opencl_xe2"]
-        self.assertEqual(core.Profile.from_dict(old), self.profile)
+                core.Profile.from_dict({**old, "compute_backend": value})
         for value in ("1", 1, None, ["yes"]):
             with self.assertRaises(ValueError, msg=value):
                 core.Profile.from_dict({**old, "opencl_xe2": value})
-        # Explicit 0 overrides an inherited XMX_OPENCL=1 when the switch is off.
-        with patch.dict(os.environ, {"XMX_OPENCL": "1"}):
-            self.assertEqual(core.runtime_env(self.profile)["XMX_OPENCL"], "0")
-        ocl = replace(self.profile, opencl_xe2=True)
+        # Explicit 0 overrides inherited XMX_OPENCL and XMX_PREFER_TILED.
+        with patch.dict(os.environ, {"XMX_OPENCL": "fast", "XMX_PREFER_TILED": "1"}):
+            env = core.runtime_env(self.profile)
+            self.assertEqual(env["XMX_OPENCL"], "0")
+            self.assertEqual(env["XMX_PREFER_TILED"], "0")
+        ocl = replace(self.profile, compute_backend="opencl")
+        ocl_fast = replace(self.profile, compute_backend="opencl-fast")
         self.assertEqual(core.Profile.from_dict(ocl.to_dict()), ocl)
+        self.assertEqual(core.Profile.from_dict(ocl_fast.to_dict()), ocl_fast)
         self.assertEqual(core.layer_environment(ocl)["XMX_OPENCL"], "1")
-        # The switch reaches an installed game's nr-env.txt via set_pacing, and reverts cleanly.
+        self.assertEqual(core.layer_environment(ocl_fast)["XMX_OPENCL"], "fast")
+        # Both OpenCL modes reach an installed game's nr-env.txt via set_pacing, and revert cleanly.
         self.assertTrue(core.install(self.profile)["ok"])
         path = core.installed_path(self.profile) / core.ENV_FILE
 
@@ -1197,10 +1175,15 @@ class WizardFixture(unittest.TestCase):
                         if "=" in line and not line.startswith("#"))
 
         self.assertEqual(values()["XMX_OPENCL"], "0")
+        self.assertEqual(values()["XMX_PREFER_TILED"], "0")
         others = {k: v for k, v in values().items() if k != "XMX_OPENCL"}
         self.assertTrue(core.set_pacing(ocl)["applied"])
-        self.assertTrue(core.load_profile(self.root).opencl_xe2)
+        self.assertEqual(core.load_profile(self.root).compute_backend, "opencl")
         self.assertEqual(values()["XMX_OPENCL"], "1")
+        self.assertEqual({k: v for k, v in values().items() if k != "XMX_OPENCL"}, others)
+        self.assertTrue(core.set_pacing(ocl_fast)["applied"])
+        self.assertEqual(core.load_profile(self.root).compute_backend, "opencl-fast")
+        self.assertEqual(values()["XMX_OPENCL"], "fast")
         self.assertEqual({k: v for k, v in values().items() if k != "XMX_OPENCL"}, others)
         core.set_pacing(self.profile)
         self.assertEqual(values()["XMX_OPENCL"], "0")
@@ -2448,19 +2431,20 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(core._read_json(report)["speed_test"]["device"], "Fixture GPU")
         # Run once after a first installation: the next one is not due.
         self.assertFalse(core.install(self.profile)["speed_test_due"])
-        # The path follows the profile's GPU path either way.
-        for gpu, path in ((False, "pipe"), (True, "gpu")):
+        # The path follows the profile's GPU path either way, and backend propagates for both.
+        for gpu, path, backend, expected_env in ((False, "pipe", "opencl", "1"),
+                                                 (True, "gpu", "opencl-fast", "fast")):
             paths.clear()
             with patch.object(core, "_run", side_effect=run), \
                     patch.object(core, "_system_metadata", return_value={}):
-                profile = replace(self.profile, gpu_image_path=gpu, opencl_xe2=True, prefer_tiled=True)
-                with patch.dict(os.environ, NR_DAEMON_NATIVE="0", XMX_OPENCL="fast"):
+                profile = replace(self.profile, gpu_image_path=gpu, compute_backend=backend)
+                with patch.dict(os.environ, NR_DAEMON_NATIVE="0", XMX_OPENCL="0"):
                     result = core.speed_test(profile, preset="A")
                 self.assertTrue(result["ok"])
-                self.assertEqual(choices[-1], ("1", "1", "0"))
+                self.assertEqual(choices[-1], (expected_env, "0", "0"))
                 self.assertTrue(result["speed_test"]["opencl_requested"])
-                if gpu:
-                    self.assertEqual(result["speed_test"]["networks"][0]["backend"], "vulkan")
+                self.assertEqual(result["speed_test"]["compute_backend_requested"], backend)
+                self.assertEqual(result["speed_test"]["networks"][0]["backend"], "vulkan")
             self.assertEqual(paths, [path])
 
     def test_the_speed_test_reads_the_network_off_the_daemons_line(self):

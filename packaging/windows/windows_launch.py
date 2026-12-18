@@ -800,7 +800,7 @@ def _launch_direct(profile, emit=None, original_command=None):
              "daemon_log": str(daemon_log), "daemon_start_bytes": daemon_offset,
              "root": str(profile.root), "game_exe": str(profile.game_exe),
              "environment": {key: value for key, value in environment.items()
-                             if key.startswith(("NR_", "VK_", "ENABLE_NR", "DISABLE_VK_LAYER_VALVE"))},
+                             if key.startswith(("NR_", "VK_", "XMX_", "ENABLE_NR", "DISABLE_VK_LAYER_VALVE"))},
              "trigger_initially_exists": False, "started_utc": datetime.now(timezone.utc).isoformat(),
              "exit_code": process.poll()}
     if state["exit_code"] not in (None, 0):

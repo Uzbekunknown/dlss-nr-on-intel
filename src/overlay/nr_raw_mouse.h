@@ -11,10 +11,13 @@
  * foreground. That is exclusive, not broadcast: a process holds one registration per device class,
  * so ours replaces the game's while the panel has the pointer, and the game's is put back after.
  *
- * Why polling, not a message loop. GetRawInputBuffer drains whatever is queued without a WndProc,
- * which is the only shape available to a caller that must not pump the game messages. Called once
- * per frame, it turns one frame of movement into one frame of delta.
- */
+ * Why a dedicated message-pump thread. GetRawInputBuffer is broken under 32-bit WOW64 (Windows
+ * writes 64-bit RAWINPUT headers into 32-bit buffers, dropping every mouse movement), and
+ * multi-threaded DX12 games call Present() across a worker thread pool where a per-thread hidden
+ * window would leak windows and drop WM_INPUT packets on every thread switch. A single pinned
+ * background thread owns one hidden window, decodes WM_INPUT through GetRawInputData (WOW64-safe
+ * on 32-bit and native on 64-bit), and accumulates relative deltas atomically so nr_raw_mouse_take
+ * is lock-free and thread-agnostic from any presenting thread. */
 #ifndef NR_RAW_MOUSE_H
 #define NR_RAW_MOUSE_H
 

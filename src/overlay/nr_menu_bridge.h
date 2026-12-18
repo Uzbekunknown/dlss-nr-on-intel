@@ -113,7 +113,11 @@ void nr_menu_bridge_set_nr_saved(nr_menu_bridge *bridge, int on);
  * it changes and read by the layer at the next start - and because a second entry point that did
  * the same writes would be a second place for them to disagree. */
 enum { NR_PACING_ASYNC = 0, NR_PACING_GPU_IMAGE = 1, NR_PACING_EVERY = 2, NR_PACING_PRESET = 3,
-       NR_PACING_TILED = 4 };
+       NR_PACING_BACKEND = 4 };
+
+/* Compute backend choice (`XMX_OPENCL=0|1|fast`), in the order the panel's combo lists them. */
+enum { NR_BACKEND_VULKAN = 0, NR_BACKEND_OPENCL = 1, NR_BACKEND_OPENCL_FAST = 2,
+       NR_BACKEND_COUNT = 3 };
 
 /* Name the proxy's environment file instead of taking it from beside this library.
  *
@@ -146,9 +150,10 @@ void nr_menu_bridge_set_graphs(nr_menu_bridge *bridge, int on);
 int nr_menu_bridge_pacing_async(const nr_menu_bridge *bridge);
 int nr_menu_bridge_pacing_gpu_image(const nr_menu_bridge *bridge);
 int nr_menu_bridge_pacing_every(const nr_menu_bridge *bridge);
-/* The experimental switch for Arc A-series cards, `XMX_PREFER_TILED` in `nr-env.txt`: the
- * network's plain GEMMs on the tiled kernel (libxmx `prefer_tiled`), from the next start. */
-int nr_menu_bridge_pacing_tiled(const nr_menu_bridge *bridge);
+/* Which compute backend runs the neural network (`XMX_OPENCL=0|1|fast` in `nr-env.txt`):
+ * NR_BACKEND_VULKAN, NR_BACKEND_OPENCL (bit-exact Xe2), or NR_BACKEND_OPENCL_FAST (no-e4m3 Xe2),
+ * from the next start. */
+int nr_menu_bridge_pacing_backend(const nr_menu_bridge *bridge);
 
 /* Set one of them and write the file. Applies the conflicts the setup window states: the GPU
  * image path requires asynchronous mode OFF and every frame, so turning it on turns both of those

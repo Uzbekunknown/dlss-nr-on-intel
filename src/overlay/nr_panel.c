@@ -90,6 +90,7 @@ struct nr_panel {
 	float menu_ui_pointer_x;
 	float menu_ui_pointer_y;
 	int menu_ui_have_pointer;
+	int menu_ui_raw_ok;
 	/* The pointer was pushed out past the picture's edge, and the panel waits for the cursor to
 	 * come back in; and how far it has been pushed against an edge so far, in the picture's pixels. */
 	int menu_ui_outside;
@@ -544,20 +545,33 @@ static int menu_ui_rows(struct nr_panel *data, nrex_row *out, int capacity)
 			data->row_what[n] = NR_PACING_PRESET;
 			n++;
 		}
-		/* The experimental switch for Arc A-series cards, after the network: like it, a start-up
-		 * setting kept in `nr-env.txt` (`XMX_PREFER_TILED`) and the setup window's profile, where
-		 * the window offers the same checkbox with the same words. The picture is the same either
-		 * way; what it changes is which GEMM kernel the daemon's libxmx runs, from the next start. */
+		/* Compute backend (`XMX_OPENCL=0|1|fast`), after the network: a start-up setting kept in
+		 * `nr-env.txt` and the setup window's profile, using the exact same three localized labels
+		 * (Vulkan, OpenCL Xe2 exact, OpenCL Xe2 fast). Takes effect at the next game start. */
 		if (n < capacity && n < MENU_UI_MAX_ROWS) {
 			nrex_row *r = &out[n];
 			memset(r, 0, sizeof *r);
-			int tiled = nr_menu_bridge_pacing_tiled(data->menu_bridge);
-			r->label = nr_menu_text(language, NR_STR_TILED);
-			r->hint = nr_menu_text(language, NR_STR_TILED_HINT);
-			r->kind = NREX_KIND_FLAG;
-			r->choice_index = tiled ? 1 : 0;
-			r->value = tiled ? "on" : "off";
-			data->row_what[n] = NR_PACING_TILED;
+			int backend = nr_menu_bridge_pacing_backend(data->menu_bridge);
+			if (backend < NR_BACKEND_VULKAN || backend >= NR_BACKEND_COUNT)
+				backend = NR_BACKEND_VULKAN;
+			r->label = nr_menu_text(language, NR_STR_BACKEND);
+			r->hint = nr_menu_text(language, NR_STR_BACKEND_HINT);
+			r->kind = NREX_KIND_CHOICE;
+			snprintf(name_storage[n][0], sizeof name_storage[n][0], "%s",
+				 nr_menu_text(language, NR_STR_BACKEND_VULKAN));
+			snprintf(name_storage[n][1], sizeof name_storage[n][1], "%s",
+				 nr_menu_text(language, NR_STR_BACKEND_OPENCL));
+			snprintf(name_storage[n][2], sizeof name_storage[n][2], "%s",
+				 nr_menu_text(language, NR_STR_BACKEND_OPENCL_FAST));
+			names[n][0] = name_storage[n][0];
+			names[n][1] = name_storage[n][1];
+			names[n][2] = name_storage[n][2];
+			names[n][3] = NULL;
+			r->choices = (const char *const *)names[n];
+			r->choice_count = NR_BACKEND_COUNT;
+			r->choice_index = backend;
+			r->value = names[n][backend];
+			data->row_what[n] = NR_PACING_BACKEND;
 			n++;
 		}
 	}
@@ -754,6 +768,7 @@ static void menu_cursor_free(struct nr_panel *data, int to_game)
 	if (to_game) data->menu_ui_game_clip_state = 0;
 	if (data->menu_ui_have_pointer) {
 		data->menu_ui_have_pointer = 0;
+		data->menu_ui_raw_ok = 0;
 		nr_raw_mouse_stop();
 	}
 	data->menu_ui_push = 0.0f;
@@ -774,6 +789,8 @@ static void game_clip_note(struct nr_panel *data, const RECT *held, POINT origin
 		if (!data->menu_ui_game_clip_state) data->menu_ui_game_clip_state = 1;
 		return;
 	}
+	if (held->right - held->left <= 1 || held->bottom - held->top <= 1)
+		return;   /* never save a degenerate 1x1 pin as the game's clip box */
 	data->menu_ui_game_clip[0] = held->left - origin.x;
 	data->menu_ui_game_clip[1] = held->top - origin.y;
 	data->menu_ui_game_clip[2] = held->right - origin.x;
@@ -943,7 +960,7 @@ static void menu_ui_mouse(struct nr_panel *data, uint32_t width, uint32_t height
 			LAYER_TRACE("[mouse] the game lost the focus between two frames; the pointer is taken afresh\n");
 			menu_cursor_free(data, 0);
 		}
-		if (data->menu_ui_have_pointer && nr_raw_mouse_keep())
+		if (data->menu_ui_have_pointer && data->menu_ui_raw_ok && nr_raw_mouse_keep())
 			LAYER_TRACE("[mouse] the game's raw input registration had replaced ours; taken back\n");
 		if (!data->menu_ui_have_pointer) {
 			/* Seed from the real pointer, once, so the panel's starts where the hand is, and
@@ -953,104 +970,115 @@ static void menu_ui_mouse(struct nr_panel *data, uint32_t width, uint32_t height
 			data->menu_ui_last_cursor_x = screen.x;
 			data->menu_ui_last_cursor_y = screen.y;
 			data->menu_ui_have_pointer = 1;
-			nr_raw_mouse_start();
+			data->menu_ui_raw_ok = nr_raw_mouse_start();
 		}
 
-		/* Advance by how far the MOUSE moved, read from raw input.
-		 *
-		 * `GetCursorPos` cannot answer this once the cursor is pinned: it returns the pin. Raw
-		 * input still carries the movement, because it describes the device rather than the
-		 * pointer, and it is the same stream the game aims with - so this is the one number that
-		 * is right in both modes and needs no reconciliation with anything.
-		 *
-		 * `raw_gain` converts mouse counts to pixels. A mouse at 800 DPI reports about 800 counts
-		 * per inch; 0.5 makes a full sweep of a 800-pixel-wide picture take about two inches of
-		 * hand travel, which is the range a settings panel wants. */
-		{
-			int rdx = 0, rdy = 0;
-			if (nr_raw_mouse_take(&rdx, &rdy)) {
-				const float raw_gain = 0.5f;
-				data->menu_ui_pointer_x += (float)rdx * raw_gain * sx;
-				data->menu_ui_pointer_y += (float)rdy * raw_gain * sy;
-			}
-		}
-
-		/* Pushed on past the picture's edge, the pointer goes out there, as a cursor leaves any
-		 * window: the pin had held it in the window until the panel was closed, so the Start menu,
-		 * another window or a screenshot's selection could not be reached (the owner, Mortal
-		 * Kombat 11, 2026-10-31). A little push is taken as the edge, about 48 pixels as leaving.
-		 * Not where the window fills the screen: there is no outside to put the cursor in. */
-		{
-			float w = (float)width - 1.0f, h = (float)height - 1.0f;
-			float px = data->menu_ui_pointer_x, py = data->menu_ui_pointer_y;
-			float over = (px < 0.0f ? -px : px > w ? px - w : 0.0f) + (py < 0.0f ? -py : py > h ? py - h : 0.0f);
-			data->menu_ui_push = over > 0.0f ? data->menu_ui_push + over : 0.0f;
-			if (data->menu_ui_push > 48.0f) {
-				POINT out;
-				out.x = origin.x + (LONG)((px < 0.0f ? 0.0f : px > w ? w : px) / sx);
-				out.y = origin.y + (LONG)((py < 0.0f ? 0.0f : py > h ? h : py) / sy);
-				if (px < 0.0f) out.x = origin.x - 8;
-				else if (px > w) out.x = origin.x + (LONG)cw + 8;
-				if (py < 0.0f) out.y = origin.y - 8;
-				else if (py > h) out.y = origin.y + (LONG)ch + 8;
-				if (MonitorFromPoint(out, MONITOR_DEFAULTTONULL)) {
-					menu_cursor_free(data, 0);
-					SetCursorPos(out.x, out.y);
-					data->menu_ui_outside = 1;
-					nrex_mouse(data->menu_ui, -1.0f, -1.0f, 0);
-					nrex_set_software_cursor(data->menu_ui, 0);
-					return;
+		if (data->menu_ui_raw_ok) {
+			/* Advance by how far the MOUSE moved, read from raw input.
+			 *
+			 * `GetCursorPos` cannot answer this once the cursor is pinned: it returns the pin. Raw
+			 * input still carries the movement, because it describes the device rather than the
+			 * pointer, and it is the same stream the game aims with - so this is the one number that
+			 * is right in both modes and needs no reconciliation with anything.
+			 *
+			 * `raw_gain` converts mouse counts to pixels. A mouse at 800 DPI reports about 800 counts
+			 * per inch; 0.5 makes a full sweep of a 800-pixel-wide picture take about two inches of
+			 * hand travel, which is the range a settings panel wants. */
+			{
+				int rdx = 0, rdy = 0;
+				if (nr_raw_mouse_take(&rdx, &rdy)) {
+					const float raw_gain = 0.5f;
+					data->menu_ui_pointer_x += (float)rdx * raw_gain * sx;
+					data->menu_ui_pointer_y += (float)rdy * raw_gain * sy;
 				}
-				data->menu_ui_push = 0.0f;
 			}
-		}
 
-		/* Clamp to the picture: outside it there is no panel to point at, and the pin would be
-		 * somewhere the player cannot see. */
-		if (data->menu_ui_pointer_x < 0.0f) data->menu_ui_pointer_x = 0.0f;
-		if (data->menu_ui_pointer_y < 0.0f) data->menu_ui_pointer_y = 0.0f;
-		if (data->menu_ui_pointer_x > (float)width - 1.0f)
-			data->menu_ui_pointer_x = (float)width - 1.0f;
-		if (data->menu_ui_pointer_y > (float)height - 1.0f)
-			data->menu_ui_pointer_y = (float)height - 1.0f;
-
-		/* Pin: hide the OS pointer (the panel draws its own) and hold the real one inside a
-		 * one-pixel box at the panel's position. `ClipCursor` is in SCREEN coordinates. */
-		if (!data->menu_ui_cursor_hidden) {
-			while (ShowCursor(FALSE) >= 0) { /* push until it is off */ }
-			data->menu_ui_cursor_hidden = 1;
-		}
-		{
-			POINT pin;
-			pin.x = origin.x + (sx > 0.0f ? (LONG)(data->menu_ui_pointer_x / sx) : 0);
-			pin.y = origin.y + (sy > 0.0f ? (LONG)(data->menu_ui_pointer_y / sy) : 0);
-			RECT box;
-			box.left = pin.x;
-			box.top = pin.y;
-			box.right = pin.x + 1;
-			box.bottom = pin.y + 1;
-			RECT held;
-			int read = GetClipCursor(&held);
-			if (!read || held.left != box.left || held.top != box.top ||
-			    held.right != box.right || held.bottom != box.bottom) {
-				/* Not this frame's pin. Unless it is the one an earlier frame set, the box the
-				 * cursor is in now is the game's own: noted, for closing to give back. */
-				int ours = read && data->menu_ui_pin_set && held.left == data->menu_ui_pin_x &&
-				           held.top == data->menu_ui_pin_y && held.right == held.left + 1 &&
-				           held.bottom == held.top + 1;
-				if (read && !ours) game_clip_note(data, &held, origin);
-				ClipCursor(&box);
-				data->menu_ui_pin_x = box.left;
-				data->menu_ui_pin_y = box.top;
-				data->menu_ui_pin_set = 1;
+			/* Pushed on past the picture's edge, the pointer goes out there, as a cursor leaves any
+			 * window: the pin had held it in the window until the panel was closed, so the Start menu,
+			 * another window or a screenshot's selection could not be reached (the owner, Mortal
+			 * Kombat 11, 2026-10-31). A little push is taken as the edge, about 48 pixels as leaving.
+			 * Not where the window fills the screen: there is no outside to put the cursor in. */
+			{
+				float w = (float)width - 1.0f, h = (float)height - 1.0f;
+				float px = data->menu_ui_pointer_x, py = data->menu_ui_pointer_y;
+				float over = (px < 0.0f ? -px : px > w ? px - w : 0.0f) + (py < 0.0f ? -py : py > h ? py - h : 0.0f);
+				data->menu_ui_push = over > 0.0f ? data->menu_ui_push + over : 0.0f;
+				if (data->menu_ui_push > 48.0f) {
+					POINT out;
+					out.x = origin.x + (LONG)((px < 0.0f ? 0.0f : px > w ? w : px) / sx);
+					out.y = origin.y + (LONG)((py < 0.0f ? 0.0f : py > h ? h : py) / sy);
+					if (px < 0.0f) out.x = origin.x - 8;
+					else if (px > w) out.x = origin.x + (LONG)cw + 8;
+					if (py < 0.0f) out.y = origin.y - 8;
+					else if (py > h) out.y = origin.y + (LONG)ch + 8;
+					if (MonitorFromPoint(out, MONITOR_DEFAULTTONULL)) {
+						menu_cursor_free(data, 0);
+						SetCursorPos(out.x, out.y);
+						data->menu_ui_outside = 1;
+						nrex_mouse(data->menu_ui, -1.0f, -1.0f, 0);
+						nrex_set_software_cursor(data->menu_ui, 0);
+						return;
+					}
+					data->menu_ui_push = 0.0f;
+				}
 			}
-			nr_clip_guard_start(hwnd);
-			/* And put it there, so a re-centre that happened before the pin is undone now. */
-			SetCursorPos(pin.x, pin.y);
-		}
 
-		x = data->menu_ui_pointer_x;
-		y = data->menu_ui_pointer_y;
+			/* Clamp to the picture: outside it there is no panel to point at, and the pin would be
+			 * somewhere the player cannot see. */
+			if (data->menu_ui_pointer_x < 0.0f) data->menu_ui_pointer_x = 0.0f;
+			if (data->menu_ui_pointer_y < 0.0f) data->menu_ui_pointer_y = 0.0f;
+			if (data->menu_ui_pointer_x > (float)width - 1.0f)
+				data->menu_ui_pointer_x = (float)width - 1.0f;
+			if (data->menu_ui_pointer_y > (float)height - 1.0f)
+				data->menu_ui_pointer_y = (float)height - 1.0f;
+
+			/* Pin: hide the OS pointer (the panel draws its own) and hold the real one inside a
+			 * one-pixel box at the panel's position. `ClipCursor` is in SCREEN coordinates. */
+			if (!data->menu_ui_cursor_hidden) {
+				while (ShowCursor(FALSE) >= 0) { /* push until it is off */ }
+				data->menu_ui_cursor_hidden = 1;
+			}
+			{
+				POINT pin;
+				pin.x = origin.x + (sx > 0.0f ? (LONG)(data->menu_ui_pointer_x / sx) : 0);
+				pin.y = origin.y + (sy > 0.0f ? (LONG)(data->menu_ui_pointer_y / sy) : 0);
+				RECT box;
+				box.left = pin.x;
+				box.top = pin.y;
+				box.right = pin.x + 1;
+				box.bottom = pin.y + 1;
+				RECT held;
+				int read = GetClipCursor(&held);
+				if (!read || held.left != box.left || held.top != box.top ||
+				    held.right != box.right || held.bottom != box.bottom) {
+					/* Not this frame's pin. Unless it is the one an earlier frame set, the box the
+					 * cursor is in now is the game's own: noted, for closing to give back. */
+					int ours = read && data->menu_ui_pin_set && held.left == data->menu_ui_pin_x &&
+					           held.top == data->menu_ui_pin_y && held.right == held.left + 1 &&
+					           held.bottom == held.top + 1;
+					if (read && !ours) game_clip_note(data, &held, origin);
+					ClipCursor(&box);
+					data->menu_ui_pin_x = box.left;
+					data->menu_ui_pin_y = box.top;
+					data->menu_ui_pin_set = 1;
+				}
+				nr_clip_guard_start(hwnd);
+				/* And put it there, so a re-centre that happened before the pin is undone now. */
+				SetCursorPos(pin.x, pin.y);
+			}
+
+			x = data->menu_ui_pointer_x;
+			y = data->menu_ui_pointer_y;
+		} else {
+			/* Raw input registration failed: never pin the cursor to a 1x1 box without raw
+			 * deltas, or the pointer cannot move at all. Track GetCursorPos directly instead. */
+			x = ((float)screen.x - (float)origin.x) * sx;
+			y = ((float)screen.y - (float)origin.y) * sy;
+			if (x < 0.0f) x = 0.0f;
+			if (y < 0.0f) y = 0.0f;
+			if (x > (float)width - 1.0f) x = (float)width - 1.0f;
+			if (y > (float)height - 1.0f) y = (float)height - 1.0f;
+		}
 	} else {
 		x = ((float)screen.x - (float)origin.x) * sx;
 		y = ((float)screen.y - (float)origin.y) * sy;
@@ -1300,6 +1328,10 @@ static int menu_read_keys(struct nr_panel *data, const unsigned char *keys)
 			nr_menu_bridge_set_nr_saved(data->menu_bridge, live);
 	}
 
+	/* If INS (or ESC in the quad build) closed the panel on this very frame, hand the cursor
+	 * and raw input back to the game immediately rather than waiting for the next Present. */
+	menu_cursor_release(data);
+
 	return nr_menu_needs_composite(data->menu);
 }
 
@@ -1542,7 +1574,11 @@ void nr_panel_frame(nr_panel *data, uint32_t width, uint32_t height)
 	 * key agree about what closing means.
 	 *
 	 * Closing KEEPS the unsaved edits; see the close handling in `nr_menu_bridge_update`. */
-	if (acted & NREX_ACT_CLOSE) nr_menu_inject_open(data->menu, 0);
+	if (acted & NREX_ACT_CLOSE) {
+		nr_menu_inject_open(data->menu, 0);
+		menu_cursor_release(data);
+		nr_input_guard((void *)data->window, 0);
+	}
 }
 
 void nr_panel_destroy(nr_panel *data)

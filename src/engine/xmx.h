@@ -133,6 +133,7 @@ int xmx_staged_walk_y(void);
 int xmx_e4m3_weights(void);
 int xmx_weights_by_column(void);
 int xmx_prefer_tiled(void);
+int xmx_opencl_mode(void);
 int xmx_shape_unoffered(void);
 int xmx_prefer_tiled_set(unsigned on);
 int xmx_fused_by_column(void);
@@ -186,6 +187,7 @@ unsigned long long xmx_buf_total_bytes(void);
 void *xmx_buf_ptr(int id);
 unsigned long long xmx_buf_bytes(int id);
 unsigned long long xmx_buf_address(int id);
+unsigned long long xmx_buf_generation(int id);
 int xmx_buf_destroy(int id);
 
 /* Recording & submission */

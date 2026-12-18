@@ -839,24 +839,6 @@ static int close_ctx_resources(struct nr_gpu_ctx *ctx, char *err, size_t err_cap
 	return ok ? 0 : -1;
 }
 
-static void cleanup_stale_contexts(struct nr_gpu_ctx contexts[NR_MAX_GPU_CONTEXTS], int quiet)
-{
-	for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) {
-		struct nr_gpu_ctx *ctx = &contexts[i];
-		if (!ctx->active) continue;
-		if (peer_process_alive(ctx)) continue;
-		uint32_t pid = ctx->pid;
-		uint64_t sess = ctx->session;
-		char err[256] = "";
-		(void)close_ctx_resources(ctx, err, sizeof(err));
-		if (!quiet) {
-			printf("gpu: released stale session %llu for exited process %u\n",
-			       (unsigned long long)sess, pid);
-			fflush(stdout);
-		}
-	}
-}
-
 static struct nr_gpu_ctx *find_ctx(struct nr_gpu_ctx contexts[NR_MAX_GPU_CONTEXTS],
 				   uint32_t pid, uint64_t session)
 {
@@ -1092,6 +1074,26 @@ static int release_failed_ownership(struct nr_gpu_ownership *own)
 	return rc ? -1 : 0;
 }
 
+static void sessions_cleanup(struct daemon_state *ds);
+
+static int release_ctx_for_daemon(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
+				  char *err, size_t err_cap)
+{
+	/* Destroy any captured command buffers referencing this session's imported buffers
+	 * before vkDestroyBuffer frees them (otherwise Vulkan validation fails and slot-ID
+	 * reuse can execute stale VkBuffer/BDA handles). */
+	if (ds->active == ctx ||
+	    (ds->model_loaded && ds->img_pipe.fg_valid &&
+	     ((ctx->input_buf >= 0 && ds->img_pipe.fg_raw_buf == ctx->input_buf) ||
+	      (ctx->output_buf >= 0 && ds->img_pipe.fg_out_buf == ctx->output_buf)))) {
+		if (ds->model_loaded)
+			nr_img_pipe_reset_history(&ds->img_pipe);
+		if (ds->active == ctx)
+			ds->active = NULL;
+	}
+	return close_ctx_resources(ctx, err, err_cap);
+}
+
 static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 			    const struct nr_gpu_packet *pkt, char *err, size_t err_cap)
 {
@@ -1128,7 +1130,7 @@ static int handle_gpu_hello(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		return 1;
 	}
 
-	cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
+	sessions_cleanup(ds);
 
 	struct nr_gpu_ctx *existing = find_ctx(ds->contexts, pkt->pid, pkt->session);
 	if (existing) {
@@ -1283,11 +1285,7 @@ static int handle_gpu_release(struct daemon_state *ds, struct nr_ipc_conn *conn,
 		(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
 		return 0;
 	}
-	int rc = close_ctx_resources(ctx, err, err_cap);
-	if (ds->active == ctx) {
-		nr_img_pipe_reset_history(&ds->img_pipe);
-		ds->active = NULL;
-	}
+	int rc = release_ctx_for_daemon(ds, ctx, err, err_cap);
 	(void)reply_packet(conn, pkt->session, rc == 0 ? NR_GPU_SUCCESS : NR_GPU_FAILURE, 0u);
 	if (!ds->cfg.quiet && rc == 0) {
 		printf("gpu: released session %llu for pid %u\n",
@@ -1811,7 +1809,7 @@ static int run_serve_c_loop(struct daemon_state *ds, struct nr_gpu_ctx *ctx,
 		 * again with the same state; a handle that ends nothing is not watched again. */
 		int before = 0, after = 0;
 		for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) before += ds->contexts[i].active;
-		cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
+		sessions_cleanup(ds);
 		for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) after += ds->contexts[i].active;
 		if (before == after)
 			for (int k = 0; k < 2 && n_ignored < NR_MAX_GPU_CONTEXTS; ++k)
@@ -2195,6 +2193,12 @@ static int parse_cli(int argc, char **argv, struct daemon_cfg *cfg)
 
 static void cleanup_daemon(struct daemon_state *ds)
 {
+	if (ds->model_loaded) {
+		nr_img_pipe_free(&ds->img_pipe);
+		nr_st_close(&ds->weights);
+		ds->model_loaded = 0;
+	}
+	ds->active = NULL;
 	for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) {
 		if (ds->contexts[i].active)
 			(void)close_ctx_resources(&ds->contexts[i], NULL, 0);
@@ -2203,22 +2207,26 @@ static void cleanup_daemon(struct daemon_state *ds)
 	if (ds->legacy_out_buf >= 0) xmx_buf_destroy(ds->legacy_out_buf);
 	ds->legacy_in_buf = -1;
 	ds->legacy_out_buf = -1;
-	if (ds->model_loaded) {
-		nr_img_pipe_free(&ds->img_pipe);
-		nr_st_close(&ds->weights);
-		ds->model_loaded = 0;
-	}
 	nr_settings_watcher_free(&ds->watcher);
 	ds->rt_loaded = 0;
 }
 
-/* Sessions whose process ended released; the history goes with the one that held it. */
+/* Sessions whose process ended released; captured graphs and history go BEFORE the buffers. */
 static void sessions_cleanup(struct daemon_state *ds)
 {
-	cleanup_stale_contexts(ds->contexts, ds->cfg.quiet);
-	if (ds->active && !ds->active->active) {
-		nr_img_pipe_reset_history(&ds->img_pipe);
-		ds->active = NULL;
+	for (int i = 0; i < NR_MAX_GPU_CONTEXTS; ++i) {
+		struct nr_gpu_ctx *ctx = &ds->contexts[i];
+		if (!ctx->active) continue;
+		if (peer_process_alive(ctx)) continue;
+		uint32_t pid = ctx->pid;
+		uint64_t sess = ctx->session;
+		char err[256] = "";
+		(void)release_ctx_for_daemon(ds, ctx, err, sizeof(err));
+		if (!ds->cfg.quiet) {
+			printf("gpu: released stale session %llu for exited process %u\n",
+			       (unsigned long long)sess, pid);
+			fflush(stdout);
+		}
 	}
 }
 

@@ -276,6 +276,7 @@ static void cl_set_err(const char *fmt, ...)
 
 const char *nr_cl_error(void) { return cl.err[0] ? cl.err : "unknown OpenCL error"; }
 int nr_cl_active(void) { return cl.active; }
+int nr_cl_fast(void) { return cl.active && cl.no_e4m3 ? 1 : 0; }
 int nr_cl_has_ext_mem(void) { return cl.ext_mem_mode; }
 
 /* ---- Helpers to construct cl_arg lists ---- */

@@ -21,6 +21,7 @@ extern "C" {
 
 int nr_cl_init(void);
 int nr_cl_active(void);
+int nr_cl_fast(void);
 /* External memory import mode: 0 = none (shadow fallback), 1 = primary (DMA-BUF / Win32 NT),
  * 2 = secondary (Win32 KMT). */
 int nr_cl_has_ext_mem(void);
@@ -85,6 +86,7 @@ int nr_cl_rec_ffn_stem(int features, int adapter, int expand, int proj, int out,
 
 static inline int nr_cl_init(void) { return 0; }
 static inline int nr_cl_active(void) { return 0; }
+static inline int nr_cl_fast(void) { return 0; }
 static inline int nr_cl_has_ext_mem(void) { return 0; }
 static inline const char *nr_cl_error(void) { return "OpenCL Xe2 backend unsupported on this OS"; }
 static inline int nr_cl_buf_create(uint64_t bytes) { (void)bytes; return -1; }

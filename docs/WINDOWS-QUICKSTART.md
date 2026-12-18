@@ -210,9 +210,10 @@ falls back to Vulkan compute automatically.
 
 - From Command Prompt: set `set "XMX_OPENCL=1"` (bit-exact E4M3) or
   `set "XMX_OPENCL=fast"` (skips E4M3 quantization) before starting the game/daemon.
-- From the Windows Setup window (`NR-Setup.exe`): enable **Experimental: OpenCL Xe2
-  backend (Arc B-series & Core Ultra)** on the **Controls** tab (writes `XMX_OPENCL=1`
-  into `nr-env.txt` for the next game start).
+- From the Windows Setup window (`NR-Setup.exe`) or the in-game panel: choose **OpenCL Xe2 —
+  exact** (`XMX_OPENCL=1`) or **OpenCL Xe2 — fast, lower precision** (`XMX_OPENCL=fast`) under
+  **Compute backend** on the **NR controls** tab (writes `XMX_OPENCL` into `nr-env.txt` for the
+  next game start).
 - Check `work\nr_daemon.log` for `libxmx: OpenCL Xe2 backend active (...)` (which also
   reports `interop=win32-nt`, `win32-kmt`, or `host-shadow`). Verified bit-exact on
   Windows Intel Arc 140V (`32.0.101.9150`, `interop=win32-nt`): `speed_test.py --preset B

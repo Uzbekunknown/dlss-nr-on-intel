@@ -677,36 +677,51 @@ int main(void)
               "and the real installation is reachable again", detail);
     }
 
-    /* ---- the experimental GEMM kernel for Arc A-series cards ----
+    /* ---- the compute backend (`XMX_OPENCL=0|1|fast`) ----
      *
-     * `XMX_PREFER_TILED`, which the daemon's libxmx reads at its start: a start-up setting like
-     * the three above, so the row writes the file at once and the setup window's profile follows
-     * (`prefer_tiled`), and a bridge made afterwards reads it back. */
+     * `XMX_OPENCL`, which the daemon's libxmx reads at its start: a start-up setting like
+     * the three above, so the row writes `nr-env.txt` at once and the setup window's profile
+     * follows (`compute_backend`), and a bridge made afterwards reads it back. */
     {
         char env[32] = "", prof[32] = "";
-        snprintf(detail, sizeof detail, "tiled=%d", nr_menu_bridge_pacing_tiled(b));
-        check(nr_menu_bridge_pacing_tiled(b) == 0,
-              "the experimental kernel reads off on an installation without its line", detail);
-        int wrote = nr_menu_bridge_set_pacing(b, NR_PACING_TILED, 1);
-        env_line(root, "XMX_PREFER_TILED", env, sizeof env);
-        int have = profile_raw(root, "prefer_tiled", prof, sizeof prof);
+        snprintf(detail, sizeof detail, "backend=%d", nr_menu_bridge_pacing_backend(b));
+        check(nr_menu_bridge_pacing_backend(b) == NR_BACKEND_VULKAN,
+              "the compute backend reads Vulkan on an installation without XMX_OPENCL", detail);
+        int wrote = nr_menu_bridge_set_pacing(b, NR_PACING_BACKEND, NR_BACKEND_OPENCL);
+        env_line(root, "XMX_OPENCL", env, sizeof env);
+        int have = profile_raw(root, "compute_backend", prof, sizeof prof);
         snprintf(detail, sizeof detail, "wrote=%d env=%s profile=%s, %d lines", wrote, env,
-                 have ? prof : "ABSENT", env_mentions_count(root, "XMX_PREFER_TILED"));
-        check(wrote && strcmp(env, "1") == 0 && have && strcmp(prof, "true") == 0
-                  && env_mentions_count(root, "XMX_PREFER_TILED") == 1,
-              "turning it on writes XMX_PREFER_TILED=1 once, and the profile's prefer_tiled",
+                 have ? prof : "ABSENT", env_mentions_count(root, "XMX_OPENCL"));
+        check(wrote && strcmp(env, "1") == 0 && have && strcmp(prof, "\"opencl\"") == 0
+                  && env_mentions_count(root, "XMX_OPENCL") == 1,
+              "selecting OpenCL Xe2 writes XMX_OPENCL=1 once and profile compute_backend",
               detail);
         nr_menu_bridge *again = nr_menu_bridge_create_headless(settings, 0);
-        snprintf(detail, sizeof detail, "tiled=%d", again ? nr_menu_bridge_pacing_tiled(again) : -1);
-        check(again && nr_menu_bridge_pacing_tiled(again) == 1,
-              "a bridge made afterwards reads it back from the file", detail);
+        snprintf(detail, sizeof detail, "backend=%d", again ? nr_menu_bridge_pacing_backend(again) : -1);
+        check(again && nr_menu_bridge_pacing_backend(again) == NR_BACKEND_OPENCL,
+              "a bridge made afterwards reads OpenCL Xe2 back from the file", detail);
         if (again) nr_menu_bridge_destroy(again);
-        nr_menu_bridge_set_pacing(b, NR_PACING_TILED, 0);
-        env_line(root, "XMX_PREFER_TILED", env, sizeof env);
-        have = profile_raw(root, "prefer_tiled", prof, sizeof prof);
+
+        wrote = nr_menu_bridge_set_pacing(b, NR_PACING_BACKEND, NR_BACKEND_OPENCL_FAST);
+        env_line(root, "XMX_OPENCL", env, sizeof env);
+        have = profile_raw(root, "compute_backend", prof, sizeof prof);
+        snprintf(detail, sizeof detail, "wrote=%d env=%s profile=%s", wrote, env,
+                 have ? prof : "ABSENT");
+        check(wrote && strcmp(env, "fast") == 0 && have && strcmp(prof, "\"opencl-fast\"") == 0,
+              "selecting OpenCL Xe2 fast writes XMX_OPENCL=fast and profile compute_backend",
+              detail);
+        again = nr_menu_bridge_create_headless(settings, 0);
+        snprintf(detail, sizeof detail, "backend=%d", again ? nr_menu_bridge_pacing_backend(again) : -1);
+        check(again && nr_menu_bridge_pacing_backend(again) == NR_BACKEND_OPENCL_FAST,
+              "a bridge made afterwards reads OpenCL Xe2 fast back from the file", detail);
+        if (again) nr_menu_bridge_destroy(again);
+
+        nr_menu_bridge_set_pacing(b, NR_PACING_BACKEND, NR_BACKEND_VULKAN);
+        env_line(root, "XMX_OPENCL", env, sizeof env);
+        have = profile_raw(root, "compute_backend", prof, sizeof prof);
         snprintf(detail, sizeof detail, "env=%s profile=%s", env, have ? prof : "ABSENT");
-        check(strcmp(env, "0") == 0 && have && strcmp(prof, "false") == 0,
-              "and turning it off writes both back", detail);
+        check(strcmp(env, "0") == 0 && have && strcmp(prof, "\"vulkan\"") == 0,
+              "and switching back to Vulkan writes both back", detail);
     }
 
     /* ---- the profile follows the file the panel owns ---- */
@@ -770,21 +785,21 @@ int main(void)
          * profile holding all six - the setup window writes them - made every write return before
          * it reached the disk. The writes above appended what this fixture's profile lacked, so
          * the change below runs with every key present. */
-        char graphs_prof[32] = "", counter_prof[32] = "", tiled_prof[32] = "";
+        char graphs_prof[32] = "", counter_prof[32] = "", backend_prof[32] = "";
         int have_graphs = profile_raw(root, "menu_graphs", graphs_prof, sizeof graphs_prof);
         int have_counter = profile_raw(root, "menu_counter", counter_prof, sizeof counter_prof);
-        int have_tiled = profile_raw(root, "prefer_tiled", tiled_prof, sizeof tiled_prof);
-        snprintf(detail, sizeof detail, "menu_graphs=%s menu_counter=%s prefer_tiled=%s",
+        int have_backend = profile_raw(root, "compute_backend", backend_prof, sizeof backend_prof);
+        snprintf(detail, sizeof detail, "menu_graphs=%s menu_counter=%s compute_backend=%s",
                  have_graphs ? graphs_prof : "ABSENT", have_counter ? counter_prof : "ABSENT",
-                 have_tiled ? tiled_prof : "ABSENT");
-        check(have_graphs && have_counter && have_tiled,
+                 have_backend ? backend_prof : "ABSENT");
+        check(have_graphs && have_counter && have_backend,
               "the profile carries every key the panel writes", detail);
-        nr_menu_bridge_set_pacing(b, NR_PACING_TILED, 1);
-        have_tiled = profile_raw(root, "prefer_tiled", tiled_prof, sizeof tiled_prof);
-        snprintf(detail, sizeof detail, "prefer_tiled=%s", have_tiled ? tiled_prof : "ABSENT");
-        check(have_tiled && strcmp(tiled_prof, "true") == 0,
+        nr_menu_bridge_set_pacing(b, NR_PACING_BACKEND, NR_BACKEND_OPENCL_FAST);
+        have_backend = profile_raw(root, "compute_backend", backend_prof, sizeof backend_prof);
+        snprintf(detail, sizeof detail, "compute_backend=%s", have_backend ? backend_prof : "ABSENT");
+        check(have_backend && strcmp(backend_prof, "\"opencl-fast\"") == 0,
               "and with every key present, a change still reaches it", detail);
-        nr_menu_bridge_set_pacing(b, NR_PACING_TILED, 0);
+        nr_menu_bridge_set_pacing(b, NR_PACING_BACKEND, NR_BACKEND_VULKAN);
 
         /* The file must still be JSON. Replacing a value used to eat the comma after it, so the
          * profile came out as

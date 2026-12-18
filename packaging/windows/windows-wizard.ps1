@@ -375,10 +375,10 @@ $script:SettingsStateKey = 'SettingsLoading'
         <TextBlock x:Name="FilesHeading" Style="{StaticResource Heading}"/>
         <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="140"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-         <TextBlock x:Name="DllLabel" Style="{StaticResource FieldLabel}"/><TextBox x:Name="DllPath" Grid.Column="1" Margin="0,0,6,6" ToolTip=""/><Button x:Name="BrowseDll" Grid.Column="2" Margin="0,0,0,6"/>
-         <TextBlock x:Name="PythonLabel" Grid.Row="1" Style="{StaticResource FieldLabel}"/><TextBox x:Name="PythonPath" Grid.Row="1" Grid.Column="1" Margin="0,0,6,6"/><Button x:Name="BrowsePython" Grid.Row="1" Grid.Column="2" Margin="0,0,0,6"/>
+         <TextBlock x:Name="DllLabel" Style="{StaticResource FieldLabel}"/><TextBox x:Name="DllPath" Grid.Column="1" Margin="0,0,6,0" ToolTip=""/><Button x:Name="BrowseDll" Grid.Column="2" Margin="0,0,0,0"/>
+         <TextBlock x:Name="PythonLabel" Grid.Row="1" Style="{StaticResource FieldLabel}" Visibility="Collapsed"/><TextBox x:Name="PythonPath" Grid.Row="1" Grid.Column="1" Margin="0,0,6,6" Visibility="Collapsed"/><Button x:Name="BrowsePython" Grid.Row="1" Grid.Column="2" Margin="0,0,0,6" Visibility="Collapsed"/>
         </Grid>
-        <WrapPanel Margin="140,0,0,0"><Button x:Name="FindPython" Margin="0,0,6,0"/><Button x:Name="GetPython" Margin="0"/></WrapPanel>
+        <WrapPanel Margin="140,0,0,0" Visibility="Collapsed"><Button x:Name="FindPython" Margin="0,0,6,0"/><Button x:Name="GetPython" Margin="0"/></WrapPanel>
        </StackPanel>
       </Border>
       <Border Style="{StaticResource CardBox}">
@@ -395,7 +395,7 @@ $script:SettingsStateKey = 'SettingsLoading'
          </StackPanel>
         </Expander>
         <TextBlock x:Name="FirstTestHint" Style="{StaticResource Note}" Margin="0,8,0,10"/>
-        <WrapPanel><Button x:Name="Check"/><Button x:Name="Dependencies"/><Button x:Name="Install" Style="{StaticResource Primary}"/><Button x:Name="Uninstall"/></WrapPanel>
+        <WrapPanel><Button x:Name="Check"/><Button x:Name="Dependencies" Visibility="Collapsed"/><Button x:Name="Install" Style="{StaticResource Primary}"/><Button x:Name="Uninstall"/></WrapPanel>
        </StackPanel>
       </Border>
       <Border Style="{StaticResource CardBox}">
@@ -452,8 +452,10 @@ $script:SettingsStateKey = 'SettingsLoading'
          <ComboBox x:Name="EveryFrame" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="0" ToolTip=""><ComboBoxItem x:Name="Every1" Tag="1" Content=""/><ComboBoxItem x:Name="Every2" Tag="2" Content=""/><ComboBoxItem x:Name="Every3" Tag="3" Content=""/><ComboBoxItem x:Name="Every4" Tag="4" Content=""/></ComboBox>
         </Grid>
         <CheckBox x:Name="ChangeMetric" Content="" ToolTip="" Margin="0,8,0,0"/>
-        <CheckBox x:Name="TiledKernel" Content="" ToolTip="" Margin="0,8,0,0"/>
-        <CheckBox x:Name="OpenClXe2" Content="" ToolTip="" Margin="0,8,0,0"/>
+        <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+         <TextBlock x:Name="BackendLabel" VerticalAlignment="Center" ToolTip=""/>
+         <ComboBox x:Name="BackendChoice" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="0" ToolTip=""><ComboBoxItem x:Name="BackendVulkan" Tag="vulkan" Content=""/><ComboBoxItem x:Name="BackendOpencl" Tag="opencl" Content=""/><ComboBoxItem x:Name="BackendOpenclFast" Tag="opencl-fast" Content=""/></ComboBox>
+        </Grid>
         <CheckBox x:Name="EditCache" Content="" ToolTip="" Margin="0,8,0,0"/>
         <CheckBox x:Name="EditCacheFade" Content="" ToolTip="" Margin="24,4,0,0"/>
         <TextBlock x:Name="EditCacheNote" Style="{StaticResource Note}" Margin="0,4,0,0"/>
@@ -526,7 +528,7 @@ foreach($name in @('DllPath','GamePath','PythonPath','BrowseDll','BrowseGame','B
 # knob, which names the model file directly and hot-swaps). A second chooser here
 # answered the same question with a second value and the two disagreed; NR_PRESET
 # stays what the profile says (A) and the saved settings decide the rest.
-foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','TiledKernel','OpenClXe2','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
+foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','BackendLabel','BackendChoice','BackendVulkan','BackendOpencl','BackendOpenclFast','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
     $script:Ui[$name]=$script:Window.FindName($name)
     if($null -eq $script:Ui[$name]) { throw "Missing control $name" }
 }
@@ -587,7 +589,7 @@ $script:LastStatus=$null
 $script:Strings=@{
  en=@{
   Title='DLSS-NR — setup and launch'; LanguageTip='Change the setup language.'
-  Subtitle='Setup and test launch on Intel Xe2'; FilesHeading='2. Your NVIDIA DLL and Python'
+  Subtitle='Setup and test launch on Intel Xe2'; FilesHeading='2. Your NVIDIA DLL'
   UpdateNr='Update NR'; 'Badge.update'='NR needs updating'; 'Old.unknown'='version unknown'
   'Tip.update'='NR in this game came from another release ({0}): choose the game and press Update NR.'
   'ApiNote.update'='NR in this game came from another release ({0}): Update NR puts this release''s files in.'
@@ -631,7 +633,7 @@ $script:Strings=@{
   ArgsLabel='Game arguments (optional)'; ArgsTip='Ordinary game arguments; shell commands are not executed here.'
   Fossilize='Steam shader-cache workaround for NR'
   FossilizeTip='Install NR turns off Steam''s Fossilize layer in this game. Steam Overlay remains available.'
-  FirstTestHint='For the first test, choose an 800×450 game window; the network starts at scale 0.4. Setup puts its vulkan-1.dll beside the game, and DXVK for DirectX 8–11, setting aside any file it replaces; for DirectX 12 it puts NR''s libxess.dll in front of the game''s XeSS, or, where the game has none, its amd_fidelityfx_dx12.dll in front of FSR 3.1: choose that upscaler in the game. Remove NR puts everything back. Start the game as you usually do.'
+  FirstTestHint='For the first test, start at 1280×720; the network defaults to render scale 0.4 (on Arc B-series & Core Ultra, try OpenCL Xe2 under NR controls for higher FPS). Setup puts its vulkan-1.dll beside the game (plus DXVK for DirectX 8–11), setting aside any file it replaces; for DirectX 12 it puts NR''s libxess.dll in front of XeSS, or amd_fidelityfx_dx12.dll in front of FSR 3.1 (choose that upscaler in the game). Remove NR puts everything back. Start the game as you usually do.'
   Check='Check'; Dependencies='Prepare Python'; Install='Install NR'; CompareHeading='4. Launch and compare'
   Launch='Launch game'; Enable='Enable NR'; Disable='Disable NR'
   EffectOn='Effect enabled'; EffectOff='Effect disabled'
@@ -663,12 +665,12 @@ $script:Strings=@{
   UpdateBanner='Version {0} is available'
   CreditsHeading='Credits and licences'
   CreditsText='DLSS-NR on Intel: uzbekunknown and contributors, Apache License 2.0. The in-game panel: Paimonshen. The network''s graph follows MLX-DLSS by iamwavecut (Apache 2.0). DXVK: Philip Rebohle and contributors (zlib). Dear ImGui: Omar Cornut (MIT). DLSS and nvngx_dlssnr.dll are NVIDIA''s, XeSS is Intel''s, FSR is AMD''s. Every notice is in this release''s LICENSE and NOTICE files and its licenses folder.'
-  'Loading.discover'='Looking for suitable Python…'; 'Loading.check'='Checking files and dependencies…'
+  'Loading.discover'='Preparing setup…'; 'Loading.check'='Checking files and dependencies…'
   'Loading.dependencies'='Preparing local Python…'; 'Loading.install'='Extracting weights and installing NR…'
   'Loading.launch'='Launching the game…'
   'Loading.on'='Enabling NR…'; 'Loading.off'='Disabling NR…'
   'Loading.report'='Saving report…'; 'Loading.save'='Saving settings…'
-  'Done.discover'='Python found. Choose your game and DLL.'; 'Done.check'='Checks passed. You can install NR.'
+  'Done.discover'='Ready. Choose your game and DLL.'; 'Done.check'='Checks passed. You can install NR.'
   'Done.dependencies'='Python is ready. Now install NR.'; 'Done.install'='NR installed. Start the game as you usually do, or with Launch game.'
   'Done.launch'='Launch requested. Enter a game scene.'; 'Done.install-steam'='Steam''s launch options from an earlier setup returned, and NR installed. Start the game as you usually do.'
   'Done.on'='NR enabled. Wait for the first processed frames.'
@@ -704,10 +706,12 @@ $script:Strings=@{
   GpuImagePathTip='Frames stay on the GPU from capture to the screen, with no copy through the CPU. Needs the game and the network on the same Arc, and a game on Vulkan 1.1 or newer, as DirectX games through DXVK are. Where that is not so, NR takes its usual path, and Save report says why.'
   ChangeMetric='Measure how much NR changes each frame'
   ChangeMetricTip='Writes into the daemon''s log how far NR moved each frame, for reports and tuning. Costs about 0.3 ms a frame at 1280x720 and 1 to 1.5 ms at 1920x1080, so leave it off unless you are collecting data.'
-  TiledKernel='Experimental: another matrix kernel for Arc A-series'
-  TiledKernelTip='Runs the network''s plain matrix multiplications on the tiled kernel instead of the staged one. On an Arc A770 the staged kernel measured slower, so this may be faster on A-series cards (A770, A750, A580, A380); on Arc B-series and Core Ultra it is slower. The picture is the same either way. Takes effect at the next start of the game. If you try it, please send a GPU report (nr_gpu_probe.exe) and your frame rates with it on and off.'
-  OpenClXe2='Experimental: OpenCL Xe2 backend (Arc B-series & Core Ultra)'
-  OpenClXe2Tip='Runs the neural network on Intel''s OpenCL 3.0 Xe2 kernels (2D-Block-IO + DPAS) instead of Vulkan compute. Produces the same picture (bit-exact) and automatically falls back to Vulkan if the GPU or OpenCL runtime does not support it. Takes effect at the next start of the game.'
+  BackendLabel='Compute backend'
+  BackendVulkan='Vulkan (default, all Intel GPUs)'
+  BackendOpencl='OpenCL Xe2 — exact (Arc B-series & Core Ultra)'
+  BackendOpenclFast='OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)'
+  BackendTip='Which compute runtime runs the neural network. Vulkan works on all supported GPUs. OpenCL Xe2 (2D-Block-IO + DPAS) is faster on Arc B-series and Core Ultra and falls back to Vulkan if unsupported: "exact" matches Vulkan bit-for-bit; "fast" skips intermediate E4M3 quantization for extra speed with slightly lower numerical precision. Takes effect at the next start of the game.'
+  'SpeedBackend.vulkan'='Vulkan'; 'SpeedBackend.opencl'='OpenCL Xe2'; 'SpeedBackend.opencl-fast'='OpenCL Xe2 fast'
   GpuImageNote='Takes effect at the next game start. NR then works on every frame, in step: asynchronous mode and every Nth frame wait until this is off.'
   EditCache='Faster, experimental: the network on every other frame (DirectX 12)'
   EditCacheTip='The network answers every other frame, and its change is carried along the game''s motion onto the frame between, so the game runs faster. A fast turn of the camera is answered on every frame. Fine detail may pulse faintly.'
@@ -749,7 +753,7 @@ $script:Strings=@{
  }
  ru=@{
   Title='DLSS-NR — установка и запуск'; LanguageTip='Выберите язык мастера.'
-  Subtitle='Установка и пробный запуск на Intel Xe2'; FilesHeading='2. NVIDIA DLL и Python'
+  Subtitle='Установка и пробный запуск на Intel Xe2'; FilesHeading='2. Ваша NVIDIA DLL'
   UpdateNr='Обновить NR'; 'Badge.update'='NR нужно обновить'; 'Old.unknown'='версия неизвестна'
   'Tip.update'='NR в этой игре от другого релиза ({0}): выберите игру и нажмите «Обновить NR».'
   'ApiNote.update'='NR в этой игре от другого релиза ({0}): «Обновить NR» положит файлы этого релиза.'
@@ -793,7 +797,7 @@ $script:Strings=@{
   ArgsLabel='Аргументы игры (необязательно)'; ArgsTip='Обычные аргументы игры; команды оболочки здесь не выполняются.'
   Fossilize='Обход Steam shader-cache для NR'
   FossilizeTip='«Установить NR» отключит в этой игре слой Fossilize от Steam. Steam Overlay остаётся доступен.'
-  FirstTestHint='Для первого теста выберите в игре окно 800×450; сеть начнёт с масштаба 0.4. Мастер положит рядом с игрой свою vulkan-1.dll, а для DirectX 8–11 ещё и DXVK, и отложит файлы, которые заменит; для DirectX 12 он поставит свою libxess.dll перед XeSS игры, а если XeSS у игры нет, свою amd_fidelityfx_dx12.dll перед FSR 3.1: выберите в игре этот апскейлер. «Удалить NR» всё вернёт. Запускайте игру как обычно.'
+  FirstTestHint='Для первого теста начните с 1280×720; по умолчанию сеть работает в масштабе 0.4 (на Arc B-серии и Core Ultra попробуйте OpenCL Xe2 во вкладке «Настройки NR» для более высокого FPS). Мастер положит рядом с игрой свою vulkan-1.dll (и DXVK для DirectX 8–11), отложив заменённые файлы; для DirectX 12 он поставит свою libxess.dll перед XeSS игры или amd_fidelityfx_dx12.dll перед FSR 3.1 (выберите этот апскейлер в игре). «Удалить NR» всё вернёт. Запускайте игру как обычно.'
   Check='Проверить'; Dependencies='Подготовить Python'; Install='Установить NR'; CompareHeading='4. Запустите и сравните'
   Launch='Запустить игру'; Enable='Включить NR'; Disable='Выключить NR'
   EffectOn='Эффект включён'; EffectOff='Эффект выключен'
@@ -825,12 +829,12 @@ $script:Strings=@{
   UpdateBanner='Доступна версия {0}'
   CreditsHeading='Авторы и лицензии'
   CreditsText='DLSS-NR on Intel: uzbekunknown и участники проекта, лицензия Apache 2.0. Панель в игре: Paimonshen. Граф сети повторяет MLX-DLSS от iamwavecut (Apache 2.0). DXVK: Philip Rebohle и участники (zlib). Dear ImGui: Omar Cornut (MIT). DLSS и nvngx_dlssnr.dll принадлежат NVIDIA, XeSS принадлежит Intel, FSR принадлежит AMD. Все уведомления лежат в файлах LICENSE и NOTICE и в папке licenses этого релиза.'
-  'Loading.discover'='Ищем подходящий Python…'; 'Loading.check'='Проверяем файлы и зависимости…'
+  'Loading.discover'='Подготовка мастера…'; 'Loading.check'='Проверяем файлы и зависимости…'
   'Loading.dependencies'='Готовим локальный Python…'; 'Loading.install'='Извлекаем веса и устанавливаем NR…'
   'Loading.launch'='Запускаем игру…'
   'Loading.on'='Включаем NR…'; 'Loading.off'='Выключаем NR…'
   'Loading.report'='Сохраняем отчёт…'; 'Loading.save'='Сохраняем параметры…'
-  'Done.discover'='Python найден. Выберите игру и DLL.'; 'Done.check'='Проверка пройдена. Можно установить NR.'
+  'Done.discover'='Готово. Выберите игру и DLL.'; 'Done.check'='Проверка пройдена. Можно установить NR.'
   'Done.dependencies'='Python подготовлен. Теперь установите NR.'; 'Done.install'='NR установлен. Запускайте игру как обычно или кнопкой «Запустить игру».'
   'Done.launch'='Запуск запрошен. Войдите в игровую сцену.'; 'Done.install-steam'='Параметры запуска Steam от прежней версии мастера возвращены, NR установлен. Запускайте игру как обычно.'
   'Done.on'='NR включён. Дождитесь первых обработанных кадров.'
@@ -866,10 +870,12 @@ $script:Strings=@{
   GpuImagePathTip='Кадры остаются на GPU от захвата до экрана, без копии через процессор. Нужны игра и сеть на одной Arc и игра на Vulkan 1.1 или новее, как игры DirectX через DXVK. Где это не так, NR идёт обычным путём, а «Сохранить отчёт» говорит почему.'
   ChangeMetric='Считать, насколько NR меняет каждый кадр'
   ChangeMetricTip='Пишет в журнал демона, насколько NR изменил каждый кадр, — для отчётов и настройки. Стоит около 0,3 мс на кадр в 1280x720 и 1–1,5 мс в 1920x1080, поэтому включайте только для сбора данных.'
-  TiledKernel='Эксперимент: другое матричное ядро для Arc A-серии'
-  TiledKernelTip='Простые матричные умножения сети идут через ядро tiled вместо staged. На Arc A770 ядро staged оказалось медленнее, поэтому на картах A-серии (A770, A750, A580, A380) так может быть быстрее; на Arc B-серии и Core Ultra — медленнее. Картинка в обоих случаях та же. Действует со следующего запуска игры. Если попробуете, пришлите, пожалуйста, отчёт GPU (nr_gpu_probe.exe) и частоту кадров с переключателем и без него.'
-  OpenClXe2='Эксперимент: OpenCL-бэкенд Xe2 (Arc B-серия и Core Ultra)'
-  OpenClXe2Tip='Запускает нейросеть через OpenCL 3.0 ядра Intel Xe2 (2D-Block-IO + DPAS) вместо Vulkan compute. Картинка совпадает побитово; если GPU или OpenCL-драйвер не поддерживает нужные расширения, автоматически возвращается к Vulkan. Применится при следующем запуске игры.'
+  BackendLabel='Вычислительный бэкенд'
+  BackendVulkan='Vulkan (по умолчанию, все Intel GPU)'
+  BackendOpencl='OpenCL Xe2 — точный (Arc B-серия и Core Ultra)'
+  BackendOpenclFast='OpenCL Xe2 — быстрый, ниже точность (Arc B / Core Ultra)'
+  BackendTip='Какой вычислительный бэкенд запускает нейросеть. Vulkan работает на всех поддерживаемых GPU. OpenCL Xe2 (2D-Block-IO + DPAS) быстрее на Arc B-серии и Core Ultra и сам откатывается на Vulkan при отсутствии поддержки: «точный» совпадает с Vulkan побитово; «быстрый» пропускает промежуточное квантование E4M3 ради большей скорости с чуть меньшей точностью. Применится при следующем запуске игры.'
+  'SpeedBackend.vulkan'='Vulkan'; 'SpeedBackend.opencl'='OpenCL Xe2'; 'SpeedBackend.opencl-fast'='OpenCL Xe2 быстрый'
   GpuImageNote='Применится при следующем запуске игры. NR тогда работает на каждом кадре, синхронно: асинхронный режим и сеть на каждом N-м кадре ждут, пока это выключено.'
   EditCache='Быстрее, экспериментально: сеть через кадр (DirectX 12)'
   EditCacheTip='Сеть отвечает через кадр, а её правка переносится по движению игры на кадр между ними, и игра идёт быстрее. На быстром повороте камеры сеть отвечает на каждом кадре. Мелкие детали могут слегка пульсировать.'
@@ -911,7 +917,7 @@ $script:Strings=@{
  }
  es=@{
   Title='DLSS-NR — instalación e inicio'; LanguageTip='Cambie el idioma del instalador.'
-  Subtitle='Instalación y prueba en Intel Xe2'; FilesHeading='2. Su DLL de NVIDIA y Python'
+  Subtitle='Instalación y prueba en Intel Xe2'; FilesHeading='2. Su DLL de NVIDIA'
   UpdateNr='Actualizar NR'; 'Badge.update'='NR por actualizar'; 'Old.unknown'='versión desconocida'
   'Tip.update'='NR en este juego viene de otra versión ({0}): elija el juego y pulse Actualizar NR.'
   'ApiNote.update'='NR en este juego viene de otra versión ({0}): Actualizar NR pone los archivos de esta.'
@@ -955,7 +961,7 @@ $script:Strings=@{
   ArgsLabel='Argumentos del juego (opcional)'; ArgsTip='Argumentos normales del juego; aquí no se ejecutan comandos de la consola.'
   Fossilize='Solución para la caché de sombreadores de Steam con NR'
   FossilizeTip='Instalar NR desactiva la capa Fossilize de Steam en este juego. El Steam Overlay sigue disponible.'
-  FirstTestHint='Para la primera prueba, elija en el juego una ventana de 800×450; la red empieza con escala 0.4. El instalador pone su vulkan-1.dll junto al juego, y DXVK para DirectX 8–11, y guarda aparte los archivos que reemplaza; para DirectX 12 pone su libxess.dll delante del XeSS del juego o, si el juego no tiene XeSS, su amd_fidelityfx_dx12.dll delante de FSR 3.1: elija ese escalador en el juego. Quitar NR lo devuelve todo. Inicie el juego como siempre.'
+  FirstTestHint='Para la primera prueba, empiece en 1280×720; la red arranca con escala 0.4 (en Arc serie B y Core Ultra, pruebe OpenCL Xe2 en Controles de NR para más FPS). El instalador pone su vulkan-1.dll junto al juego (y DXVK para DirectX 8–11), guardando aparte los archivos que reemplaza; para DirectX 12 coloca su libxess.dll delante de XeSS o amd_fidelityfx_dx12.dll delante de FSR 3.1 (elija ese escalador en el juego). Quitar NR lo devuelve todo. Inicie el juego como siempre.'
   Check='Comprobar'; Dependencies='Preparar Python'; Install='Instalar NR'; CompareHeading='4. Inicie y compare'
   Launch='Iniciar el juego'; Enable='Activar NR'; Disable='Desactivar NR'
   EffectOn='Efecto activado'; EffectOff='Efecto desactivado'
@@ -987,12 +993,12 @@ $script:Strings=@{
   UpdateBanner='Versión {0} disponible'
   CreditsHeading='Créditos y licencias'
   CreditsText='DLSS-NR on Intel: uzbekunknown y colaboradores, licencia Apache 2.0. El panel del juego: Paimonshen. El grafo de la red sigue MLX-DLSS de iamwavecut (Apache 2.0). DXVK: Philip Rebohle y colaboradores (zlib). Dear ImGui: Omar Cornut (MIT). DLSS y nvngx_dlssnr.dll son de NVIDIA; XeSS es de Intel; FSR es de AMD. Todos los avisos están en los archivos LICENSE y NOTICE y en la carpeta licenses de esta versión.'
-  'Loading.discover'='Buscando un Python adecuado…'; 'Loading.check'='Comprobando archivos y dependencias…'
+  'Loading.discover'='Preparando el instalador…'; 'Loading.check'='Comprobando archivos y dependencias…'
   'Loading.dependencies'='Preparando el Python local…'; 'Loading.install'='Extrayendo los pesos e instalando NR…'
   'Loading.launch'='Iniciando el juego…'
   'Loading.on'='Activando NR…'; 'Loading.off'='Desactivando NR…'
   'Loading.report'='Guardando el informe…'; 'Loading.save'='Guardando la configuración…'
-  'Done.discover'='Python encontrado. Elija su juego y su DLL.'; 'Done.check'='Comprobación superada. Ya puede instalar NR.'
+  'Done.discover'='Listo. Elija su juego y su DLL.'; 'Done.check'='Comprobación superada. Ya puede instalar NR.'
   'Done.dependencies'='Python está listo. Ahora instale NR.'; 'Done.install'='NR instalado. Inicie el juego como siempre, o con Iniciar el juego.'
   'Done.launch'='Inicio solicitado. Entre en una escena del juego.'; 'Done.install-steam'='Se restauraron las opciones de inicio de Steam de un instalador anterior y se instaló NR. Inicie el juego como siempre.'
   'Done.on'='NR activado. Espere a los primeros fotogramas procesados.'
@@ -1028,10 +1034,12 @@ $script:Strings=@{
   GpuImagePathTip='Los fotogramas permanecen en la GPU desde la captura hasta la pantalla, sin copia por la CPU. Requiere el juego y la red en la misma Arc, y un juego con Vulkan 1.1 o posterior, como los juegos DirectX a través de DXVK. Si no es así, NR usa su ruta habitual y «Guardar informe» dice por qué.'
   ChangeMetric='Medir cuánto cambia NR cada fotograma'
   ChangeMetricTip='Escribe en el registro del daemon cuánto cambió NR cada fotograma, para informes y ajustes. Cuesta unos 0,3 ms por fotograma a 1280x720 y de 1 a 1,5 ms a 1920x1080, así que déjelo desactivado salvo para recoger datos.'
-  TiledKernel='Experimental: otro núcleo de matrices para las Arc de la serie A'
-  TiledKernelTip='Ejecuta las multiplicaciones de matrices simples de la red en el núcleo tiled en lugar del staged. En una Arc A770 el núcleo staged resultó más lento, así que puede ser más rápido en las tarjetas de la serie A (A770, A750, A580, A380); en las Arc de la serie B y Core Ultra es más lento. La imagen es la misma en ambos casos. Se aplica en el próximo inicio del juego. Si lo prueba, envíe un informe de GPU (nr_gpu_probe.exe) y sus fotogramas por segundo con la opción activada y desactivada.'
-  OpenClXe2='Experimental: motor OpenCL Xe2 (Arc serie B y Core Ultra)'
-  OpenClXe2Tip='Ejecuta la red neuronal en los núcleos OpenCL 3.0 Xe2 de Intel (2D-Block-IO + DPAS) en lugar de Vulkan compute. La imagen es idéntica bit a bit y vuelve automáticamente a Vulkan si la GPU o el controlador OpenCL no lo admite. Se aplica en el próximo inicio del juego.'
+  BackendLabel='Motor de cálculo'
+  BackendVulkan='Vulkan (por defecto, todas las GPU Intel)'
+  BackendOpencl='OpenCL Xe2 — exacto (Arc serie B y Core Ultra)'
+  BackendOpenclFast='OpenCL Xe2 — rápido, menor precisión (Arc serie B / Core Ultra)'
+  BackendTip='Qué motor ejecuta la red neuronal. Vulkan funciona en todas las GPU compatibles. OpenCL Xe2 (2D-Block-IO + DPAS) es más rápido en Arc serie B y Core Ultra y vuelve automáticamente a Vulkan si no es compatible: «exacto» coincide bit a bit con Vulkan; «rápido» omite la cuantización intermedia E4M3 para ganar velocidad con algo menos de precisión. Se aplica en el próximo inicio del juego.'
+  'SpeedBackend.vulkan'='Vulkan'; 'SpeedBackend.opencl'='OpenCL Xe2'; 'SpeedBackend.opencl-fast'='OpenCL Xe2 rápido'
   GpuImageNote='Se aplica al próximo inicio del juego. NR trabaja entonces en cada fotograma y en sincronía: el modo asíncrono y la red cada N fotogramas esperan a que esto se desactive.'
   EditCache='Más rápido, experimental: la red en fotogramas alternos (DirectX 12)'
   EditCacheTip='La red responde en fotogramas alternos, y su cambio se lleva con el movimiento del juego al fotograma intermedio, así que el juego va más rápido. Un giro rápido de la cámara se responde en cada fotograma. Los detalles finos pueden latir levemente.'
@@ -1073,7 +1081,7 @@ $script:Strings=@{
  }
  zh=@{
    Title='DLSS-NR — 安装与启动'; LanguageTip='更改安装程序语言。'
-   Subtitle='在 Intel Xe2 上安装并试运行'; FilesHeading='2. NVIDIA DLL 和 Python'
+   Subtitle='在 Intel Xe2 上安装并试运行'; FilesHeading='2. 你的 NVIDIA DLL'
    UpdateNr='更新 NR'; 'Badge.update'='NR 需要更新'; 'Old.unknown'='版本未知'
    'Tip.update'='此游戏中的 NR 来自另一个版本（{0}）：请选择该游戏并点击“更新 NR”。'
    'ApiNote.update'='此游戏中的 NR 来自另一个版本（{0}）：“更新 NR”会放入本版本的文件。'
@@ -1117,7 +1125,7 @@ $script:Strings=@{
    ArgsLabel='游戏参数（可选）'; ArgsTip='普通的游戏参数；此处不执行 shell 命令。'
    Fossilize='针对 NR 的 Steam 着色器缓存规避方案'
    FossilizeTip='安装 NR 会在本游戏中关闭 Steam 的 Fossilize 层。Steam 覆盖界面仍然可用。'
-   FirstTestHint='首次测试请选择 800×450 的游戏窗口；网络以 0.4 的比例开始运行。安装程序会把它的 vulkan-1.dll 放到游戏旁，并为 DirectX 8–11 放入 DXVK，同时把被替换的文件收起来；对于 DirectX 12，它会把 NR 的 libxess.dll 放在游戏的 XeSS 前面；游戏没有 XeSS 时，则把它的 amd_fidelityfx_dx12.dll 放在 FSR 3.1 前面：请在游戏中选择该超分辨率技术。移除 NR 会把一切还原。像平常一样启动游戏即可。'
+   FirstTestHint='首次测试建议从 1280×720 开始；网络默认以 0.4 渲染比例运行（在 Arc B 系列与酷睿 Ultra 上，可在“NR 控制”中开启 OpenCL Xe2 以获得更高帧率）。安装程序会把它的 vulkan-1.dll 放到游戏旁（DirectX 8–11 还会放入 DXVK），并备份被替换的文件；对于 DirectX 12，它会把 libxess.dll 放在 XeSS 前面，或把 amd_fidelityfx_dx12.dll 放在 FSR 3.1 前面（请在游戏中启用对应超分辨率）。移除 NR 会还原一切。像平常一样启动游戏即可。'
    Check='检查'; Dependencies='准备 Python'; Install='安装 NR'; CompareHeading='4. 启动并对比'
    Launch='启动游戏'; Enable='启用 NR'; Disable='禁用 NR'
    EffectOn='效果已启用'; EffectOff='效果已禁用'
@@ -1149,12 +1157,12 @@ $script:Strings=@{
    UpdateBanner='新版本 {0} 可用'
    CreditsHeading='致谢与许可'
    CreditsText='DLSS-NR on Intel：uzbekunknown 及贡献者，采用 Apache 2.0 许可证。游戏内面板：Paimonshen。网络结构遵循 iamwavecut 的 MLX-DLSS（Apache 2.0）。DXVK：Philip Rebohle 及贡献者（zlib）。Dear ImGui：Omar Cornut（MIT）。DLSS 与 nvngx_dlssnr.dll 属于 NVIDIA，XeSS 属于 Intel，FSR 属于 AMD。所有声明见本版本的 LICENSE、NOTICE 文件及 licenses 文件夹。'
-   'Loading.discover'='正在查找合适的 Python…'; 'Loading.check'='正在检查文件和依赖…'
+   'Loading.discover'='正在准备安装程序…'; 'Loading.check'='正在检查文件和依赖…'
    'Loading.dependencies'='正在准备本地 Python…'; 'Loading.install'='正在解出权重并安装 NR…'
    'Loading.launch'='正在启动游戏…'
    'Loading.on'='正在启用 NR…'; 'Loading.off'='正在禁用 NR…'
    'Loading.report'='正在保存报告…'; 'Loading.save'='正在保存设置…'
-   'Done.discover'='已找到 Python。请选择你的游戏和 DLL。'; 'Done.check'='检查通过。可以安装 NR 了。'
+   'Done.discover'='已就绪。请选择你的游戏和 DLL。'; 'Done.check'='检查通过。可以安装 NR 了。'
    'Done.dependencies'='Python 已就绪。现在可以安装 NR。'; 'Done.install'='NR 已安装。像平常一样启动游戏，或使用“启动游戏”。'
    'Done.launch'='已请求启动。请进入游戏场景。'; 'Done.install-steam'='已恢复此前安装留下的 Steam 启动选项，并装好了 NR。像平常一样启动游戏即可。'
    'Done.on'='NR 已启用。请等待前几个处理完成的帧。'
@@ -1190,10 +1198,12 @@ $script:Strings=@{
    GpuImagePathTip='帧保留在 GPU 上，从捕获到屏幕都不经过 CPU 拷贝。需要游戏与网络在同一块 Arc 上，且游戏使用 Vulkan 1.1 或更高版本（DirectX 游戏经 DXVK 即属于此）。如果不能如此，NR 会走常规路径，保存报告会说明原因。'
    ChangeMetric='统计 NR 对每帧的改变量'
    ChangeMetricTip='在守护进程日志中写入 NR 对每帧的改变量，用于报告和调校。在 1280x720 下每帧约耗 0.3 毫秒，在 1920x1080 下约 1 至 1.5 毫秒，因此仅在收集数据时开启。'
-   TiledKernel='实验：Arc A 系列的另一种矩阵内核'
-   TiledKernelTip='网络的普通矩阵乘法改用 tiled 内核而不是 staged 内核。在 Arc A770 上 staged 内核测得较慢，因此在 A 系列显卡（A770、A750、A580、A380）上可能更快；在 Arc B 系列和 Core Ultra 上会更慢。两种方式的画面完全相同。下次启动游戏时生效。如果您试用，请发送 GPU 报告（nr_gpu_probe.exe）以及开启和关闭时的帧率。'
-   OpenClXe2='实验：OpenCL Xe2 后端（Arc B 系列与酷睿 Ultra）'
-   OpenClXe2Tip='改用 Intel OpenCL 3.0 Xe2 内核（2D-Block-IO + DPAS）运行神经网络，而非 Vulkan 计算着色器。画面按位完全一致；若 GPU 或 OpenCL 驱动不支持，会自动回退到 Vulkan。下次启动游戏时生效。'
+   BackendLabel='计算后端'
+   BackendVulkan='Vulkan（默认，支持所有 Intel GPU）'
+   BackendOpencl='OpenCL Xe2 — 精确（Arc B 系列与酷睿 Ultra）'
+   BackendOpenclFast='OpenCL Xe2 — 快速、较低精度（Arc B / 酷睿 Ultra）'
+   BackendTip='运行神经网络的计算后端。Vulkan 适用于所有受支持的 GPU。OpenCL Xe2（2D-Block-IO + DPAS）在 Arc B 系列与酷睿 Ultra 上更快，若不支持会自动回退到 Vulkan：“精确”模式与 Vulkan 按位一致；“快速”模式跳过中间 E4M3 量化以换取更高速度、略微降低精度。下次启动游戏时生效。'
+   'SpeedBackend.vulkan'='Vulkan'; 'SpeedBackend.opencl'='OpenCL Xe2'; 'SpeedBackend.opencl-fast'='OpenCL Xe2 快速'
    GpuImageNote='在下次游戏启动时生效。异步模式或非每帧处理会在该模式下跳过效果。'
    EditCache='更快（实验性）：网络隔帧处理（DirectX 12）'
    EditCacheTip='网络每隔一帧处理一次，其改动沿游戏的运动带到中间那一帧，游戏因此更快。镜头快速转动时网络每帧都处理。细节处可能有轻微的闪动。'
@@ -1239,7 +1249,7 @@ $script:TextBindings=@{
  ConnectHeading='ConnectHeading'; ApiLabel='ApiLabel'
  ArgsLabel='ArgsLabel'; FirstTestHint='FirstTestHint'; CompareHeading='CompareHeading'
  FpsHint='FpsHint'; ControlsHeading='ControlsHeading'
- PacingHeading='PacingHeading'; EveryLabel='EveryLabel'; PacingNote='PacingNote'; GpuImageNote='GpuImageNote'; CounterLabel='CounterLabel'; CounterNote='CounterNote'; GraphsLabel='GraphsLabel'; GraphsNote='GraphsNote'
+ PacingHeading='PacingHeading'; EveryLabel='EveryLabel'; BackendLabel='BackendLabel'; PacingNote='PacingNote'; GpuImageNote='GpuImageNote'; CounterLabel='CounterLabel'; CounterNote='CounterNote'; GraphsLabel='GraphsLabel'; GraphsNote='GraphsNote'
  EditCacheNote='EditCacheNote'
  PresetHeading='PresetHeading'; PresetNote='PresetNote'
  AboutText='AboutText'; UpdatesHeading='UpdatesHeading'; UpdateNote='UpdateNote'; CreditsHeading='CreditsHeading'; CreditsText='CreditsText'
@@ -1250,7 +1260,7 @@ $script:ContentBindings=@{
  ApiVulkan='ApiVulkan'; ApiDxvk='ApiDxvk'; ApiD3d12='ApiD3d12'; Fossilize='Fossilize'
  Check='Check'; Dependencies='Dependencies'; Install='Install'; Uninstall='Uninstall'; Launch='Launch'
  Report='Report'; ControlsLaunch='Launch'; ResetSettings='ResetSettings'; SpeedTest='SpeedTest'
- AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; TiledKernel='TiledKernel'; OpenClXe2='OpenClXe2'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
+ AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; BackendVulkan='BackendVulkan'; BackendOpencl='BackendOpencl'; BackendOpenclFast='BackendOpenclFast'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
  CounterCheck='CounterCheck'; GraphsCheck='GraphsCheck'; CounterTL='CounterTL'; CounterTR='CounterTR'; CounterBL='CounterBL'; CounterBR='CounterBR'
  EditCache='EditCache'; EditCacheFade='EditCacheFade'
  PresetA='PresetA'; PresetB='PresetB'
@@ -1260,7 +1270,7 @@ $script:ContentBindings=@{
 $script:HeaderBindings=@{LaunchOptions='LaunchOptions'; CheckDetails='CheckDetails';SetupTab='SetupTab';ControlsTab='ControlsTab';MoreSettings='MoreSettings';AboutTab='AboutTab'}
 $script:TipBindings=@{RefreshGames='RefreshGamesTip'; OnlyNr='OnlyNrTip'; DllPath='DllTip'; GamePath='GameTip'; PythonPath='PythonTip'; GameArgs='ArgsTip'; Fossilize='FossilizeTip'; Language='LanguageTip'
  PythonLabel='PythonHint'; ControlsHeading='ControlsHint'; Theme='ThemeTip'; SpeedTest='SpeedTestTip'
- AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; TiledKernel='TiledKernelTip'; OpenClXe2='OpenClXe2Tip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
+ AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; BackendLabel='BackendTip'; BackendChoice='BackendTip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
  EditCache='EditCacheTip'; EditCacheFade='EditCacheFadeTip'
  PresetChoice='PresetTip'}
 function T([string]$Key) {
@@ -1512,8 +1522,7 @@ function Profile-FromWindow {
     return [ordered]@{root=$script:Root; python=$script:Ui.PythonPath.Text.Trim(); game_exe=$script:Ui.GamePath.Text.Trim(); dll=$(if($dll){$dll}else{$null}); api=$(switch($script:Ui.Api.SelectedIndex){ 1 {'dxvk'} 2 {'d3d12'} default {'vulkan'} }); game_args_raw=$script:Ui.GameArgs.Text; disable_fossilize=[bool]$script:Ui.Fossilize.IsChecked
         nr_async=[bool]$script:Ui.AsyncMode.IsChecked; nr_every=[int]$script:Ui.EveryFrame.SelectedItem.Tag;
         gpu_image_path=[bool]$script:Ui.GpuImagePath.IsChecked; preset=[string]$script:Ui.PresetChoice.SelectedItem.Tag;
-        change_metric=[bool]$script:Ui.ChangeMetric.IsChecked; prefer_tiled=[bool]$script:Ui.TiledKernel.IsChecked;
-        opencl_xe2=[bool]$script:Ui.OpenClXe2.IsChecked;
+        change_metric=[bool]$script:Ui.ChangeMetric.IsChecked; compute_backend=[string]$script:Ui.BackendChoice.SelectedItem.Tag;
         menu_graphs=$(if($script:Ui.GraphsCheck.IsChecked){1}else{0}); menu_counter=$(if($script:Ui.CounterCheck.IsChecked){[int]$script:Ui.CounterCorner.SelectedItem.Tag}else{0}); nr_cache=[bool]$script:Ui.EditCache.IsChecked;
         nr_cache_fade=[bool]$script:Ui.EditCacheFade.IsChecked}
 }
@@ -1533,8 +1542,8 @@ function Apply-Profile($Profile) {
         $script:Ui.GpuImagePath.IsChecked=[bool]$Profile.gpu_image_path
         # A profile from before the checkbox measured nothing.
         $script:Ui.ChangeMetric.IsChecked=[bool]$Profile.change_metric
-        $script:Ui.TiledKernel.IsChecked=[bool]$Profile.prefer_tiled
-        $script:Ui.OpenClXe2.IsChecked=[bool]$Profile.opencl_xe2
+        $backend=$(if($Profile.PSObject.Properties.Name -contains 'compute_backend' -and $Profile.compute_backend){[string]$Profile.compute_backend}elseif([bool]$Profile.opencl_xe2){'opencl'}else{'vulkan'})
+        $script:Ui.BackendChoice.SelectedItem=$(switch($backend){ 'opencl' {$script:Ui.BackendOpencl} 'opencl-fast' {$script:Ui.BackendOpenclFast} default {$script:Ui.BackendVulkan} })
         # A profile from before the graphs ran them, as the corner does by default - and one
         # from before the counter's place existed leaves it in the panel, 0, which is what the
         # XAML starts at and what the panel does with a missing key. Said either way rather than
@@ -1602,7 +1611,7 @@ function Update-PacingState([bool]$Busy=[bool]$script:Busy) {
 function Merge-PacingFromProfile($RequestValues, $LastProfile, $Fresh) {
     if(-not $Fresh) { return $RequestValues }
     # The upscaler NR stands in front of in a DirectX 12 game has no control here either.
-    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','prefer_tiled','opencl_xe2','menu_graphs','menu_counter','nr_cache','nr_cache_fade')) {
+    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','compute_backend','menu_graphs','menu_counter','nr_cache','nr_cache_fade')) {
         if(-not ($Fresh.PSObject.Properties.Name -contains $key)) { continue }
         $was=$null
         if($LastProfile -and ($LastProfile.PSObject.Properties.Name -contains $key)) {
@@ -1630,7 +1639,7 @@ function Request-Pacing([string]$Action='pacing') {
     if($script:Busy) { $script:PacingDue=$Action } else { $script:PacingDue=$null; Start-Bridge $Action }
 }
 function Set-Busy([bool]$Busy) {
-    foreach($name in @('GameList','LibraryMode','ManualMode','DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','TiledKernel','OpenClXe2','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
+    foreach($name in @('GameList','LibraryMode','ManualMode','DllPath','GamePath','PythonPath','Api','GameArgs','Fossilize','BrowseDll','BrowseGame','BrowsePython','FindPython','Check','Dependencies','Install','Uninstall','Launch','Toggle','SpeedTest','Report','ControlsToggle','ControlsLaunch','ResetSettings','GpuImagePath','ChangeMetric','BackendChoice','PresetChoice','GraphsCheck','CounterCheck','CounterCorner')) { $script:Ui[$name].IsEnabled=-not $Busy }
     $script:Ui.RefreshGames.IsEnabled=-not $Busy -and -not $script:GamesJob
     # A panel edit made while an action ran waited in PendingPanel; this is where it goes out.
     if(-not $Busy) { Flush-PendingPanel }
@@ -1702,6 +1711,17 @@ function Show-Speed($Value) {
     foreach($network in @($cases | ForEach-Object { [string]$_.preset } | Select-Object -Unique)) {
         $mine=@($cases | Where-Object { [string]$_.preset -eq $network })
         $device=$(if($network){[string]::Format((T 'SpeedPreset'),[string]$Value.device,$network)}else{[string]$Value.device})
+        $backend=$null
+        if($Value.PSObject.Properties['networks'] -and $Value.networks) {
+            $netInfo=@($Value.networks | Where-Object { $_ -and [string]$_.preset -eq $network } | Select-Object -First 1)
+            if($netInfo.Count -and $netInfo[0].PSObject.Properties['backend'] -and $netInfo[0].backend) { $backend=[string]$netInfo[0].backend }
+        }
+        if(-not $backend -and $Value.PSObject.Properties['backend'] -and $Value.backend) { $backend=[string]$Value.backend }
+        if($backend) {
+            $bkey='SpeedBackend.'+$backend
+            $bname=$(if($script:Strings[$script:Language].ContainsKey($bkey)){T $bkey}else{$backend})
+            $device="$device, $bname"
+        }
         $lines+=[string]::Format((T 'SpeedHead'),$device)
         foreach($scale in @($mine | ForEach-Object { [double]$_.render_scale } | Select-Object -Unique)) {
             $items=@($mine | Where-Object { [double]$_.render_scale -eq $scale } | ForEach-Object {
@@ -2325,19 +2345,28 @@ if($SelfTest) {
         Show-Speed ([pscustomobject]@{device='Fixture GPU';preset='B';cases=@(
             [pscustomobject]@{width=640;height=360;render_scale=0.4;network_ms=23;round_trip_ms=26.9})})
         if($script:Ui.SpeedState.Text -notmatch 'Fixture GPU, \w+ B\b') { throw "A result from before lost its network: $($script:Ui.SpeedState.Text)" }
+        # A result carrying a compute backend names it alongside the device and network.
+        Show-Speed ([pscustomobject]@{device='Fixture GPU';preset='B';backend='opencl-fast';cases=@(
+            [pscustomobject]@{width=640;height=360;render_scale=0.4;network_ms=23;round_trip_ms=26.9})})
+        if($script:Ui.SpeedState.Text -notmatch [regex]::Escape((T 'SpeedBackend.opencl-fast'))) { throw "Speed test backend was not shown: $($script:Ui.SpeedState.Text)" }
         Show-Speed $null
         if($script:Ui.SpeedState.Text) { throw 'No speed test left words behind' }
+        if($script:Ui.PythonPath.Visibility -ne 'Collapsed' -or $script:Ui.Dependencies.Visibility -ne 'Collapsed') { throw 'Python row or Prepare Python button remained visible' }
         # Frame pacing reaches the backend, a profile without it is every frame in step, and
         # neither a profile applied to the window nor a change during an action starts a save.
-        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;nr_async=$true;nr_every=3;gpu_image_path=$true;change_metric=$true;prefer_tiled=$true;opencl_xe2=$true})
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;nr_async=$true;nr_every=3;gpu_image_path=$true;change_metric=$true;compute_backend='opencl-fast'})
         $sent=Profile-FromWindow
-        if(-not $sent.nr_async -or $sent.nr_every -ne 3 -or -not $sent.gpu_image_path -or -not $sent.change_metric -or -not $sent.prefer_tiled -or -not $sent.opencl_xe2 -or $script:PacingDue) { throw 'Frame pacing, the GPU image choice, the change metric, the tiled kernel or OpenCL Xe2 did not reach the profile' }
+        if(-not $sent.nr_async -or $sent.nr_every -ne 3 -or -not $sent.gpu_image_path -or -not $sent.change_metric -or $sent.compute_backend -ne 'opencl-fast' -or $script:PacingDue) { throw 'Frame pacing, the GPU image choice, the change metric or compute backend did not reach the profile' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;opencl_xe2=$true})
+        if((Profile-FromWindow).compute_backend -ne 'opencl') { throw 'Legacy opencl_xe2 profile did not map to compute_backend=opencl' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;nr_async=$true;nr_every=3;gpu_image_path=$true;change_metric=$true;compute_backend='opencl'})
         if($script:Ui.AsyncMode.IsEnabled -or $script:Ui.EveryFrame.IsEnabled) { throw 'The GPU image path left asynchronous mode or every Nth frame to choose' }
         Set-Busy $true; Set-Busy $false
         if($script:Ui.AsyncMode.IsEnabled -or $script:Ui.EveryFrame.IsEnabled) { throw 'An action''s end opened asynchronous mode or every Nth frame under the GPU image path' }
         Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true})
         $sent=Profile-FromWindow
-        if($sent.nr_async -or $sent.nr_every -ne 1 -or $sent.gpu_image_path -or $sent.change_metric -or $sent.prefer_tiled -or $sent.opencl_xe2) { throw 'An older profile was not every frame, in step, with GPU image path, the change metric, the tiled kernel and OpenCL Xe2 off' }
+        if($sent.nr_async -or $sent.nr_every -ne 1 -or $sent.gpu_image_path -or $sent.change_metric -or $sent.compute_backend -ne 'vulkan') { throw 'An older profile was not every frame, in step, with GPU image path, the change metric off and Vulkan backend' }
+        foreach($item in $script:Ui.BackendChoice.Items) { if(-not $item.Content) { throw "Untranslated backend choice $($item.Tag)" } }
         if(-not $script:Ui.AsyncMode.IsEnabled -or -not $script:Ui.EveryFrame.IsEnabled) { throw 'Asynchronous mode or every Nth frame stayed greyed with the GPU image path off' }
         Set-Progress 'ChooseFiles'
         $script:ApplyingProfile=$true; Request-Pacing; $script:ApplyingProfile=$false
@@ -2604,10 +2633,7 @@ $script:Ui.GpuImagePath.Add_Unchecked({ Update-PacingState; Request-Pacing })
 # The change metric is read by the daemon when the game starts it, so it is saved as the pacing is.
 $script:Ui.ChangeMetric.Add_Checked({ Request-Pacing })
 $script:Ui.ChangeMetric.Add_Unchecked({ Request-Pacing })
-$script:Ui.TiledKernel.Add_Checked({ Request-Pacing })
-$script:Ui.TiledKernel.Add_Unchecked({ Request-Pacing })
-$script:Ui.OpenClXe2.Add_Checked({ Request-Pacing })
-$script:Ui.OpenClXe2.Add_Unchecked({ Request-Pacing })
+$script:Ui.BackendChoice.Add_SelectionChanged({ Request-Pacing })
 $script:Ui.EveryFrame.Add_SelectionChanged({ Request-Pacing })
 $script:Ui.EditCache.Add_Checked({ Update-PacingState; Request-Pacing })
 $script:Ui.EditCache.Add_Unchecked({ Update-PacingState; Request-Pacing })

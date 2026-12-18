@@ -498,6 +498,8 @@ struct nr_img_pipe {
 	int fg_valid;
 	int fg_raw_buf;
 	int fg_out_buf;
+	uint64_t fg_raw_gen;
+	uint64_t fg_out_gen;
 	int fg_width;
 	int fg_height;
 	int fg_fmt;
@@ -514,7 +516,9 @@ struct nr_img_pipe {
 	struct nr_crop fg_stats_bounds;
 	int fg_has_follower;
 	int fg_stats_out_buf;
+	uint64_t fg_stats_out_gen;
 	int fg_slot_bufs[NR_STATS_MAX_SLOTS * 2];
+	uint64_t fg_slot_gens[NR_STATS_MAX_SLOTS * 2];
 	int fg_slot_count;
 	struct nr_fg_entry fg_entries[NR_FG_MAX_GRAPHS];
 

@@ -67,6 +67,14 @@ WARM_SECONDS = 3.0
 WARM_CASE = (1920, 1080, 1.0)
 
 
+def backend_of(text):
+    """Identify the compute backend from libxmx stderr / daemon log text."""
+    for line in text.splitlines():
+        if "OpenCL Xe2 backend active" in line:
+            return "opencl-fast" if "fast/no-e4m3" in line else "opencl"
+    return "vulkan"
+
+
 def network_of(log):
     """The preset and the block count the daemon's start-up line names, or None: `network preset B
     (dlssnr-b-logical.safetensors), 31 blocks, ...` since 346d300, `network preset A, 71 blocks`
@@ -294,6 +302,8 @@ def run_gpu(root, args, result):
         result["device"] = xmx.device_name()
         result["preset"], result["blocks"] = preset, backend.topology.block_count
         result["memory"] = xmx.memory_note()
+        result["backend"] = {1: "opencl", 2: "opencl-fast"}.get(
+            getattr(backend.runtime, "opencl_mode", 0), "vulkan")
         # As the daemon's frames do on Windows: NumPy's large blocks kept from frame to frame.
         keeping = None
         if os.name == "nt":
@@ -392,7 +402,7 @@ def run_pipe(root, args, result):
             time.sleep(0.2)
         result["daemon_ready_s"] = round(time.perf_counter() - started, 1)
         text = tail(log, 1 << 16)
-        result["backend"] = "opencl" if "OpenCL Xe2 backend active" in text else "vulkan"
+        result["backend"] = backend_of(text)
         ready = re.search(r"model ready in ([0-9.]+)s on (.+)", text)
         if ready:
             result["model_ready_s"], result["device"] = float(ready.group(1)), ready.group(2).strip()

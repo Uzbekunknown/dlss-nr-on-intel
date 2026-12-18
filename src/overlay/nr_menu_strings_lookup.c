@@ -71,7 +71,7 @@ int nr_menu_key_for(const char *knob_name)
 static const char *const extra_names[] = {
     "title", "saved", "reset", "hint", "toggle_nr", "compare", "compare_split", "compare_zoom",
     "language", "shortcut", "on", "off", "async", "async_hint", "gpu_image", "gpu_image_hint",
-    "tiled", "tiled_hint",
+    "backend", "backend_hint", "backend_vulkan", "backend_opencl", "backend_opencl_fast",
     "every", "every_hint", "every_frame", "every_nth_few", "every_nth_many",
     "choice_weights_ht", "choice_weights_cc_small_fp8",
     "fps_screen", "fps_nr", "fps_nr_off", "fps_network", "fps_hint",
