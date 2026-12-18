@@ -273,10 +273,14 @@ int main(int argc, char **argv)
 			got = pixel(ppm, size, 4, 4, rgb);
 			snprintf(detail, sizeof detail, "(%u, %u, %u) at 4,4", rgb[0], rgb[1], rgb[2]);
 			check(got && green(rgb), "and above it", detail);
-			/* The panel: dark, slightly blue, over most of its 640x672 at (24,24). */
+			got = pixel(ppm, size, 200, 560, rgb);
+			snprintf(detail, sizeof detail, "(%u, %u, %u) at 200,560", rgb[0], rgb[1], rgb[2]);
+			check(got && green(rgb), "and below the compact panel", detail);
+			/* The compact panel: auto-sized tightly to its rows at (16,16), ~378x351 for the
+			 * twelve D3D12 rows without live graphs yet. */
 			int panel = 0, total = 0;
-			for (int y = 60; y < 680; y += 8)
-				for (int x = 40; x < 650; x += 8) {
+			for (int y = 36; y < 340; y += 8)
+				for (int x = 32; x < 368; x += 8) {
 					++total;
 					if (pixel(ppm, size, x, y, rgb) && !green(rgb)) ++panel;
 				}

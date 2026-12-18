@@ -1151,6 +1151,48 @@ int main(void)
         rows[row].disabled = 0;
     }
 
+    /* ---- compact panel sizing: hugs content vertically and clamps to small displays ---- */
+    {
+        char detail[256];
+        /* On 1280x720 with no graphs, the 11-row panel must fit tightly to its content instead of
+         * stretching to 672 px and leaving empty space at the bottom. */
+        float tall_h = 0.0f, tall_w = 0.0f;
+        for (int pass = 0; pass < 3; ++pass) {
+            ImGuiIO &sio = ImGui::GetIO();
+            sio.DisplaySize = ImVec2(1280.0f, 720.0f);
+            sio.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            nrex_counter(nullptr, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, 0, 1);
+            nrex_begin_panel(nullptr, "DLSS-NR on Intel", 0, "Up/Down choose  INS close");
+            nrex_rows(nullptr, rows, ROWS, 0);
+            nrex_end_panel(nullptr);
+            ImGui::Render();
+            ImGuiWindow *pw = ImGui::FindWindowByName("DLSS-NR on Intel");
+            if (pw) { tall_w = pw->Size.x; tall_h = pw->Size.y; }
+        }
+        snprintf(detail, sizeof detail, "1280x720 panel %.0fx%.0f", (double)tall_w, (double)tall_h);
+        check(tall_w > 260.0f && tall_w < 540.0f && tall_h > 220.0f && tall_h < 460.0f,
+              "the panel auto-sizes compactly without bottom dead space", detail);
+
+        /* On a small 640x360 display, height stays clamped inside the swapchain (DisplaySize.y - 32). */
+        float small_h = 0.0f;
+        for (int pass = 0; pass < 3; ++pass) {
+            ImGuiIO &sio = ImGui::GetIO();
+            sio.DisplaySize = ImVec2(640.0f, 360.0f);
+            sio.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            nrex_begin_panel(nullptr, "DLSS-NR on Intel", 0, "Up/Down choose  INS close");
+            nrex_rows(nullptr, rows, ROWS, 0);
+            nrex_end_panel(nullptr);
+            ImGui::Render();
+            ImGuiWindow *pw = ImGui::FindWindowByName("DLSS-NR on Intel");
+            if (pw) small_h = pw->Size.y;
+        }
+        snprintf(detail, sizeof detail, "640x360 panel height %.0f (max 328)", (double)small_h);
+        check(small_h > 180.0f && small_h <= 330.0f,
+              "the panel clamps to small swapchains instead of overflowing", detail);
+    }
+
     printf("\n%s: %d failure(s)\n", failures ? "FAILED" : "ok", failures);
     return failures ? 1 : 0;
 }

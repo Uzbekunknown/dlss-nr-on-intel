@@ -112,10 +112,10 @@ bool nrex_context_create(const char *font_bytes, size_t font_size, const int *co
     st.WindowRounding = 4.0f;
     st.FrameRounding = 3.0f;
     st.GrabRounding = 3.0f;
-    st.WindowPadding = ImVec2(10, 8);
-    st.FramePadding = ImVec2(6, 4);
-    st.ItemSpacing = ImVec2(8, 4);
-    st.ScrollbarSize = 12.0f;
+    st.WindowPadding = ImVec2(8, 6);
+    st.FramePadding = ImVec2(5, 2);
+    st.ItemSpacing = ImVec2(6, 3);
+    st.ScrollbarSize = 10.0f;
     ImVec4 *c = st.Colors;
     c[ImGuiCol_WindowBg]        = ImVec4(0.06f, 0.07f, 0.09f, 0.97f);
     c[ImGuiCol_TitleBg]         = ImVec4(0.08f, 0.09f, 0.12f, 1.00f);
@@ -169,7 +169,7 @@ bool nrex_context_create(const char *font_bytes, size_t font_size, const int *co
         ranges = built_ranges.Data;
     }
     if (font_bytes && font_size)
-        io.Fonts->AddFontFromMemoryTTF((void *)font_bytes, (int)font_size, 16.0f, &fc, ranges);
+        io.Fonts->AddFontFromMemoryTTF((void *)font_bytes, (int)font_size, 15.0f, &fc, ranges);
     else
         io.Fonts->AddFontDefault();
 
@@ -255,22 +255,13 @@ static const ImU32 kGraphNetColour   = IM_COL32(120, 170, 255, 255);
  * the corner has no rows to line up with, and every pixel it takes is a pixel of the picture. */
 static const float kGraphWidth = 180.0f;
 static const float kGraphHeight = 34.0f;
-/* The panel's columns. `kKnobTextColumn` is where both the knob labels and the graphs' names sit;
- * the plot is whatever is left of it after the 10 px gap. 276 is the combo's own width
- * (190 + spacing + 86), and one more spacing lands the label. */
-static const float kKnobSlider = 190.0f;
-static const float kKnobField = 86.0f;
-static const float kKnobSpacing = 8.0f;          /* ImGui's default ItemSpacing.x */
-static const float kKnobTextColumn = kKnobSlider + kKnobSpacing + kKnobField + kKnobSpacing;
-static const float kPanelGraphGap = 10.0f;
-/* **The panel's plot spans the slider AND the value box, so the name lands in the text column.**
- * 282 = 190 slider + 8 gap + 86 field - 2, and `SameLine(0, kPanelGraphGap)` puts the name at
- * 292, which is `kKnobTextColumn` exactly - the same column every knob label below sits in. It
- * looks too wide beside a bare slider, which is what led to a change that made it 190 and left
- * the name floating 86 px to the right of the plot: the value box is part of the control row even
- * on the two rows that have no value box, and the row is what the plot has to match. */
-static const float kPanelGraphWidth = kKnobTextColumn - kPanelGraphGap;   /* 282 */
-static const float kPanelGraphHeight = 30.0f;
+/* The panel's columns. `kKnobSlider`, `kKnobField`, and the live `ItemSpacing.x` determine where
+ * both the knob labels and the graphs' right-hand labels sit; the panel graph spans the slider and
+ * value box minus `kPanelGraphGap` so the two columns stay aligned regardless of spacing. */
+static const float kKnobSlider = 152.0f;
+static const float kKnobField = 64.0f;
+static const float kPanelGraphGap = 8.0f;
+static const float kPanelGraphHeight = 28.0f;
 
 
 /* **One graph, with its name and its axis in a column to the LEFT of the plot.**
@@ -550,64 +541,80 @@ static void nrex_draw_panel(nrex_ui *u, const char *title, int language,
      * mouse test and the picture in agreement.
      *
      * `NoNavInputs` is deliberately NOT set - the whole point is that the keyboard drives it. */
-    /* The panel is sized against the PICTURE, not against a fixed number of pixels.
+    /* Size the panel tightly to its visible content, clamped to the current picture so it never
+     * draws past the swapchain edge.
      *
-     * It was a fixed 560x380, which was fine for eleven knobs and is not fine for fourteen: the
-     * last three could not be reached, and the only way to see them was to drag the window
-     * bigger. Doing that is what crashed the game - the window could be dragged past the edges of
-     * the swapchain image it has to be drawn into, and ImGui happily drew outside it.
-     *
-     * So the default size is now "as much of the picture as the panel wants", and the size is
-     * CLAMPED to the picture every frame. The clamp is the part that matters: a resize survives
-     * across frames and across game window sizes, so a size that was legal once can be illegal
-     * later - a user who drags the panel wide in a large window and then starts the game smaller
-     * would otherwise be drawing off the image again. */
+     * Width is measured from the active rows, counter header, and footer buttons (with a clean
+     * ceiling), and pinned via `SetNextWindowSizeConstraints(min_w == max_w)` so dynamic values
+     * and wrapped footer hints never jitter horizontally. Height auto-fits the exact content via
+     * `AlwaysAutoResize` up to `max_h`, eliminating empty space at the bottom while engaging a
+     * vertical scrollbar automatically on small game windows (e.g. 640x360 / 800x450). */
+    const ImGuiStyle &st = ImGui::GetStyle();
+    const float gap_x = st.ItemSpacing.x;
+    const float knob_text_col = kKnobSlider + gap_x + kKnobField + gap_x;
+    const float panel_graph_w = knob_text_col - kPanelGraphGap;
+    const float lang_combo_w = 94.0f;
+    float want_w = 0.0f;
     {
         ImGuiIO &io = ImGui::GetIO();
-        float want_w = io.DisplaySize.x - 48.0f;
-        float want_h = io.DisplaySize.y - 48.0f;
-        /* A ceiling as well as a floor: on a 1920x1080 picture "as tall as the picture" would be
-         * a settings panel covering the game, and the point of an overlay is to leave something
-         * to look at. 640x720 shows all fourteen rows with room to spare. */
-        if (want_w > 640.0f) want_w = 640.0f;
-        if (want_h > 720.0f) want_h = 720.0f;
-        if (want_h < 240.0f) want_h = 240.0f;
+        const float frame_h = ImGui::GetFrameHeight();
+        const float btn_pad = st.FramePadding.x * 2.0f;
+        float content_w =
+            (ImGui::CalcTextSize("Save").x + btn_pad) + gap_x +
+            (ImGui::CalcTextSize("Reset").x + btn_pad) + gap_x +
+            (ImGui::CalcTextSize("Revert").x + btn_pad) + gap_x +
+            (ImGui::CalcTextSize("Close").x + btn_pad) + gap_x +
+            ImGui::CalcTextSize("NR").x + gap_x + frame_h + gap_x + lang_combo_w;
+        if (g_nr_enabled < 0)
+            content_w += gap_x + ImGui::CalcTextSize("(?)").x;
+        if (g_counter_line[0]) {
+            float cw = ImGui::CalcTextSize(g_counter_line).x;
+            if (cw > content_w) content_w = cw;
+            if (g_graph_frame_count > 0) {
+                float gn1 = ImGui::CalcTextSize(nr_menu_text(g_language, NR_STR_GRAPH_FRAME)).x;
+                float gn2 = ImGui::CalcTextSize(nr_menu_text(g_language, NR_STR_GRAPH_NET)).x;
+                float gax = ImGui::CalcTextSize("100.0-200.0 ms").x;
+                float gw = knob_text_col + (gn1 > gn2 ? (gn1 > gax ? gn1 : gax)
+                                                      : (gn2 > gax ? gn2 : gax));
+                if (gw > content_w) content_w = gw;
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            const nrex_row &r = rows[i];
+            float lbl_w = (r.label && r.label[0]) ? ImGui::CalcTextSize(r.label).x : 0.0f;
+            float row_w = 0.0f;
+            if (r.kind == NREX_KIND_FLOAT || r.kind == NREX_KIND_CHOICE) {
+                row_w = knob_text_col + lbl_w;
+            } else if (r.kind == NREX_KIND_FLAG) {
+                row_w = frame_h + gap_x + lbl_w;
+            } else {
+                float val_w = (r.value && r.value[0]) ? ImGui::CalcTextSize(r.value).x + 12.0f : 0.0f;
+                row_w = lbl_w + val_w;
+            }
+            if (row_w > content_w) content_w = row_w;
+        }
+
+        float max_w = io.DisplaySize.x - 32.0f;
+        if (max_w > 540.0f) max_w = 540.0f;
+        if (max_w < 200.0f) max_w = 200.0f;
+        float max_h = io.DisplaySize.y - 32.0f;
+        if (max_h > 680.0f) max_h = 680.0f;
+        if (max_h < 180.0f) max_h = 180.0f;
+
+        want_w = content_w + st.WindowPadding.x * 2.0f + 8.0f;
+        if (io.DisplaySize.y < 540.0f) want_w += st.ScrollbarSize;
+        if (want_w > max_w) want_w = max_w;
         if (want_w < 200.0f) want_w = 200.0f;
-        ImGui::SetNextWindowSize(ImVec2(want_w, want_h), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(want_w, 0.0f), ImVec2(want_w, max_h));
     }
-    ImGui::SetNextWindowPos(ImVec2(24, 24), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(16, 16), ImGuiCond_FirstUseEver);
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_AnyWindow))
         ImGui::SetNextWindowFocus();
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    /* Movable, and that is deliberate.
-     *
-     * I pinned this with `NoMove` after a report that dragging moved the panel, and that was the
-     * wrong fix: the panel is the only thing on screen the user can arrange, and taking the ability
-     * away to avoid a stray press threw out the feature to dodge the bug. It has been put back.
-     *
-     * What made me think it was unsafe was an argument that does not hold: that a moved panel would
-     * disagree with the hit test. It cannot - ImGui positions the window in the same UI-image pixels
-     * the pointer arrives in, so a window at (400, 200) and a pointer at (450, 220) are in one
-     * coordinate space, and ImGui does the hit test itself. `SetNextWindowPos` is `FirstUseEver`, so
-     * wherever the user leaves it is where it stays.
-     *
-     * The stray press is real but it is not a reason to forbid moving: the panel only receives a
-     * click while it is open, and while it is open a press on its own title bar is a press on the
-     * panel. A press anywhere else belongs to the game and never reaches ImGui, because
-     * `nrex_mouse` reports "no position" outside the UI image. */
-    /* `NoResize`: the panel is sized to the picture, and a user-resized window that outgrows the
-     * swapchain image makes ImGui draw outside the render target - which is an access violation in
-     * the driver, not a warning. Dragging the border to see the last three rows is what crashed
-     * the game.
-     *
-     * In exchange the panel is made tall enough to show everything without resizing (see the
-     * default size above), and it keeps a scrollbar for the case where it is not.
-     *
-     * A per-frame clamp was tried first and is wrong: it has to run BEFORE `Begin` to have any
-     * effect, and reading the window's current size there means `FindWindowByName` on a window
-     * that has not been created yet on the first frame. It crashed the game on every INS press. */
-    if (!ImGui::Begin(title, nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize))
+    if (!ImGui::Begin(title, nullptr,
+                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                      ImGuiWindowFlags_AlwaysAutoResize))
         { ImGui::End(); ImGui::PopStyleVar(); return; }
 
     /* Home belongs to the effect toggle, not to ImGui's navigation.
@@ -644,19 +651,12 @@ static void nrex_draw_panel(nrex_ui *u, const char *title, int language,
          *
          * The same axis rule as the corner's, and the same helper. */
         draw_graphs(g_graph_frame, g_graph_frame_count, g_graph_net, g_graph_net_count,
-                    kPanelGraphWidth, 1, kPanelGraphHeight);
+                    panel_graph_w, 1, kPanelGraphHeight);
         ImGui::Separator();
     }
 
-    /* Three fixed columns, so the controls line up as a table rather than drifting with each
-     * label's length.
-     *
-     * Before this, every row placed its widgets back to back and the window was narrower than
-     * slider + field + label wanted, so the label was clipped and the controls sat on top of one
-     * another. A column width also means the eye can run down the values, which is the whole point
-     * of a settings list. */
-    const float kSliderWidth = 190.0f;
-    const float kFieldWidth  = 86.0f;
+    const float kSliderWidth = kKnobSlider;
+    const float kFieldWidth  = kKnobField;
     const float kLabelColumn = 210.0f;
 
     for (int i = 0; i < count; ++i) {
@@ -916,7 +916,7 @@ static void nrex_draw_panel(nrex_ui *u, const char *title, int language,
      * only records the choice; the caller reads it back and asks the menu for the change through
      * the same flag the L key sets. */
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(110.0f);
+    ImGui::SetNextItemWidth(lang_combo_w);
     static const char *lang_names[] = { "English", "中文", "Русский", "Español" };
     int chosen = g_language;
     ImGui::Combo("##lang", &chosen, lang_names, 4);
@@ -925,21 +925,11 @@ static void nrex_draw_panel(nrex_ui *u, const char *title, int language,
         g_actions |= NREX_ACT_LANGUAGE;
     }
 
-    /* The panel-level hint, on the footer under the controls.
-     *
-     * This is where the panel's keys are listed - and where, until the panel kept its keys from
-     * the game (nr_input_guard.h, 2026-10-31), the sentence "the game also sees these keys" was.
-     * It lived only in `NR_STR_HINT`, and only the hand-drawn menu was handed it - so the ImGui
-     * panel, which is what every game actually loads, showed no key list and no warning at all. A
-     * player reading the panel had no way to learn that walking its rows also walked the game's
-     * menus, which is what the MK11 title-screen report was.
-     *
-     * `TextWrapped`, because the Chinese and Russian lines are long and a cut sentence is worse
-     * than a wrapped one: the footer is the only place the panel has for prose. */
     if (g_panel_hint[0]) {
-        ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.62f, 0.62f, 1.0f));
-        ImGui::TextWrapped("%s", g_panel_hint);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + want_w - st.WindowPadding.x * 2.0f);
+        ImGui::TextUnformatted(g_panel_hint);
+        ImGui::PopTextWrapPos();
         ImGui::PopStyleColor();
     }
 
