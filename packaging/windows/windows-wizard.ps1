@@ -682,6 +682,7 @@ $script:Strings=@{
   SettingsSaved='Saved. Used on the next processed frame.'; SettingsFailed='Settings could not be saved. See Setup → Check details.'
   UnsavedClose='Some NR changes were not saved. Close and discard those changes?'
   InvalidSetting='Enter a finite number within the supported range.'; FrameReadout='Last neural frame: output {0}×{1}; network {3}×{4}; processing {2} ms. This is not game FPS.'
+  FrameReadoutDX12='NR input {0}×{1} · Network {2}×{3} · Waiting for input {4} ms · NR processing {5} ms'
   PackagesLater='Python works. Install NR adds numpy and safetensors to a Python of its own.'
   GameWithoutNr='The game is running without NR. Restart it; if NR still does not appear, start it with Launch game.'
   GameElevated='The game runs as administrator, and there the Windows Vulkan loader ignores where NR is, so NR cannot reach it. Close the game and start it without administrator rights, and Steam or the launcher that starts it too.'
@@ -846,6 +847,7 @@ $script:Strings=@{
   SettingsSaved='Сохранено. Используется со следующего обработанного кадра.'; SettingsFailed='Не удалось сохранить. См. «Установка» → «Подробности проверки».'
   UnsavedClose='Некоторые изменения NR не сохранены. Закрыть окно и отбросить эти изменения?'
   InvalidSetting='Введите конечное число в допустимом диапазоне.'; FrameReadout='Последний нейронный кадр: выход {0}×{1}; сеть {3}×{4}; обработка {2} мс. Это не FPS игры.'
+  FrameReadoutDX12='Вход NR {0}×{1} · Сеть {2}×{3} · Ожидание кадра {4} мс · Обработка NR {5} мс'
   PackagesLater='Python подходит. «Установить NR» сам поставит numpy и safetensors в свою копию Python.'
   GameWithoutNr='Игра запущена без NR. Перезапустите её; если NR так и не появится, запустите её кнопкой «Запустить игру».'
   GameElevated='Игра запущена с правами администратора: в таком процессе загрузчик Vulkan в Windows не видит NR, и NR до игры не доходит. Закройте игру и запустите её без прав администратора, а также Steam или лаунчер, который её запускает.'
@@ -1010,6 +1012,7 @@ $script:Strings=@{
   SettingsSaved='Guardado. Se usará en el siguiente fotograma procesado.'; SettingsFailed='No se pudo guardar la configuración. Vea Instalación → Detalles de la comprobación.'
   UnsavedClose='Algunos cambios de NR no se guardaron. ¿Cerrar y descartar esos cambios?'
   InvalidSetting='Escriba un número finito dentro del rango admitido.'; FrameReadout='Último fotograma neuronal: salida {0}×{1}; red {3}×{4}; procesamiento {2} ms. Esto no son los FPS del juego.'
+  FrameReadoutDX12='Entrada de NR {0}×{1} · Red {2}×{3} · Espera del fotograma {4} ms · Procesamiento de NR {5} ms'
   PackagesLater='Python sirve. Instalar NR añade numpy y safetensors a una copia propia de Python.'
   GameWithoutNr='El juego se está ejecutando sin NR. Reinícielo; si NR sigue sin aparecer, inícielo con Iniciar el juego.'
   GameElevated='El juego se ejecuta como administrador, y ahí el cargador de Vulkan de Windows ignora dónde está NR, así que NR no llega a él. Cierre el juego e inícielo sin derechos de administrador, y también Steam o el lanzador que lo inicia.'
@@ -1174,6 +1177,7 @@ $script:Strings=@{
    SettingsSaved='已保存。在下一个处理帧上生效。'; SettingsFailed='设置无法保存。请查看“安装 → 检查详情”。'
    UnsavedClose='有部分 NR 更改尚未保存。关闭并放弃这些更改吗？'
    InvalidSetting='请输入支持范围内的有限数值。'; FrameReadout='上一个神经帧：输出 {0}×{1}；网络 {3}×{4}；处理 {2} 毫秒。这不是游戏 FPS。'
+   FrameReadoutDX12='NR 输入 {0}×{1} · 网络 {2}×{3} · 等待输入帧 {4} 毫秒 · NR 处理 {5} 毫秒'
    PackagesLater='Python 可用。安装 NR 会向独立的 Python 添加 numpy 和 safetensors。'
    GameWithoutNr='游戏正在没有 NR 的情况下运行。请重启它；如果 NR 仍未出现，请用“启动游戏”启动。'
    GameElevated='游戏以管理员身份运行，此时 Windows 的 Vulkan 加载器会忽略 NR 的位置，因此 NR 无法接入。请关闭游戏，以非管理员身份重新启动，Steam 或启动它的启动器也要如此。'
@@ -1764,7 +1768,12 @@ function Show-Status($Value) {
     $script:Ui.FrameReadout.Text=''
     if($Value.last_frame -and $Value.network_shape -and $Value.network_shape.Count -eq 2) {
         $frame=$Value.last_frame
-        $script:Ui.FrameReadout.Text=[string]::Format((T 'FrameReadout'),$frame.width,$frame.height,[Math]::Round([double]$frame.seconds*1000),$Value.network_shape[0],$Value.network_shape[1])
+        if($null -ne $frame.ready_wait_ms -and $null -ne $frame.work_ms) {
+            $script:Ui.FrameReadout.Text=[string]::Format((T 'FrameReadoutDX12'),$frame.width,$frame.height,
+                $Value.network_shape[0],$Value.network_shape[1],[Math]::Round([double]$frame.ready_wait_ms,1),[Math]::Round([double]$frame.work_ms,1))
+        } else {
+            $script:Ui.FrameReadout.Text=[string]::Format((T 'FrameReadout'),$frame.width,$frame.height,[Math]::Round([double]$frame.seconds*1000),$Value.network_shape[0],$Value.network_shape[1])
+        }
     }
 }
 function Finish-Bridge($Job,[bool]$Quiet) {
@@ -2324,6 +2333,11 @@ if($SelfTest) {
         }
         Show-Status ([pscustomobject]@{trigger_exists=$true;processed=12;rejected=0;network_shape=@(320,320);fresh_frames=$true;counts_complete=$true})
         if($script:Ui.Toggle.Content -ne (T 'Disable') -or $script:Ui.RuntimeState.Text -notmatch '320×320') { throw 'Localized enabled status failed' }
+        $dxFrame=[pscustomobject]@{width=768;height=432;seconds=0.044;ready_wait_ms=29;work_ms=15}
+        Show-Status ([pscustomobject]@{processed=1;network_shape=@(768,448);last_frame=$dxFrame})
+        if($script:Ui.FrameReadout.Text -notmatch '768×432.*768×448.*29.*15') { throw 'Missing DX12 wait or processing time' }
+        Show-Status ([pscustomobject]@{processed=1;network_shape=@(768,448);last_frame=[pscustomobject]@{width=768;height=432;seconds=0.044}})
+        if($script:Ui.FrameReadout.Text -notmatch '\b44\b') { throw 'Missing frame time for older daemons' }
         Show-Status ([pscustomobject]@{trigger_exists=$true;processed=0;rejected=0;fresh_frames=$false;game_elevated=$true;uac_enabled=$true})
         if($script:Ui.RuntimeState.Text -ne (T 'GameElevated')) { throw 'An elevated game was not said' }
         Show-Status ([pscustomobject]@{trigger_exists=$true;processed=0;rejected=0;fresh_frames=$false;game_elevated=$true;uac_enabled=$false})

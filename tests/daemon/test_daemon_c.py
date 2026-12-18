@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import socket
 import struct
 import subprocess
@@ -385,6 +386,12 @@ def check_live_daemon(dexe: pathlib.Path) -> None:
                     assert r.returncode == 0, f"d3d12 round {round_i} failed: {r.stdout}\n{r.stderr}\nLOG:\n{''.join(d3_lines)}"
                 joined_c = [l for l in d3_lines if " joined c" in l]
                 assert len(joined_c) == 12, f"expected 12 C GPU frames, got {len(joined_c)}: {''.join(d3_lines)}"
+                for line in joined_c:
+                    timing = re.search(r" in ([\d.]+)s .* ready_wait=([\d.]+)ms work=([\d.]+)ms", line)
+                    assert timing, line
+                    total, wait, work = map(float, timing.groups())
+                    # The legacy total rounds to whole milliseconds.
+                    assert work > 0 and abs(total * 1000 - wait - work) <= 0.502, line
                 assert any("detail_strength=0.6, colour_strength=1.4" in l for l in d3_lines), "".join(d3_lines)
             finally:
                 stop_proc(proc3)

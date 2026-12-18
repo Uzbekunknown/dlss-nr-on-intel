@@ -961,7 +961,7 @@ static const char *short_fmt_name(uint32_t fmt)
  * shrunk frame runs at scale 1, but its line gives the settings' scale, the one it was made at. */
 static void print_gpu_frame_line(const struct nr_img_pipe *p, uint32_t w, uint32_t h,
 				 uint32_t fmt, float settings_scale, const char *transport,
-				 double total_s, int shrunk, int game_reset)
+				 double total_s, int shrunk, int game_reset, double ready_wait_s)
 {
 	const struct nr_img_last *L = &p->last;
 	struct nr_frame_line f;
@@ -996,7 +996,11 @@ static void print_gpu_frame_line(const struct nr_img_pipe *p, uint32_t w, uint32
 	}
 	char line[640];
 	if (nr_format_frame_line(&f, line, sizeof line) >= 0) {
-		printf("%s\n", line);
+		if (ready_wait_s >= 0)
+			printf("%s ready_wait=%.3fms work=%.3fms\n", line, ready_wait_s * 1000,
+			       (total_s - ready_wait_s) * 1000);
+		else
+			printf("%s\n", line);
 		fflush(stdout);
 	}
 }
@@ -1452,12 +1456,15 @@ static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 
 	uint64_t motion_addr = 0ULL;
 	int game_reset = -1, reset_here = 0;
+	double ready_wait_s = -1;
 	if (d3d12) {
 		if (d3d12_reached(ctx, v, err, err_cap) != 0) {
 			gpu_frame_failed(ds, ctx, v, 0, NULL);
 			(void)reply_packet(conn, pkt->session, NR_GPU_FAILURE, 0u);
 			return xmx_device_lost() ? -1 : 1;
 		}
+		/* The RPC can arrive while the game is still drawing the input. */
+		ready_wait_s = now_seconds() - started;
 		if (!ctx->motion_session && nr_gpu_carries_motion(pkt) && ctx->input_addr != 0ULL)
 			ctx->motion_session = 1;
 		/* The offsets are followed only back to the frame the history holds. */
@@ -1511,7 +1518,7 @@ static int handle_gpu_frame(struct daemon_state *ds, struct nr_ipc_conn *conn,
 	if (!ds->cfg.quiet)
 		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,
 				     ds->watcher.live.render_scale, nr_transport_name(pkt->version),
-				     total_s, shrunk, reset_here);
+				     total_s, shrunk, reset_here, ready_wait_s);
 	ipc_conn_close(conn);
 
 #ifdef _WIN32
@@ -1694,7 +1701,7 @@ static int handle_serve_c_handoff(struct daemon_state *ds, struct nr_gpu_ctx *ct
 		if (!ds->cfg.quiet)
 			print_gpu_frame_line(&ds->img_pipe, ctx->width, ctx->height, ctx->format,
 					     ds->watcher.live.render_scale, nr_transport_name(ctx->version),
-					     total_s, shrunk, d3d12 ? (s->bytes[136] & 1u) : 0);
+					     total_s, shrunk, d3d12 ? (s->bytes[136] & 1u) : 0, -1);
 		return 0;
 	}
 
@@ -2002,7 +2009,7 @@ static int handle_legacy_frame(struct daemon_state *ds, struct nr_ipc_conn *conn
 	if (!ds->cfg.quiet)
 		print_gpu_frame_line(&ds->img_pipe, hdr->width, hdr->height, hdr->format,
 				     ds->watcher.live.render_scale, "gpu-image-host",
-				     now_seconds() - started, 0, 0);
+				     now_seconds() - started, 0, 0, -1);
 	return 0;
 }
 

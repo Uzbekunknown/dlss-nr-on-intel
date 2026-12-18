@@ -4853,6 +4853,9 @@ int xmx_serve(struct xmx_serve_args *s)
 		double t0 = frame_ms();
 		int reset_here = 0;
 		if (s->d3d12 && !serve_d3d12(s, &reset_here)) return 0;
+		/* The game's D3D12 queue signals input readiness after rendering and
+		 * copying. Separate that wait from the daemon's work on a ready frame. */
+		double ready = s->d3d12 && s->log ? frame_ms() : t0;
 		int r = serve_frame(s);
 		if (r == 1) return 0;
 		if (r) { s->reason = r < 0 ? 3 : 1; return 0; }
@@ -4878,14 +4881,16 @@ int xmx_serve(struct xmx_serve_args *s)
 		s->last_prep_ms = res->first_ms + pre;
 		if (s->log) {
 			/* `print_gpu_frame`'s line, its parts around the numbers made by the daemon. */
-			char line[512];
+			char line[640], timing[80] = "";
+			if (s->d3d12)
+				snprintf(timing, sizeof timing, " ready_wait=%.3fms work=%.3fms", ready - t0, t1 - ready);
 			int n = snprintf(line, sizeof line,
-					 "%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c%s",
+					 "%s%.3fs  change off  cut %.4f  gpu 0+%.0f+0ms  %s%.3fms compose=%.3fms history=%s%s%s%s joined c%s%s",
 					 s->head, s->last_total_ms / 1000.0, res->cut, net, s->middle, s->last_prep_ms, post,
 					 res->history ? (s->frame.follow ? "moved" : "still") : "none",
 					 reset_here ? " game-reset" : "",
 					 res->history && res->cut > s->frame.cut_limit ? " cut-over" : "",
-					 s->d3d12 && (s->request[136] & 4u) ? " shrunk" : "", s->newline);
+					 s->d3d12 && (s->request[136] & 4u) ? " shrunk" : "", timing, s->newline);
 			if (n > 0 && n < (int)sizeof line) WriteFile((HANDLE)s->log, line, (DWORD)n, &wrote, NULL);
 		}
 		CloseHandle(pipe);

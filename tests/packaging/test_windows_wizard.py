@@ -2254,6 +2254,20 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(result["gpu_fallbacks"], [])
         self.assertEqual(result["last_frame"]["transport"], "gpu-shared")
 
+    def test_dx12_frame_wait_and_work(self):
+        state = core._new_log_state()
+        line = ("768x432 R8G8B8A8_UNORM in 0.044s  change off  cut 0.0009  gpu 0+13+0ms  "
+                "network 768x448 scale 0.4 transport=gpu-shared-d3d12 image prep=0.850ms "
+                "compose=0.310ms history=still shrunk joined c")
+        core._parse_log_line(state, line + " ready_wait=29.125ms work=14.875ms")
+        self.assertEqual(state["last_frame"]["seconds"], 0.044)
+        self.assertEqual(state["last_frame"]["ready_wait_ms"], 29.125)
+        self.assertEqual(state["last_frame"]["work_ms"], 14.875)
+        for suffix in ("", " ready_wait=nanms work=-1ms", " ready_wait=29.1ms"):
+            core._parse_log_line(state, line + suffix)
+            self.assertNotIn("ready_wait_ms", state["last_frame"])
+            self.assertNotIn("work_ms", state["last_frame"])
+
     def test_gpu_daemon_diagnostics_ignore_invalid_records_and_limit_fallbacks(self):
         state = core._new_log_state()
         for line in ('daemon session []', 'daemon session {broken}',

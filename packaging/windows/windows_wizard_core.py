@@ -2949,6 +2949,10 @@ def _parse_log_line(state, line):
             state["last_frame"]["transport"] = transport[1]
         if image:
             state["last_frame"].update(prep_ms=float(image[1]), compose_ms=float(image[2]))
+        if transport and transport[1] == "gpu-shared-d3d12":
+            timing = re.search(r"\bready_wait=(\d+(?:\.\d+)?)ms work=(\d+(?:\.\d+)?)ms\b", line)
+            if timing:
+                state["last_frame"].update(ready_wait_ms=float(timing[1]), work_ms=float(timing[2]))
         if match[4].lower() in ("nan", "inf", "-inf"):
             state["errors"] += 1
             state["error_tail"].append("Non-finite image change: " + line[:400])
