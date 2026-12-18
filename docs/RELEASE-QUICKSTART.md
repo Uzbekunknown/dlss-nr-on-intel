@@ -201,6 +201,14 @@ frames until the next: it pulses less, and costs most of the gain (16.7).
 multiplications on another kernel, from the next game start; the picture is the same. It is
 there for A-series owners to try and report, and is slower on Arc B-series and Core Ultra.
 
+**Experimental: OpenCL Xe2 backend (Arc B-series & Core Ultra)** runs the network on Intel's
+OpenCL 3.0 Xe2 kernels (2D-Block-IO + DPAS, `XMX_OPENCL=1`) instead of Vulkan compute, from the
+next game start. It produces the exact same picture as Vulkan (bit-exact) and automatically falls
+back to Vulkan if the GPU or OpenCL runtime does not support it. On the Arc 140V (Windows driver
+32.0.101.9261, network B, `speed_test --path gpu`), it reaches 8.4 ms (119.5 fps) at 1280×720 and
+13.4 ms (74.7 fps) at 1920×1080 at render scale 0.4, and has run live in Mortal Kombat 11 (DXVK),
+Cyberpunk 2077 (DirectX 12 XeSS) and Hogwarts Legacy (DirectX 12 FSR 3.1).
+
 **Network.** `nvngx_dlssnr.dll` 310.9.16 carries two networks: **A**, the one NR has always
 run, and **B**, a smaller one NVIDIA added. With that DLL, **Install NR** takes B out of it
 beside A and runs B, the faster one; **NR controls** offers both under **Network**, and the

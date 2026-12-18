@@ -45,7 +45,7 @@ decoupled async modes into `work/nr-linux.env` (`--backend vulkan --sync` switch
 In Steam, open a game's **Properties > Launch Options** and put in what `nr-setup` printed:
 
 ```
-"/path/to/dlss-nr-linux-0.0.8.1/nr-run" %command%
+"/path/to/dlss-nr-linux-0.0.9/nr-run" %command%
 ```
 
 That is all a game needs. `nr-run` starts NR's daemon on the host before Steam's container
