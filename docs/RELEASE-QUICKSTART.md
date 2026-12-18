@@ -140,7 +140,7 @@ rate is lower than these. **Speed test** runs it again, with no game running. **
 carries the result, the whole round trip too, with the GPU, driver, CPU, memory and power, so
 reports from testers say what each GPU does.
 
-Set the game itself to an 800×450 window for the first comparison. NR starts off;
+Set the game itself to a 1280×720 window for the first comparison. NR starts off;
 **Enable/disable NR** changes it while the game runs. If the game was already running
 when NR was installed, restart it. The status distinguishes a model that is loaded from
 fresh processed game frames; processed-frame throughput is not a game FPS measurement.
@@ -269,7 +269,7 @@ weight extraction, `--skip-weights` reuses it; setup refuses this option when th
 weights are missing. `--dry-run` skips installation into the game, but can still
 extract weights into the release folder.
 
-Start with a Vulkan game in a **640x360 to 800x450** window. On Windows, a DirectX
+Start with a Vulkan game in a **1280×720** window (or smaller if needed). On Windows, a DirectX
 game needs a translation path such as matching DXVK DLLs for D3D8–11; this manual
 `setup.bat` does not install DXVK (the setup window does). Back up game-local DLLs
 before replacing them. If Steam restarts the game, launch Steam

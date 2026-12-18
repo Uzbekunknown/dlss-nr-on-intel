@@ -170,7 +170,7 @@ running and can be reused by the game on the same pipe.
 
 For a first game test, choose a **64-bit game with its own Vulkan renderer**.
 For example, DOOM (2016) has a Vulkan graphics-API option in Advanced Settings.
-Set a small window, such as 800x450 if the game offers it, before enabling NR.
+Set a 1280×720 window (or smaller if needed) before enabling NR.
 
 From the same configured Command Prompt, replace both example paths:
 
