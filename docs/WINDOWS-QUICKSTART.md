@@ -221,6 +221,32 @@ falls back to Vulkan compute automatically.
   `13.9 ms` / 72 FPS) and 720p@0.4 from `11.6 ms` to `8.9 ms`. Keep the default Vulkan
   backend if you hit a driver issue.
 
+### Reading DirectX 12 timings
+
+With XeSS or FSR 3.1 in `mode=after`, the game finishes upscaling before NR
+processes the frame. The GPU queue waits for that frame's answer before the
+proxy applies the edit and the game continues. The panel's network time covers
+only the model. The proxy can give NR a smaller image than the display resolution.
+
+For XeSS with shrink enabled, the proxy can read and update an FP16 output
+texture directly. Check `nr-xess.log` for `accessing XeSS's FP16 output directly`.
+If the format or driver lacks typed UAV loads and stores, the proxy uses the
+existing copy path. To compare or troubleshoot, set `shrink_texture=0` in
+`nr-xess.txt` beside the game and restart. This keeps the same render scale.
+
+On a normal D3D12 frame, Setup and `work\nr_daemon.log` separate two intervals.
+
+- `ready_wait` measures how long the daemon waited for the game to finish the
+  input. This can overlap rendering, XeSS and the proxy's input copy.
+- `work` measures the daemon's time from input readiness through completion.
+  It includes preparation, the network and composition. The proxy still has
+  to apply the result at display resolution.
+
+The total after `in` already includes both intervals. The proxy's submission-to-reply
+time also includes queued game work. To measure the FPS cost, compare the same
+scene with NR off and on. With frame generation active, compare the time per
+rendered frame separately from the displayed FPS.
+
 ### What about DirectX games?
 
 The layer intercepts Vulkan presents. A DirectX game does not become compatible

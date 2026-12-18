@@ -1970,6 +1970,25 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 		       game_exposure.state, exposure);
 		failures++;
 	}
+	if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+		D3D12_FEATURE_DATA_FORMAT_SUPPORT caps = { .Format = format };
+		UINT needed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+		int direct = config.shrink_texture &&
+			SUCCEEDED(ID3D12Device_CheckFeatureSupport(gpu.device, D3D12_FEATURE_FORMAT_SUPPORT,
+							       &caps, sizeof caps)) && (caps.Support2 & needed) == needed;
+		if (direct) {
+			D3D12_RESOURCE_DESC desc;
+			ID3D12Resource_GetDesc(out, &desc);
+			ID3D12DescriptorHeap *view = texture_view(out, &desc);
+			if (!texture_pair.announced || !view || texture_view(out, &desc) != view) {
+				printf("FAIL %s: missing or unstable FP16 texture descriptor\n", name);
+				failures++;
+			}
+		} else if (!shrunk.copy || !shrunk.result) {
+			printf("FAIL %s: missing FP16 copy buffers\n", name);
+			failures++;
+		}
+	}
 	if (seen.pOutputTexture != out || !cut_now || shrunk.width != out_w || shrunk.height != out_h
 	    || nr.width != want_w || nr.height != want_h) {
 		printf("FAIL %s: NR was not given the output made smaller (%ux%u from %ux%u; %s)\n", name, nr.width,
@@ -3032,8 +3051,30 @@ static int run_ffx_custom(void)
 	return failures != 0;
 }
 
+/* With Install NR's environment, a missing pipe must send the worker straight
+ * to start_daemon(), even on the very first HELLO. No process is launched here. */
+static int test_missing_pipe(void)
+{
+	char saved[sizeof config.pipe];
+	memcpy(saved, config.pipe, sizeof saved);
+	snprintf(config.pipe, sizeof config.pipe, "\\\\.\\pipe\\nr-test-missing-%lu", GetCurrentProcessId());
+	struct nr_gpu_packet packet = { .version = NR_GPU_D3D12_VERSION, .action = NR_GPU_HELLO, .session = 1 };
+	struct nr_gpu_reply reply;
+	env_count = 1;
+	ULONGLONG start = GetTickCount64();
+	int ok = exchange_rpc(&packet, &reply);
+	DWORD error = GetLastError();
+	ULONGLONG elapsed = GetTickCount64() - start;
+	env_count = 0;
+	memcpy(config.pipe, saved, sizeof saved);
+	int failed = ok || error != ERROR_FILE_NOT_FOUND || elapsed >= 1000;
+	printf("%s autostart HELLO with no pipe: %llu ms, error %lu\n", failed ? "FAIL" : "ok  ", elapsed, error);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
+	if (test_missing_pipe()) return 1;
 	_snwprintf(log_path, MAX_PATH + 16, L"test_nr_xess.log");
 	build_tables();
 	nr_split_set_log(say_line);
@@ -3174,6 +3215,10 @@ int main(int argc, char **argv)
 	daemon_settings_gone();
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, R16G16B16A16_FLOAT",
 			     384, 256, 0.5, 128, 192, 128, 1);
+	config.shrink_texture = 0;
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, FP16 buffer fallback",
+			     384, 256, 0.5, 128, 192, 128, 1);
+	config.shrink_texture = 1;
 	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT",
 			     384, 256, 0.5, 128, 192, 128, 1);
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT",

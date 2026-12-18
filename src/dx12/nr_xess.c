@@ -72,6 +72,8 @@
 #include "nr_xess_lay.h"
 #include "nr_xess_shrink.h"
 #include "nr_xess_spread.h"
+#include "nr_xess_shrink_texture.h"
+#include "nr_xess_spread_texture.h"
 #ifndef NR_XESS_TEST
 #ifndef NR_PROXY_FFX            /* nr_ffx.c builds this file into a DLL of FidelityFX's exports */
 #include "nr_xess_exports.h"
@@ -245,8 +247,9 @@ static struct {
 	 * output's: 4.7-7 ms less a frame at 1440p and 12-15 at 4K on the Arc 140V (2026-11-22). Not
 	 * with the edit cache, nor an 8-bit output. Read once, as the mode is. */
 	int shrink;
+	int shrink_texture;  /* direct access to XeSS's FP16 output when typed UAV loads are available */
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1 };
+	     20.0f, 0, 0, 0.000732f, 1, 1 };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -317,6 +320,8 @@ static void read_settings(int first)
 			config.deferred_neutral = (float)atof(value);
 		else if (!strcmp(line, "shrink") && first)
 			config.shrink = atoi(value) != 0;
+		else if (!strcmp(line, "shrink_texture") && first)
+			config.shrink_texture = atoi(value) != 0;
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
@@ -1519,12 +1524,20 @@ static DWORD WINAPI worker(LPVOID unused)
 
 /* ---- GPU objects ---- */
 
+/* Bytes after the end of each of our buffers. The passes read them through root descriptors,
+ * which nothing bounds, and the Arc 140V's reads of a buffer's last pixels reach past them: in
+ * test_nr_xess, SPREAD over a 384x256 R11G11B10 copy (393 216 bytes, six whole 64 KiB pages)
+ * faulted on the page after it once that page was free (DRED, driver 32.0.101.9261,
+ * 2026-12-19), with every address the pass computes clamped inside the copy. A committed
+ * buffer takes whole 64 KiB pages, so a tail this small moves those reads into its own. */
+#define BUFFER_TAIL 256
+
 static ID3D12Resource *make_buffer(D3D12_HEAP_TYPE heap, UINT64 size, D3D12_RESOURCE_FLAGS flags,
 				   D3D12_RESOURCE_STATES state)
 {
 	D3D12_HEAP_PROPERTIES properties = { .Type = heap };
 	D3D12_RESOURCE_DESC desc = {
-		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size + BUFFER_TAIL, .Height = 1,
 		.DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_UNKNOWN,
 		.SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = flags,
 	};
@@ -1579,8 +1592,21 @@ static void release_motion(void)
 	nr.motion_previous = 0;
 }
 
+/* Optional pair for the FP16 XeSS output. The buffer passes remain available
+ * for the other formats and for drivers without typed loads. */
+static struct {
+	ID3D12RootSignature *root[2];
+	ID3D12PipelineState *pipeline[2];
+	int tried, ready, announced;
+} texture_pair;
+
 static int build_device(ID3D12Device *device)
 {
+	for (int i = 0; i < 2; i++) {
+		if (texture_pair.pipeline[i]) ID3D12PipelineState_Release(texture_pair.pipeline[i]);
+		if (texture_pair.root[i]) ID3D12RootSignature_Release(texture_pair.root[i]);
+	}
+	memset(&texture_pair, 0, sizeof texture_pair);
 	ID3D12PipelineState **pipelines[15] = { &nr.clear_pipeline, &nr.claim_pipeline, &nr.track_pipeline,
 						 &nr.match_pipeline, &nr.reduce_pipeline, &nr.pipeline,
 						 &nr.encode_pipeline, &nr.motion_pipeline, &nr.compose_pipeline,
@@ -1601,7 +1627,7 @@ static int build_device(ID3D12Device *device)
 	nr.marker = NULL;
 	nr.device = device;
 	ID3D12Device_AddRef(device);
-	/* Every pass carries the same root signature; any one's will do. */
+	/* The buffer passes all carry the same root signature. */
 	if (FAILED(ID3D12Device_CreateRootSignature(device, 0, nr_xess_apply, sizeof nr_xess_apply,
 			&IID_ID3D12RootSignature, (void **)&nr.signature))) {
 		say("the compute passes' root signature was refused\n");
@@ -2485,11 +2511,13 @@ struct cut_constants {
 	uint32_t align;                  /* nr_xess.hlsl's: a uint2 starts the next four constants */
 	uint32_t other_size[2];          /* SHRINK: the output's extent; SPREAD: the smaller frame's */
 	float other_scale[2];            /* ... over this pass's extent, divided on the CPU: exact where it is */
-	uint32_t unused[12];
+	uint32_t output_base[2];          /* the output region in the game's texture */
+	uint32_t unused[10];
 };
 
 _Static_assert(sizeof(struct cut_constants) == 40 * 4, "the root signature takes 40 constants");
 _Static_assert(offsetof(struct cut_constants, other_size) == 24 * 4, "nr_xess.hlsl starts other_size at 96 bytes");
+_Static_assert(offsetof(struct cut_constants, output_base) == 28 * 4, "nr_xess.hlsl starts output_base at 112 bytes");
 
 /* What one frame's cut hands the daemon: its fence, held, since the session may close before
  * the worker gets to it, the frame's value V, the session it belongs to, the V of the frame
@@ -2508,6 +2536,14 @@ struct handover {
 /* The daemon's side of a control exchange (nr_gpu_rpc.h); test_nr_xess puts its own in. */
 static int exchange_rpc(const struct nr_gpu_packet *packet, struct nr_gpu_reply *reply)
 {
+	/* With a local launcher we may be the only process that can create the pipe.
+	 * Don't spend the RPC's entire 10 s deadline waiting for ourselves. A busy
+	 * server, an external daemon and all FRAME/RELEASE calls keep that deadline. */
+	if (packet->action == NR_GPU_HELLO && env_count && !WaitNamedPipeA(config.pipe, 1)
+	    && GetLastError() == ERROR_FILE_NOT_FOUND) {
+		memset(reply, 0, sizeof *reply);
+		return 0;
+	}
 	return nr_gpu_rpc(config.pipe, packet, reply);
 }
 
@@ -2529,7 +2565,7 @@ static struct {
 	uint64_t calls, last_call;   /* executes so far, and the one that handed `last` over */
 	float last_jitter[2];        /* that frame's jitter */
 	int followed;                /* that frame carries offsets for the daemon's history */
-	char said[160];              /* the last reason a frame went through whole */
+	char said[384];              /* the last reason a frame went through whole */
 	uint32_t answered, declined, failed;
 	uint64_t window_start, window_frames;
 	double window_ms;
@@ -2591,7 +2627,7 @@ static void say_hello(void)
 		&& WaitForSingleObject(daemon_process, 0) == WAIT_TIMEOUT;
 	cut.retry = now_tick + (warming ? 500 : 5000);
 	InterlockedExchange(&cut.hello, 0);
-	char why[96];
+	char why[sizeof cut.said];
 	snprintf(why, sizeof why, "no daemon at %s took a D3D12 session (%s); asked again every %s",
 		 config.pipe, ok ? "it declined, and its log says why" : "no answer",
 		 warming ? "0.5 s while starting" : "5 s");
@@ -2628,8 +2664,8 @@ static void hand_over(struct handover *h)
 		uint64_t tick = GetTickCount64();
 		if (!cut.window_start) cut.window_start = tick;
 		if (tick - cut.window_start >= 5000) {
-			say("NR: %llu frames in %.1f s, each answered on its own frame, %.0f ms from its copy to "
-			    "the answer; %u declined so far\n", cut.window_frames, (tick - cut.window_start) / 1000.0,
+			say("NR: %llu frames in %.1f s, each answered on its own frame, %.1f ms from queue submission "
+			    "to reply (includes game queue time), %u declined so far\n", cut.window_frames, (tick - cut.window_start) / 1000.0,
 			    cut.window_ms / (double)cut.window_frames, cut.declined);
 			cut.window_start = tick;
 			cut.window_frames = 0;
@@ -3508,7 +3544,7 @@ static ID3D12Resource *own_make(ID3D12Device *device, const D3D12_RESOURCE_DESC 
 static ID3D12Resource *own_buffer(ID3D12Device *device, UINT64 size, D3D12_RESOURCE_FLAGS flags)
 {
 	D3D12_RESOURCE_DESC desc = {
-		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1,
+		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size + BUFFER_TAIL, .Height = 1,
 		.DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_UNKNOWN,
 		.SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = flags,
 	};
@@ -3756,49 +3792,130 @@ static void own_lay(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_param
 #define CUT_DEFERRED 1
 #define CUT_SHRINK 2
 
+static int texture_pipelines(void)
+{
+	if (texture_pair.tried) return texture_pair.ready;
+	texture_pair.tried = 1;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT caps = { .Format = DXGI_FORMAT_R16G16B16A16_FLOAT };
+	UINT needed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+	if (FAILED(ID3D12Device_CheckFeatureSupport(nr.device, D3D12_FEATURE_FORMAT_SUPPORT, &caps, sizeof caps))
+	    || (caps.Support2 & needed) != needed) return 0;
+	const void *code[] = { nr_xess_shrink_texture, nr_xess_spread_texture };
+	SIZE_T sizes[] = { sizeof nr_xess_shrink_texture, sizeof nr_xess_spread_texture };
+	for (int i = 0; i < 2; i++) {
+		if (FAILED(ID3D12Device_CreateRootSignature(nr.device, 0, code[i], sizes[i],
+			    &IID_ID3D12RootSignature, (void **)&texture_pair.root[i]))) return 0;
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
+			.pRootSignature = texture_pair.root[i], .CS = { code[i], sizes[i] },
+		};
+		if (FAILED(ID3D12Device_CreateComputePipelineState(nr.device, &desc,
+			    &IID_ID3D12PipelineState, (void **)&texture_pair.pipeline[i]))) return 0;
+	}
+	texture_pair.ready = 1;
+	return 1;
+}
+
+/* The texture owns its one immutable descriptor. No descriptor is overwritten
+ * while an older frame can still be queued, and a recycled texture address
+ * cannot pick up a previous resource's view. The descriptor does not own the
+ * resource. Return a borrowed reference for the duration of this execute. */
+static ID3D12DescriptorHeap *texture_view(ID3D12Resource *frame, const D3D12_RESOURCE_DESC *desc)
+{
+	static const GUID key = { 0x3ccef3ad, 0x3a18, 0x4d3b, { 0xb2, 0x58, 0x32, 0xb3, 0x69, 0xf5, 0xea, 0x28 } };
+	if (!config.shrink_texture || strcmp(upscaler, "XeSS") ||
+	    desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc->DepthOrArraySize != 1 ||
+	    desc->SampleDesc.Count != 1 || desc->Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+	    !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !texture_pipelines()) return NULL;
+	ID3D12DescriptorHeap *heap = NULL;
+	UINT bytes = sizeof heap;
+	HRESULT hr = ID3D12Resource_GetPrivateData(frame, &key, &bytes, &heap);
+	if (hr == DXGI_ERROR_NOT_FOUND) {
+		D3D12_DESCRIPTOR_HEAP_DESC hd = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+			.NumDescriptors = 1, .Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+		if (FAILED(ID3D12Device_CreateDescriptorHeap(nr.device, &hd, &IID_ID3D12DescriptorHeap,
+			    (void **)&heap))) return NULL;
+		D3D12_CPU_DESCRIPTOR_HANDLE handle;
+		ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap, &handle);
+		D3D12_UNORDERED_ACCESS_VIEW_DESC uav = { .Format = desc->Format,
+			.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
+		ID3D12Device_CreateUnorderedAccessView(nr.device, frame, NULL, &uav, handle);
+		if (FAILED(ID3D12Resource_SetPrivateDataInterface(frame, &key, (IUnknown *)heap))) {
+			ID3D12DescriptorHeap_Release(heap);
+			return NULL;
+		}
+	} else if (FAILED(hr) || !heap || bytes != sizeof heap) return NULL;
+	ID3D12DescriptorHeap_Release(heap);
+	if (!texture_pair.announced) {
+		say("shrink: accessing XeSS's FP16 output directly for SHRINK and SPREAD\n");
+		texture_pair.announced = 1;
+	}
+	return heap;
+}
+
+static void texture_dispatch(ID3D12GraphicsCommandList *l, ID3D12DescriptorHeap *heap,
+			     const struct cut_constants *k, int spread)
+{
+	D3D12_GPU_DESCRIPTOR_HANDLE handle;
+	ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &handle);
+	ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &heap);
+	ID3D12GraphicsCommandList_SetComputeRootSignature(l, texture_pair.root[spread]);
+	ID3D12GraphicsCommandList_SetPipelineState(l, texture_pair.pipeline[spread]);
+	ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof *k / 4, k, 0);
+	ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 1, handle);
+	if (spread) {
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 2, ID3D12Resource_GetGPUVirtualAddress(cut.gpu.input));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 3, ID3D12Resource_GetGPUVirtualAddress(cut.gpu.output));
+	} else {
+		ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 2, ID3D12Resource_GetGPUVirtualAddress(cut.gpu.input));
+	}
+	ID3D12GraphicsCommandList_Dispatch(l, (k->width + 7) / 8, (k->height + 7) / 8, 1);
+}
+
 static struct {
 	UINT width, height;          /* the output's region, its format and kind */
+	ID3D12Device *device;         /* borrowed, for matching the copy buffers */
 	DXGI_FORMAT format;
 	int kind;
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
 	ID3D12Resource *copy, *result;   /* the output as a buffer, and SPREAD's result to copy back */
 } shrunk;
 
-static int shrink_ready(ID3D12Device *device, DXGI_FORMAT format, int kind, UINT width, UINT height)
+static int shrink_ready(ID3D12Device *device, DXGI_FORMAT format, int kind, UINT width, UINT height, int direct)
 {
 	own_collect();
-	if (shrunk.copy && shrunk.result && width == shrunk.width && height == shrunk.height
+	if (device == shrunk.device && (direct || (shrunk.copy && shrunk.result))
+	    && width == shrunk.width && height == shrunk.height
 	    && format == shrunk.format)
 		return 1;
 	own_retire(shrunk.copy, NULL);
 	own_retire(shrunk.result, NULL);
 	UINT64 bytes;
 	own_layout(device, format, width, height, D3D12_RESOURCE_FLAG_NONE, &shrunk.footprint, &bytes);
-	shrunk.copy = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_NONE);
-	shrunk.result = own_buffer(device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	shrunk.copy = direct ? NULL : own_buffer(device, bytes, D3D12_RESOURCE_FLAG_NONE);
+	shrunk.result = direct ? NULL : own_buffer(device, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	shrunk.device = device;
 	shrunk.width = width;
 	shrunk.height = height;
 	shrunk.format = format;
 	shrunk.kind = kind;
-	return shrunk.copy && shrunk.result;
+	return direct || (shrunk.copy && shrunk.result);
 }
 
 /* `shrink`'s continuation, once the queue has the daemon's V + 1: SPREAD over the output's region,
- * from the copy SHRINK read (the output is as XeSS left it until then), into a buffer copied back
- * where XeSS wrote. `k` is the cut's constants for the smaller frame. Our buffers start and end in
- * COMMON; the output in `at`. */
+ * either in place on the FP16 UAV, or via buffers and a copy back into the output region. */
 static void shrink_spread(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_params_t *p,
-			  const struct cut_constants *k, ID3D12Resource *frame, D3D12_RESOURCE_STATES at)
+			  const struct cut_constants *k, ID3D12Resource *frame, D3D12_RESOURCE_STATES at,
+			  ID3D12DescriptorHeap *texture)
 {
 	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
 		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 		source = D3D12_RESOURCE_STATE_COPY_SOURCE, dest = D3D12_RESOURCE_STATE_COPY_DEST,
 		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 	struct batch b = { .count = 0 };
-	add(&b, shrunk.copy, common, read);
+	if (!texture) add(&b, shrunk.copy, common, read);
 	add(&b, cut.gpu.input, common, read);
 	add(&b, cut.gpu.output, common, read);
-	add(&b, shrunk.result, common, write);
+	if (!texture) add(&b, shrunk.result, common, write);
 	flush(l, &b);
 	struct cut_constants ks = *k;
 	ks.width = shrunk.width;
@@ -3809,6 +3926,15 @@ static void shrink_spread(ID3D12GraphicsCommandList *l, const xess_d3d12_execute
 	ks.other_size[1] = k->height;
 	ks.other_scale[0] = (float)((double)k->width / shrunk.width);
 	ks.other_scale[1] = (float)((double)k->height / shrunk.height);
+	if (texture) {
+		texture_dispatch(l, texture, &ks, 1);
+		b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+			.UAV = { .pResource = frame } };
+		add(&b, cut.gpu.input, read, common);
+		add(&b, cut.gpu.output, read, common);
+		flush(l, &b);
+		return;
+	}
 	ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);
 	ID3D12GraphicsCommandList_SetPipelineState(l, nr.spread_pipeline);
 	ID3D12Resource *spreading[5] = { shrunk.copy, cut.gpu.input, cut.gpu.output, nr.linear_table, nr.linear_table };
@@ -3896,11 +4022,6 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 			nr.broken = 1;
 		}
 	}
-	if (shrink && !nr.broken && !shrink_ready(device, desc.Format, kind, out_width, out_height)) {
-		ID3D12Device_Release(device);
-		cut_said("the output's buffers for shrink could not be made");
-		return NULL;
-	}
 	ID3D12Device_Release(device);
 	if (nr.broken) return NULL;
 	if (cut.broken) {
@@ -3924,6 +4045,12 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		return NULL;
 	}
 	char why[160];
+	ID3D12DescriptorHeap *texture = shrink && frame_at == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+		? texture_view(frame, &desc) : NULL;
+	if (shrink && !shrink_ready(nr.device, desc.Format, kind, out_width, out_height, texture != NULL)) {
+		cut_said("the output's buffers for shrink could not be made");
+		return NULL;
+	}
 	if (!nr_split_prepare(list, why, sizeof why)) {
 		cut_said(why);
 		return NULL;
@@ -3978,6 +4105,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		.kind = (uint32_t)nr.kind, .white = white, .strength = config.strength,
 		.frame = { (uint32_t)value, (uint32_t)(value >> 32) },
 		.offsets = (uint32_t)cut.gpu.motion,
+		.output_base = { base.x, base.y },
 		.jitter = { jitter[0], jitter[1] },
 		.previous_jitter = { cut.last_jitter[0], cut.last_jitter[1] },
 	};
@@ -3999,13 +4127,18 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 
 	const D3D12_RESOURCE_STATES at = frame_at;   /* the frame's state at the call */
 
-	/* The first half: the frame as a buffer, and the frame NR is given from it; after the frame
-	 * in the same buffer, from a copy of the vectors, the offsets when they are to be followed. */
-	/* with `shrink`, the output's region goes to a buffer of its own extent, and SHRINK takes it
-	 * from there instead of ENCODE */
+	/* SHRINK reads XeSS's FP16 output directly if possible. Other cases copy the
+	 * colour into a buffer. Motion offsets still follow the image in the shared input. */
 	ID3D12Resource *copied = shrink ? shrunk.copy : nr.staging;
-	add(&b, frame, at, source);
-	add(&b, copied, common, dest);
+	if (texture) {
+		/* Order XeSS's writes before the in-place passes. Both halves use
+		 * UNORDERED_ACCESS and the queue fence orders them across the cut. */
+		b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+			.UAV = { .pResource = frame } };
+	} else {
+		add(&b, frame, at, source);
+		add(&b, copied, common, dest);
+	}
 	if (f) {
 		cache_copy_in(&b, p, f);
 	} else if (follow) {
@@ -4019,7 +4152,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	D3D12_TEXTURE_COPY_LOCATION into = { .pResource = copied,
 		.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
 		.PlacedFootprint = shrink ? shrunk.footprint : nr.footprint };
-	ID3D12GraphicsCommandList_CopyTextureRegion(l, &into, 0, 0, 0, &colour, &box);
+	if (!texture) ID3D12GraphicsCommandList_CopyTextureRegion(l, &into, 0, 0, 0, &colour, &box);
 	if (f) {
 		cache_copy(l, p, f);
 		cache_copy_out(&b, p, f);
@@ -4035,11 +4168,13 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		add(&b, p->pVelocityTexture, source, vectors_at);
 		add(&b, nr.motion[0], dest, read);
 	}
-	add(&b, frame, source, at);
-	add(&b, copied, dest, read);
+	if (!texture) {
+		add(&b, frame, source, at);
+		add(&b, copied, dest, read);
+	}
 	add(&b, cut.gpu.input, common, write);
 	flush(l, &b);
-	ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);
+	if (!texture) ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);
 	if (shrink) {
 		struct cut_constants ks = k;
 		ks.pitch = shrunk.footprint.Footprint.RowPitch;
@@ -4047,9 +4182,14 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		ks.other_size[1] = out_height;
 		ks.other_scale[0] = (float)((double)out_width / width);
 		ks.other_scale[1] = (float)((double)out_height / height);
-		ID3D12GraphicsCommandList_SetPipelineState(l, nr.shrink_pipeline);
-		ID3D12Resource *shrinking[5] = { shrunk.copy, nr.srgb_table, shrunk.copy, shrunk.copy, shrunk.copy };
-		bind_cut(l, &ks, shrinking, cut.gpu.input);
+		if (texture) {
+			texture_dispatch(l, texture, &ks, 0);
+			if (follow) ID3D12GraphicsCommandList_SetComputeRootSignature(l, nr.signature);
+		} else {
+			ID3D12GraphicsCommandList_SetPipelineState(l, nr.shrink_pipeline);
+			ID3D12Resource *shrinking[5] = { shrunk.copy, nr.srgb_table, shrunk.copy, shrunk.copy, shrunk.copy };
+			bind_cut(l, &ks, shrinking, cut.gpu.input);
+		}
 	} else {
 		ID3D12GraphicsCommandList_SetPipelineState(l, nr.encode_pipeline);
 		ID3D12Resource *encoding[5] = { nr.staging, nr.srgb_table, nr.staging, nr.staging, nr.staging };
@@ -4072,7 +4212,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		bind_cut(l, &k, moving, cut.gpu.input);
 	}
 	add(&b, cut.gpu.input, write, common);
-	add(&b, copied, read, common);
+	if (!texture) add(&b, copied, read, common);
 	if (!f && follow) add(&b, nr.motion[0], read, common);
 	flush(l, &b);
 	if (f) cache_done(l, 1, f->depth != NULL);
@@ -4098,7 +4238,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		cut_said(why);
 		return NULL;
 	}
-	nr_split_snapshot_free(state);
+	if (!texture) nr_split_snapshot_free(state);
 	cut.last = value;
 	cut.last_call = call;
 	cut.last_jitter[0] = jitter[0];
@@ -4111,7 +4251,12 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		return p->pOutputTexture;
 	}
 	if (shrink) {
-		shrink_spread(l, p, &k, frame, at);
+		shrink_spread(l, p, &k, frame, at, texture);
+		if (texture) {
+			/* Changing heaps invalidates both graphics and compute tables. */
+			nr_split_restore(l, state);
+			nr_split_snapshot_free(state);
+		}
 		return frame;
 	}
 

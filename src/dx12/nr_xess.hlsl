@@ -1,6 +1,6 @@
-/* nr_xess.hlsl — the proxy's compute passes, one root signature.
+/* nr_xess.hlsl — the proxy's compute passes.
  *
- * Built nine times (build_xess.bat), one pass each. With mode=carry, NR's change to an
+ * Built once per pass (build_xess.bat). With mode=carry, NR's change to an
  * earlier frame is carried to this one:
  *   CLEAR   empties the claims;
  *   CLAIM   marks, on the last frame's pixels, the vectors of the surfaces that came from each;
@@ -34,9 +34,8 @@
  *   SHRINK  the output made smaller as the daemon makes a frame smaller, on its display levels;
  *   SPREAD  in the continuation, that frame's change, read bilinearly, added as COMPOSE adds it.
  *
- * Everything arrives as buffers — copies of the game's textures laid out in their own
- * formats — because root descriptors reach buffers directly, where a texture would need a
- * descriptor heap of ours bound on the game's command list.
+ * Most passes use root buffer descriptors. SHRINK_TEXTURE and SPREAD_TEXTURE
+ * share a typed FP16 UAV on XeSS's output to avoid both full-resolution copies.
  *
  * Positions. A colour pixel's index is its centre. Pixel c of a frame drawn with jitter J
  * shows the scene at c - J, the "unjittered" position (XeSS shears the projection by +J, so
@@ -52,8 +51,19 @@
  * (CLAIM, `contested`): a surface uncovered behind something that moved. There it holds
  * UNKNOWN, which reads as off screen from then on.
  */
+#if defined(SHRINK_TEXTURE)
+#define SHRINK
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(UAV(u2)), UAV(u0)"
+#elif defined(SPREAD_TEXTURE)
+#define SPREAD
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(UAV(u2)), SRV(t1), SRV(t2)"
+#else
 #define RS "RootConstants(num32BitConstants=40, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), " \
            "SRV(t5), SRV(t6), UAV(u0), UAV(u1)"
+#endif
+#if defined(SHRINK_TEXTURE) || defined(SPREAD_TEXTURE)
+RWTexture2D<float4> scene_output : register(u2);
+#endif
 
 /* `flags`, for the edit cache's passes; mode=carry sets none. */
 #define FLAG_RATIO   1u    /* the change is a log ratio of NR's answer to what it was given */
@@ -98,6 +108,7 @@ cbuffer Constants : register(b0)
                               spread: the frame NR was given's, whose change is laid on the output */
     float2 other_scale;    /* ... over this pass's extent, divided on the CPU: the GPU's division is
                               not exact, and 1:1 must read each pixel's own change */
+    uint2 output_base;     /* XeSS can write a subregion of a larger texture */
 };
 
 #else
@@ -915,7 +926,11 @@ float3 level_from_rgb(float3 rgb, float inv_white)
 
 float3 level_at(uint2 q, float inv_white)
 {
+#ifdef SHRINK_TEXTURE
+    return level_from_rgb(scene_output[output_base + q].rgb, inv_white);
+#else
     return level_from_rgb(load_texel(q.y * pitch + q.x * (kind == 0 ? 8 : 4)).rgb, inv_white);
+#endif
 }
 
 float3 rgb_r11g11b10(uint v)
@@ -935,6 +950,12 @@ float3 rgb_r10g10b10(uint v)
 void load_quad(uint2 p00, uint2 p10, uint2 p01, uint2 p11,
                out float3 c00, out float3 c10, out float3 c01, out float3 c11)
 {
+#ifdef SHRINK_TEXTURE
+    c00 = scene_output[output_base + p00].rgb;
+    c10 = scene_output[output_base + p10].rgb;
+    c01 = scene_output[output_base + p01].rgb;
+    c11 = scene_output[output_base + p11].rgb;
+#else
     uint stride = kind == 0 ? 8u : 4u;
     uint off0 = p00.y * pitch + p00.x * stride;
     uint off1 = p01.y * pitch + p01.x * stride;
@@ -972,6 +993,7 @@ void load_quad(uint2 p00, uint2 p10, uint2 p01, uint2 p11,
             c01 = rgb_r10g10b10(v01); c11 = rgb_r10g10b10(v11);
         }
     }
+#endif
 }
 
 /* `shrink`: the frame NR is given, the upscaler's output (t0, `other_size`, in its own format) made
@@ -1074,13 +1096,24 @@ groupshared float3 gs_res[100];
 void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     bool active = id.x < width && id.y < height;
+#ifdef SPREAD_TEXTURE
+    if (!answered_in(other_size.x * other_size.y) || strength <= 0)
+        return;
+    float4 c = active ? scene_output[output_base + id.xy] : 0;
+#else
     uint at = id.y * pitch + id.x * (kind == 0 ? 8 : 4);
-    float4 c = active ? load_texel(at) : 0;
+    /* Only for this pass's own pixels: `active ? load_texel(at) : 0` evaluates both sides, and
+     * the threads past the last row read up to seven rows beyond the buffer, which a root
+     * descriptor does not bound. */
+    float4 c = 0;
+    if (active)
+        c = load_texel(at);
     if (!answered_in(other_size.x * other_size.y) || strength <= 0) {
         if (active)
             store_texel(at, c);
         return;
     }
+#endif
 
     uint2 g_min = gid.xy * 8;
     uint2 g_max = min(g_min + 7, uint2(width - 1, height - 1));
@@ -1143,7 +1176,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
     } else {
         c.rgb = max(c.rgb, 0);
     }
+#ifdef SPREAD_TEXTURE
+    // One thread owns each output pixel. All neighbour reads are from the
+    // two immutable low-resolution buffers, never from other output pixels.
+    scene_output[output_base + id.xy] = f16tof32(f32tof16(c));
+#else
     store_texel(at, c);
+#endif
 }
 
 #endif

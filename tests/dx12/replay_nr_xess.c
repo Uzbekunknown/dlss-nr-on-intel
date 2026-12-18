@@ -36,6 +36,7 @@
  *     --settings FILE   the daemon's settings file, as NR_SETTINGS names it in a game: mode=after
  *                       shrinks the output to the daemon's frame at its render scale (`shrink`)
  *     --no-shrink       mode=after's `shrink=0`: the daemon given the whole output
+ *     --shrink-buffer   keep shrink but use the original full-resolution copies
  *
  * Writes <out>\%04u.ppm: XeSS's output for each frame through the proxy's display encode,
  * so a change to the proxy can be seen, and compared with XeSS alone, without anyone
@@ -188,6 +189,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--inputs") && i + 1 < argc) inputs = argv[++i];
 		else if (!strcmp(argv[i], "--times") && i + 1 < argc) times_path = argv[++i];
 		else if (!strcmp(argv[i], "--no-shrink")) config.shrink = 0;
+		else if (!strcmp(argv[i], "--shrink-buffer")) config.shrink_texture = 0;
 		else if (!strcmp(argv[i], "--settings") && i + 1 < argc
 			 && MultiByteToWideChar(CP_UTF8, 0, argv[++i], -1, daemon_scale.path, MAX_PATH))
 			read_daemon_scale(1);
