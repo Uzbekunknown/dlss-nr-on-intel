@@ -12,6 +12,7 @@ Implemented as an opt-in Linux backend inside `libxmx` (`src/engine/nr_opencl_xe
   - **Preset B** (`512x288`, `768x432`, `1024x576`): **`max_head_err = 0.000000`**, **`mean_head_err = 0.000000`**, **`RGB PSNR = inf dB`**, **`max_px_diff = 0/255`**.
   - **Preset A** (all 71 blocks, `512x288` and `768x432`): **`max_head_err = 0.000000`**, **`RGB PSNR = inf dB`**, **`max_px_diff = 0/255`**.
   - **10-frame real game sequence** (Dead or Alive 5 LR captures, `512x288`, Preset B): **10/10 frames `max_px_diff = 0/255`** (`RGB PSNR = inf dB`), 9/10 frames `max_head_err = 0.000000` (1 frame `0.022136` float32 head delta, `0/255` composed RGB delta).
+  - **Real game frames at render scale 1.0** (2026-12-19, `tools/bench/restill.py`, Preset A): **not all exact** — `12/19` DOA5 LR frames (`1920x1080`) and `18/37` MK1 frames (`1920x1200`, `1600x900`) identical to Vulkan, the others at `48.1–49.3 dB` worst and up to `25/255`; the same on the drivers from before that day's update (`mesa-26.3-jay-denorm-20261219.md`).
 - **End-to-end neural-network speedup (same hardware, same weights, same graph):**
   - **Preset B 720p (`512x288`):** `13.3–15.1 ms` Vulkan -> **`8.09–8.42 ms`** OpenCL bit-exact (**`1.60–1.78x`**), **`7.65–7.96 ms`** `no-e4m3` (**`1.65–1.87x`**).
   - **Preset B 1080p (`768x432`):** `25.3–26.2 ms` Vulkan -> **`16.08–16.26 ms`** OpenCL bit-exact (**`1.58–1.60x`**), **`14.99–15.53 ms`** `no-e4m3` (**`1.67–1.72x`**).

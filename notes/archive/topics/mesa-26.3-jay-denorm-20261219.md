@@ -84,9 +84,79 @@ and all eleven checks pass. With `anv_disable_jay=true` the whole of `make test`
   driver.
 - `test_opencl_xe2`'s head parity between OpenCL, which IGC compiles and not Mesa, and Vulkan
   held at `max_err=0` on 26.3.2, on its frames.
-- Not measured: a real frame. Where subnormals do reach the GEMMs, Jay's mix of kept and flushed
-  takes the picture away from Windows'. When every GEMM flushed, the two were 47-49 dB apart
-  (`phase71`).
+- 56 real frames, from two local `--dump` captures: Dead or Alive 5 Last Round, 19 frames at
+  1920x1080, and Mortal Kombat 1, 37 frames, ten at 1920x1200 and then 27 at 1600x900. Each
+  capture was replayed in order through a fresh Python daemon, Preset A (its default with no
+  `NR_PRESET`) at render scale 1.0 (DOA5's field is 1920x1152), by `tools/bench/restill.py`, each
+  driver with a shader cache of its own. Every answer is the same bytes on 26.2.7, on 26.3.2 with
+  Jay and on 26.3.2 with brw. On these frames, then, Jay's mix of kept and flushed subnormals
+  moves no output byte; the eleven checks catch it on the subnormals they put there on purpose.
+
+## Speed
+
+`speed_test.py --preset B --path gpu` (5 frames to warm up and 15 timed, per case) on 26.3.2 and
+kernel 7.3.9, Jay and brw in the order Jay, brw, brw, Jay, each with a shader cache of its own,
+power profile `performance`. The network's time in ms, the mean of each compiler's two runs,
+which agree within 1.5 %:
+
+| case | brw | Jay | Jay against brw | OpenCL, under either |
+| --- | --- | --- | --- | --- |
+| 1280x720 at 0.4 | 13.9 | 12.0 | −13.7 % | 5.7 |
+| 1920x1080 at 0.4 | 26.3 | 22.9 | −13.1 % | 9.6 |
+| 1280x720 at 1.0 | 72.2 | 63.0 | −12.7 % | 28.1 |
+| 1920x1080 at 1.0 | 147.9 | 130.1 | −12.0 % | 60.0 |
+
+OpenCL's network, which IGC compiles, takes the same time under both. Against the run of 12-12
+on 26.2.7, another day on another kernel and so a coarser comparison, brw on 26.3.2 is 2-5 %
+slower and Jay 9-10 % faster.
+
+In a game: with DOOM on its still main menu (960x540, render scale 0.3, a 320x192 field, host
+frames, the Vulkan backend), the C daemon was swapped on the same socket for a minute each. The
+network took 7.09, 8.04 and 7.16 ms on average under Jay, brw and Jay again, over 3600 frames
+each (the daemon logs it in whole milliseconds).
+
+`anv_disable_jay=true` from libxmx would cost these 12-14 % and change none of the real frames
+above.
+
+## In games
+
+After the update, with the laptop's lid closed, the games ran on a 1920x1200 virtual output made
+by KWin, from Steam with the owner's launch options, Preset B at render scale 0.3. The game's
+frame rate is counted from that output's PipeWire stream: a frame that differs from the one
+before it.
+
+- Dead or Alive 5 Last Round (32-bit DXVK, 1280x720, GPU transport, OpenCL, async): a training
+  fight with combos and the camera moving, in four phases of 30 s with NR on, off, on and off:
+  59.2, 58.5, 58.9 and 59.4 FPS. NR answered about 60 times a second, at medians of 11 ms `in`,
+  5 ms network and 4.6 ms prep; prep was 0.95 ms on the still main menu. The layer counted
+  25 516 requests in the session and none undelivered.
+- DOOM (Vulkan 1.0, so host frames, 960x540, the Vulkan backend under Jay, sync): walking,
+  turning and shooting in the first mission, in the same four phases: 59.9, 60.0, 60.0 and
+  60.0 FPS. 4166 NR frames at medians of 10 ms `in` and 8 ms network; 57 of them had a cut
+  above 0.05, from fast turns.
+- Cyberpunk 2077 (VKD3D-Proton, 1920x1080, GPU transport, OpenCL, async): in the world but
+  standing still, 4308 frames at a network time of 59 ms and about 12 answers a second, as on
+  12-13 (73 ms, about 11). It was not driven: Steam then refused to start it, its family-library
+  copy being in use elsewhere.
+
+## Vulkan and OpenCL on real frames
+
+The replay above (Preset A, render scale 1.0) under `XMX_OPENCL=1` gives the same bytes on the
+OpenCL driver from before the update (compute-runtime 26.40, IGC 2.42.6, unpacked beside the
+tree) as on the new one, under Jay as under brw. It does not give Vulkan's bytes:
+
+| capture | identical to Vulkan | the others: mean PSNR | worst | largest difference | NR's own change |
+| --- | --- | --- | --- | --- | --- |
+| DOA5 LR | 12 of 19 | 61.1 dB | 49.3 dB | 17 of 255 | 26.2 dB, worst 25.3 |
+| MK1 | 18 of 37 | 65.7 dB | 48.1 dB | 25 of 255 | 33.9 dB, worst 23.0 |
+
+26.2.7 and the old OpenCL driver part the same way, so this predates the update. A frame's
+history is the answer before it, so one difference can carry into the frames after it: the
+count is not of independent events. The checks behind "bit-exact" in `STATE.md`
+(`test_opencl_xe2`, `test_net_c`, `test_image_c`, `test_daemon_c`) hold, and the OpenCL note's
+replay of this DOA5 capture at render scale 0.4 found 12 of 12 frames identical at 1280x720 and
+11 of 12 at 1920x1080 under Preset B, and 12 of 12 at 1280x720 under A. With A at 1.0 about half
+of them differ.
 
 ## The cold cache
 
@@ -105,7 +175,7 @@ Each run launches 7-8 frames and harvests 6-7, where it launched 2 and harvested
 ## Open
 
 - A report to Mesa: Jay applies a declared `DenormPreserve 16` to some compute shaders only.
-- Whether libxmx should set `anv_disable_jay=true` for its own process, as it already sets
-  `force_guc_low_latency` without overriding the user's value. What Jay does to the graph's time
-  against brw is not measured.
-- A real frame under Jay and under brw.
+- The eleven checks fail on 26.3.2 as installed, so `make test` reads 73 of 84 here until Mesa
+  or the checks change.
+- Why OpenCL and Vulkan part on real frames at render scale 1.0.
+- Cyberpunk 2077 driven, with NR on and off: under async its answer lags the most (59 ms).
