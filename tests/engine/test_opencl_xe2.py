@@ -218,6 +218,15 @@ def main():
                        NR_TEST_PRESENT_EXTENT="1280x720",
                        NR_TEST_STALL="8000",
                        NR_TEST_PRESENT_QUEUE="same")
+            # The daemon builds its pipelines on its first frame. With an empty Mesa shader
+            # cache (after a driver update, or MESA_SHADER_CACHE_DISABLE=true) that outlasts
+            # the async run below, which then launches once and harvests nothing. A short sync
+            # run first, as test_gpu_async.py's, waits for each answer and so takes that frame.
+            warm = subprocess.run([str(PRESENT), "3"],
+                                  env=dict(env, NR_LAYER_GPU_ASYNC="0", NR_TEST_STALL="10"),
+                                  capture_output=True, text=True, timeout=120)
+            check("sync warm-up presents cleanly before async", warm.returncode == 0,
+                  f"rc={warm.returncode}")
             vdir = validation_dir()
             if vdir:
                 env["VK_LAYER_PATH"] = os.pathsep.join([env["VK_LAYER_PATH"], vdir])
