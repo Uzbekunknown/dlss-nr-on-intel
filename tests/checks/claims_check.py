@@ -65,7 +65,9 @@ def tracked():
             continue
         path = ROOT / name
         try:
-            yield name, path.read_text().split("\n")
+            # UTF-8, as the tree is written: in Windows' ANSI code page a page with a character
+            # it lacks would raise below and be skipped as if it were binary.
+            yield name, path.read_text(encoding="utf-8").split("\n")
         except (OSError, UnicodeDecodeError):
             continue                       # a binary or unreadable file states no claims
 

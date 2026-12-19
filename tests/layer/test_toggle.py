@@ -199,7 +199,9 @@ def manual_checks():
         if not page.exists():
             broken.append(f"{page.name} is missing")
             continue
-        text = page.read_text()
+        # The pages are UTF-8; without the encoding Windows reads them in its ANSI code page,
+        # which stops at the first character it lacks (docs/MENU-ARCHITECTURE.md has some).
+        text = page.read_text(encoding="utf-8")
         # A link is relative to the page that holds it, as GitHub reads it; a path in a code
         # span or a command names a file from the repository's root.
         links = re.findall(r"\]\((?!https?:|mailto:)([^)#]+)\)", text)
@@ -218,7 +220,7 @@ def manual_checks():
     index_page = ROOT / "notes" / "INDEX.md"
     if index_page.exists():
         for entry in re.findall(r"`([A-Za-z0-9._/-]+\.(?:md|txt|json|sha256))`",
-                                index_page.read_text()):
+                                index_page.read_text(encoding="utf-8")):
             if not (ROOT / "notes" / entry).exists() and not (ROOT / entry).exists():
                 broken.append(f"notes/INDEX.md -> {entry}")
     check("the published pages point at files that exist", not broken,
