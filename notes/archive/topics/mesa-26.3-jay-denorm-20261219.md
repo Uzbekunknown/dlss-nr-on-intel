@@ -136,8 +136,29 @@ before it.
   above 0.05, from fast turns.
 - Cyberpunk 2077 (VKD3D-Proton, 1920x1080, GPU transport, OpenCL, async): in the world but
   standing still, 4308 frames at a network time of 59 ms and about 12 answers a second, as on
-  12-13 (73 ms, about 11). It was not driven: Steam then refused to start it, its family-library
-  copy being in use elsewhere.
+  12-13 (73 ms, about 11). Steam then refused to start it again, its family-library copy being
+  in use elsewhere; it was played the next day.
+
+On 12-20, with the lid open, Cyberpunk 2077 was played at Preset B and render scale 0.4 (a
+768x448 field), power profile `performance`. Its frame rate was counted from a PipeWire stream of
+the laptop's own 60 Hz panel, so NR off reads 60 at most. NR was switched on and off in phases of
+45 to 60 s inside one run: first with the owner's launch options (async), then in a second run
+with `--sync` in place of `--async`. Driving meant pushing the car back and forth with the camera
+orbiting it; on foot, walking with the view turning. Medians per phase, ranges across phases:
+
+| mode | play | phases on / off | FPS, NR on | FPS, NR off | answers a second | `in` | network | prep |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| async | driving | 4 / 4 | 47.0–49.9 | 59.4–59.8 | 8.6–9.3 | 99–106 ms | 78–84 ms | 13–14 ms |
+| sync | driving, then on foot | 3 / 3 | 34.8–35.7 | 59.7–60.0 | 34.8–35.6 | 27–28 ms | 10 ms | 15.5–16.2 ms |
+
+Under async the game kept about 48 FPS (frames of one or two refreshes, no gap above 40 ms but
+one of 151 ms), and NR's answer was about 100 ms old when it arrived, 9 times a second: the
+network took eight times as long as under sync, sharing the GPU with a game whose frame rate is
+not capped. Under sync each frame waited for its own answer, at a steady two refreshes a frame
+(one gap of 164 ms) and about 35 FPS. On 12-13, before the update, sync at render scale 0.4 gave
+30.3 FPS and a 12 ms network, then counted from the daemon's frames. No frame was refused or fell
+back in either run. Phases in which V died (the car, driven into the barriers, caught fire, twice)
+or in which the input left the game were dropped.
 
 ## Vulkan and OpenCL on real frames
 
@@ -178,4 +199,5 @@ Each run launches 7-8 frames and harvests 6-7, where it launched 2 and harvested
 - The eleven checks fail on 26.3.2 as installed, so `make test` reads 73 of 84 here until Mesa
   or the checks change.
 - Why OpenCL and Vulkan part on real frames at render scale 1.0.
-- Cyberpunk 2077 driven, with NR on and off: under async its answer lags the most (59 ms).
+- Cyberpunk 2077 under async with the game's frame rate capped: whether NR then gets more of the
+  GPU and answers sooner.
