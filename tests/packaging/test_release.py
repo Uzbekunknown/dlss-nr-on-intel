@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise release assembly and first-time setup without a compiler or GPU."""
+import ast
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -450,6 +452,110 @@ class ReleaseTests(unittest.TestCase):
                 release.assemble(self.root, self.target, "linux")
         self.assertFalse(self.target.exists())
         self.assertFalse(list(self.base.glob(".nr-release-*")))
+
+    def test_a_release_hands_out_nothing_others_may_write(self):
+        # copytree and copy2 carry the checkout's modes along: a folder anyone could write to
+        # there stayed so in the Linux archive, where an extraction by root keeps it.
+        for mode, want in ((stat.S_IFDIR | 0o777, 0o755), (stat.S_IFDIR | 0o700, 0o755),
+                           (stat.S_IFREG | 0o777, 0o755), (stat.S_IFREG | 0o744, 0o755),
+                           (stat.S_IFREG | 0o666, 0o644), (stat.S_IFREG | 0o600, 0o644)):
+            self.assertEqual(release.release_mode(mode), want, oct(mode))
+        if os.name == "nt":
+            return                               # NTFS keeps no group or other bits
+        os.chmod(self.root / "src/engine", 0o777)
+        os.chmod(self.root / "src/engine/xmx.py", 0o666)
+        release.assemble(self.root, self.target, "linux")
+        for path in (self.target, *self.target.rglob("*")):
+            if not path.is_symlink():
+                self.assertFalse(path.stat().st_mode & 0o022, path)
+        self.assertEqual(stat.S_IMODE((self.target / "src/engine").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.target / "src/engine/xmx.py").stat().st_mode), 0o644)
+        for name in (*release.LINUX_TOOLS, "work/" + release.LINUX_DAEMON):
+            self.assertEqual(stat.S_IMODE((self.target / name).stat().st_mode), 0o755, name)
+
+    def test_the_gpu_report_names_its_passes_inside_a_release(self):
+        """nr_gpu_probe.exe runs the release's src/cli/gpu_report_network.py, whose per-pass
+        profile names each pass. The names were imported from tools/bench/frame_profile.py,
+        which no release carries, so a player's report printed its timings and then "not
+        measured: ModuleNotFoundError". Name a profile's passes inside assembled packages, with
+        nothing of the checkout on the path, as the checkout names them."""
+        names = ["src/cli/gpu_report_network.py", "src/ref/nr_topology.py",
+                 "src/engine/profile_kinds.py"]
+        names += [f"src/engine/shaders/{name}.comp" for name in
+                  ("resident", "attention", "window_attention", "window_block", "global_attention")]
+        for name in names:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, self.root / name)
+        spec = importlib.util.spec_from_file_location("profile_kinds",
+                                                      ROOT / "src/engine/profile_kinds.py")
+        kinds = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kinds)
+        unary, row = min(kinds.UNARY), min(kinds.ROW)
+        profile = (f"({{('gemm', 31): (9.0, 3), ('unary', {unary}): (6.0, 30), "
+                   f"('row', {row}): (3.0, 9)}}, 3)")
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import gpu_report_network; "
+                f"print(json.dumps(gpu_report_network.pass_rows({profile}, 8)))")
+        for platform in ("linux", "windows"):
+            with self.subTest(platform=platform):
+                target = self.base / f"{platform} package"
+                release.assemble(self.root, target, platform)
+                got = subprocess.run([sys.executable, "-I", "-c", code, str(target / "src/cli")],
+                                     capture_output=True, text=True, timeout=60, cwd=self.base)
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                rows, device, passes = json.loads(got.stdout)
+                self.assertEqual([name for _, _, name in rows],
+                                 ["ffn fused", kinds.label("unary", unary), kinds.label("row", row)])
+                self.assertEqual((device, passes), (6.0, 14.0))
+
+    def test_every_released_module_imports_only_what_a_release_carries(self):
+        """The checks run in the checkout, where every folder is, so a shipped module that imports
+        one left behind fails only when a player runs it, as the GPU report's pass names from
+        tools/bench/ did. Each import in a module a release ships names one the release carries,
+        the standard library, NumPy or safetensors, or sits in a `try` that does without it."""
+        modules = [path for name in (*release.SOURCE_DIRS, "overlay")
+                   for path in sorted((ROOT / "src" / name).rglob("*.py"))]
+        # nr-ctl, nr-panel and nr-toggle are Python without a suffix.
+        modules += [path for path in sorted((ROOT / "src/cli").iterdir())
+                    if path.is_file() and not path.suffix
+                    and b"python" in path.read_bytes().split(b"\n", 1)[0]]
+        modules += [ROOT / name for name in ("packaging/release/get_weights.py",
+                                             "packaging/release/nr_weights.py",
+                                             release.UNPACK_PRESET)]
+        modules += [ROOT / "packaging/windows" / name for name in release.WINDOWS_TOOLS]
+        known = ({path.stem for path in modules} | {"mlxdlss", "__future__", "numpy", "safetensors"}
+                 | set(sys.stdlib_module_names))
+
+        def tolerated(handlers):
+            for handler in handlers:
+                if handler.type is None:
+                    return True
+                caught = {getattr(node, "id", None)
+                          for node in getattr(handler.type, "elts", [handler.type])}
+                if caught & {"ImportError", "ModuleNotFoundError", "Exception"}:
+                    return True
+            return False
+
+        def imports(node, optional=False):
+            if isinstance(node, ast.Try):
+                for child in node.body:
+                    yield from imports(child, optional or tolerated(node.handlers))
+                for child in (*node.handlers, *node.orelse, *node.finalbody):
+                    yield from imports(child, optional)
+                return
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    yield alias.name.split(".")[0], node.lineno, optional
+            elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                yield node.module.split(".")[0], node.lineno, optional
+            for child in ast.iter_child_nodes(node):
+                yield from imports(child, optional)
+
+        self.assertGreater(len(modules), 40)
+        missing = [f"{path.relative_to(ROOT).as_posix()}:{line} imports {name}"
+                   for path in modules
+                   for name, line, optional in imports(ast.parse(path.read_text(encoding="utf-8")))
+                   if name not in known and not optional]
+        self.assertEqual(missing, [])
 
     def test_windows_cli_fails_on_missing_allocator_without_success_message(self):
         (self.root / "work/libnr_alloc.dll").unlink()

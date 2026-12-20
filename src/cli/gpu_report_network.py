@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """NR's own network on this GPU without NVIDIA's DLL: the second half of the GPU report.
 
-`nr_gpu_probe.exe` (`src/probe/coopmat_probe.c`) asks whether the matrix units compute NR's
+`nr_gpu_probe.exe` (`src/cli/coopmat_probe.c`) asks whether the matrix units compute NR's
 shape, and then runs this, which runs the network itself. Networks B and A are built from their
 tensors' shapes alone, A's from MLX-DLSS's `weight_spec.json` and B's from A's by each block's
 role (`nr_topology.Topology.same_role`), with random weights, every half an E4M3 value as in
@@ -10,8 +10,8 @@ the weights are kept in are the ones a game's frame runs, and the time is the ne
 What it draws from such weights is noise, and nothing looks at it. `--weights DIR` runs the
 real logical weights instead, to check that on a machine that has them.
 
-    python src/bench/gpu_report_network.py [--networks B,A] [--frames N] [--warm N]
-                                           [--no-profile] [--no-compare] [--weights DIR]
+    python src/cli/gpu_report_network.py [--networks B,A] [--frames N] [--warm N]
+                                         [--no-profile] [--no-compare] [--weights DIR]
 
 The lines it prints are the ones `nr_gpu_probe.exe` copies into `nr-gpu-report.txt`. On Intel's
 Windows driver the runtime keeps the weights as E4M3 bytes and by column where its start-up
@@ -40,7 +40,8 @@ import time
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-for _sub in ("src/cli", "src/ref", "src/engine", "tools/bench"):
+# Only folders a release carries: nr_gpu_probe.exe runs this from one, where tools/ is not.
+for _sub in ("src/cli", "src/ref", "src/engine"):
     sys.path.insert(0, str(ROOT / _sub))
 import nr_topology  # noqa: E402
 
@@ -157,9 +158,9 @@ def measure(runtime, weights, fields, frames, warm, profile_window=None):
 
 
 def pass_rows(profile, top):
-    import frame_profile
+    import profile_kinds
     totals, runs = profile
-    rows = sorted(((ms / runs, n / runs, frame_profile.label(f, s))
+    rows = sorted(((ms / runs, n / runs, profile_kinds.label(f, s))
                    for (f, s), (ms, n) in totals.items()), reverse=True)
     return rows[:top], sum(r[0] for r in rows), sum(r[1] for r in rows)
 

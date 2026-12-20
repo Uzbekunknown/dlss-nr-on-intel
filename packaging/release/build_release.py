@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -138,6 +139,17 @@ def placeholders(root: Path, files: list[Path]) -> list[str]:
         except OSError:
             continue
     return stubs
+
+
+def release_mode(mode: int) -> int:
+    """The permission bits a release gives an entry of `mode`: 0755 to a folder or to a file
+    with any execute bit, 0644 to any other file.
+
+    `copytree` and `copy2` carry the checkout's own modes along, so a folder there that anyone
+    may write to stayed so in the Linux archive (`src/engine/opencl/`, 0777), where an
+    extraction by root keeps it.
+    """
+    return 0o755 if stat.S_ISDIR(mode) or mode & 0o111 else 0o644
 
 
 def source_commit(root: Path) -> str | None:
@@ -319,6 +331,10 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
             shutil.copy2(root / source, path)
         shutil.copy2(root / ("docs/RELEASE-QUICKSTART.md" if windows else LINUX_QUICKSTART),
                      stage / "README.md")
+        if os.name != "nt":                      # NTFS keeps no group or other bits
+            for path in (stage, *stage.rglob("*")):
+                if not path.is_symlink():
+                    path.chmod(release_mode(path.stat().st_mode))
         # All copying succeeds before the destination becomes a release. rmdir refuses
         # to remove a destination another process filled while we were assembling.
         if target.exists():

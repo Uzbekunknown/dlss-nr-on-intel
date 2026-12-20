@@ -11,7 +11,7 @@ recorded pass, so a pass costs `ts[i] - ts[i-1]` on the device's own clock. The 
 already between passes makes that attribution exact. The frame measured is the frame
 that would have run.
 
-    python3 src/bench/frame_profile.py [--size H W] [--runs N] [--warm N] [--calls N]
+    python3 tools/bench/frame_profile.py [--size H W] [--runs N] [--warm N] [--calls N]
 
 `--calls` also lists the N most expensive call sites — each pass labelled by the entry
 point that recorded it and its shape — because a total per kind cannot say which GEMM of
@@ -24,7 +24,6 @@ warm.
 """
 import argparse
 import pathlib
-import re
 import sys
 import time
 
@@ -37,47 +36,9 @@ import nr_frame_resident as F
 import nr_model
 import xmxres
 
-# Both tables are read from the shaders rather than written out here: a hand-kept
-# copy silently mislabels every row the moment a kind is added, and this file
-# shipped one such mistake before the tables were generated.
-def _kinds(path, pattern):
-    # encoding is explicit: the shaders are not ASCII, and on Windows the default is
-    # the ANSI code page rather than UTF-8.
-    text = (ROOT / path).read_text(encoding="utf-8")
-    return {int(v): n.lower().replace("_", " ")
-            for n, v in re.findall(pattern, text)}
-
-
-UNARY = _kinds("src/engine/shaders/resident.comp", r"([A-Z][A-Z0-9_]*)\s*=\s*(\d+)u")
-ROW = _kinds("src/engine/shaders/attention.comp", r"([A-Z][A-Z0-9_]*)\s*=\s*(\d+)u")
-# The fused window attention is a row-family pass too, and names its own kind. Two
-# shaders sharing one kind number is how it hid as "qkv prepare" for a while: both said
-# 2, and only one of them was read. So both are read, and a shared number is an error.
-_WINDOW = _kinds("src/engine/shaders/window_attention.comp", r"(WINDOW_[A-Z0-9_]*)\s*=\s*(\d+)u")
-_BLOCK = _kinds("src/engine/shaders/window_block.comp", r"(WINDOW_BLOCK)\s*=\s*(\d+)u")
-_GLOBAL = _kinds("src/engine/shaders/global_attention.comp", r"(GLOBAL_ATTENTION)\s*=\s*(\d+)u")
-if set(_WINDOW) & set(_BLOCK) or set(_GLOBAL) & (set(_WINDOW) | set(_BLOCK)):
-    raise SystemExit("row profile kinds collide between window_attention.comp, "
-                     "window_block.comp and global_attention.comp")
-_WINDOW.update(_BLOCK)
-_WINDOW.update(_GLOBAL)
-_CLASH = set(ROW) & set(_WINDOW)
-if _CLASH:
-    raise SystemExit(f"row profile kinds collide between attention.comp and "
-                     f"window_attention.comp: {sorted(_CLASH)}")
-ROW.update(_WINDOW)
-
-
-def label(family, sub):
-    if family == "unary":
-        return "unary: %s" % UNARY.get(sub, "kind %d" % sub)
-    if family == "row":
-        return "row: %s" % ROW.get(sub, "kind %d" % sub)
-    if family == "gemm" and sub == 31:
-        return "ffn fused"          # libxmx stamps the fused feed-forward as kind 31
-    if family.startswith("gemm"):
-        return "%s (flags %d)" % (family, sub)
-    return family
+# The kind tables and a pass's name live beside the shaders they are read from, where a
+# release carries them for the GPU report (src/engine/profile_kinds.py).
+from profile_kinds import ROW, UNARY, label, tables
 
 
 def _describe(name, args):
@@ -167,8 +128,7 @@ def main():
                         help="logical weights; preset B's are dlssnr-b-logical.safetensors")
     args = parser.parse_args()
     if args.tables:
-        for family, table in (("unary", UNARY), ("row", ROW)):
-            print(family + ": " + ", ".join(f"{k} {v}" for k, v in sorted(table.items())))
+        print(tables())
         return
     height, width = args.size
 
