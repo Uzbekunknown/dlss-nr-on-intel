@@ -193,17 +193,31 @@ Arc 140V the game went from 16.2 frames a second to 18.8 (2026-11-20). Fine deta
 faintly. **Smooth in each new answer of the network**, under it, fades each answer in over the
 frames until the next: it pulses less, and costs most of the gain (16.7).
 
-**Compute backend** chooses which compute runtime executes the neural network from the next
-game start (available in both **NR controls** and the in-game panel):
-- **Vulkan (default, all Intel GPUs)** (`XMX_OPENCL=0`): standard Vulkan compute path.
-- **OpenCL Xe2 — exact (Arc B-series & Core Ultra)** (`XMX_OPENCL=1`): Intel OpenCL 3.0 Xe2
-  kernels (2D-Block-IO + DPAS), bit-exact with Vulkan, falling back to Vulkan if unsupported.
-  On the Arc 140V (Windows driver 32.0.101.9261, network B, `speed_test --path gpu`), it
-  reaches 8.4 ms (119.5 fps) at 1280×720 and 13.4 ms (74.7 fps) at 1920×1080 at render scale
-  0.4, and has run live in Mortal Kombat 11 (DXVK), Cyberpunk 2077 (DirectX 12 XeSS) and
-  Hogwarts Legacy (DirectX 12 FSR 3.1).
-- **OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)** (`XMX_OPENCL=fast`):
-  skips intermediate E4M3 quantization for extra speed with slightly lower numerical precision.
+**Compute backend** chooses what runs the neural network, from the next game start. It is in
+**NR controls** and in the in-game panel:
+- **Vulkan (default, all Intel GPUs)** (`XMX_OPENCL=0`).
+- **OpenCL Xe2 — exact (Arc B-series & Core Ultra)** (`XMX_OPENCL=1`): the same network through
+  Intel's OpenCL driver, with Xe2's 2D block reads and DPAS. Where the GPU or its driver lacks
+  them, NR runs on Vulkan. The picture is Vulkan's: of 36 captured game frames at render scale
+  0.4, 35 came out the same bytes. At full scale with network A about half did, and the others
+  differed slightly (48 dB or closer).
+- **OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)** (`XMX_OPENCL=fast`): leaves
+  out the network's rounding to 8-bit floats between layers. It is a little faster still, and
+  its picture differs from the exact one (about 38 dB), so try **exact** first.
+
+NR's own time for a frame in the speed test, on the Arc 140V with network B and render scale 0.4
+(driver 32.0.101.9261, 2026-12-22):
+
+| | 1280×720 | 1920×1080 |
+| --- | ---: | ---: |
+| Vulkan | 11 ms | 21 ms |
+| OpenCL, exact | 8 ms | 13 ms |
+| OpenCL, fast | 7 ms | 11 ms |
+
+In Hogwarts Legacy (FSR 3.1, 1680×1050) NR went from 30 frames a second on Vulkan to 35 with
+exact and 37 with fast (2026-12-15). OpenCL has also run in Mortal Kombat 11 (DXVK) and
+Cyberpunk 2077 (DirectX 12 through XeSS). The first start with it takes some seconds longer,
+while the driver compiles its programs. No desktop Arc card has been measured with it yet.
 
 **Network.** `nvngx_dlssnr.dll` 310.9.16 carries two networks: **A**, the one NR has always
 run, and **B**, a smaller one NVIDIA added. With that DLL, **Install NR** takes B out of it

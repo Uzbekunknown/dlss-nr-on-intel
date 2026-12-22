@@ -44,6 +44,7 @@ respective owners. Shown for comparison.</sup></sub>
 | Intel Arc 140V (Core Ultra 200V, Lunar Lake) | **Yes**: developed and tested on it |
 | Intel Arc B570, B580 (Battlemage) | **Yes**, from players' reports; a B580 is the fastest GPU measured so far |
 | Intel Arc Pro B-series (Battlemage) | **Should**: a Pro B70's GPU report says NR runs there; not yet tried in a game |
+| Intel Arc B370 (Xe3) | **Yes**, from one player's report: Death Stranding Director's Cut and A Plague Tale: Innocence run well there ([#63](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/63)) |
 | Intel Arc A-series (A310 to A770, Alchemist) | **Experimental**: on Windows it computes correctly on every card reported so far, A380, A750 and A770 ([#56](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/56)); an A770 reaches about 40 fps at 1280x720, with render scale 0.4 and network B. Not on Linux for now: Mesa computes NR's matrix shape wrong there ([#48](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/48)) |
 | Intel graphics without XMX engines | **No**: NR runs on XMX |
 
@@ -118,7 +119,7 @@ source: [docs/DEVS.md](docs/DEVS.md).
 NR runs a large neural network on every frame, on the same GPU as the game.
 
 - **On an Arc 140V, play at 1280x720 or lower, with render scale 0.4 and network B**: about 20
-  to 50 fps in the games below. At 1080p and full render scale it manages a few frames a second,
+  to 60 fps in the games below. At 1080p and full render scale it manages a few frames a second,
   which is for screenshots.
 - **On a desktop Arc B570 or B580** you can play at 1920x1080 with render scale 0.5: about 50 fps
   with network B on a B580.
@@ -127,6 +128,13 @@ NR runs a large neural network on every frame, on the same GPU as the game.
   scales. An A750's XMX engines measure about two thirds of an A770's.
 - **Network B**, NVIDIA's smaller model, is up to twice as fast as A and changes the picture a
   little less. Setup chooses it when your DLL has it.
+- **OpenCL Xe2** runs the same network through Intel's OpenCL driver instead of Vulkan. On an
+  Arc 140V, with network B and render scale 0.4, NR's own frame takes 13 ms instead of 21 at
+  1920x1080 and 8 instead of 11 at 1280x720, and Hogwarts Legacy went from 30 fps to 35. Choose
+  `exact` under **Compute backend** in setup's **NR controls** or in the panel, and restart the
+  game; `fast` is a little faster still, and its picture differs slightly. On Linux:
+  `./nr-setup --backend opencl`. Vulkan stays the default. No desktop Arc card has been measured
+  with OpenCL yet: a speed test in an issue helps.
 - **A game's frame generation** adds its frames after NR, so the screen shows about twice NR's
   rate: in Hogwarts Legacy with XeSS frame generation, 51-52 fps on screen from NR's 25-26.
 - **In a DirectX 12 game**, setup's "Faster, experimental" runs the network on every other frame
@@ -145,12 +153,15 @@ date; a later release can do better or worse.
 | Game | Tested on | How it ran | Result | Checked |
 | --- | --- | --- | --- | --- |
 | Hogwarts Legacy, after its DLSS 5 update | Arc 140V | Windows, DirectX 12 through XeSS, network B | 25-26 fps of NR's at 1280x720 and render scale 0.4, and 51-52 on screen with XeSS frame generation x2; profile `standard` or `hogwarts` | 2026-11-06 |
-| Mortal Kombat 11 | Arc 140V | Windows, DirectX 11 through DXVK, network B | 50-53 fps at 1280x720 and render scale 0.4; about 11.5 at render scale 1.0 on 2026-11-12 | 2026-11-29 |
+| Mortal Kombat 11 | Arc 140V | Windows, DirectX 11 through DXVK, network B | 58 fps at 1280x720 and render scale 0.4 with OpenCL; 50-53 with Vulkan on 2026-11-29, and about 11.5 at render scale 1.0 on 2026-11-12 | 2026-12-17 |
 | Hogwarts Legacy through FSR 3.1 | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1 (FidelityFX 1.0.1), network B | about 16 fps at 1920x1080 and render scale 0.4 in play, and about 19 with setup's "Faster, experimental" (the network on every other frame), the game's frame generation x4 on top; profile `hogwarts` | 2026-11-20 |
+| Hogwarts Legacy through FSR 3.1, with OpenCL | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1, network B | 35 fps of NR's at 1680x1050 and render scale 0.4 with OpenCL's `exact`, 37 with its `fast`, and 30 with Vulkan, on the same save | 2026-12-15 |
+| Cyberpunk 2077 | Arc 140V | Windows, DirectX 12 through XeSS, network B, OpenCL `fast` | about 25 fps at 1920x1080 (XeSS Ultra Performance) and render scale 0.4 in the game's benchmark, against 42-51 with NR off; with XeSS frame generation x2, 45 on screen against 58 | 2026-12-19 |
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
 | Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |
+| Silent Hill f | Arc B580, a player's report ([#64](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/64)) | Windows, DirectX 12, the game's FSR at Quality, network B | 45-50 fps at 2560x1080 without frame generation; FSR leaves ghosting there, which NR draws on too, and profiles `hogwarts` and `cinematic` looked best | 2026-12-20 |
 | A.I.L.A | Arc B580, a player's report ([#60](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/60)) | Windows, DirectX 12, OptiScaler's XeSS taking the game's FSR, network B | about 40 fps at 2560x1080 and render scale 0.45, and about 110 on screen with XeFG frame generation on top | 2026-12-08 |
-| Tomb Raider (2013) | Arc B580, a player's report ([#49](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/49)) | Windows, DirectX 11 (32-bit) through DXVK | 37-40 fps with network A at 1080p Ultra and render scale 0.45, about 52 with network B | 2026-11-22 |
+| Tomb Raider (2013) | Arc B580, a player's report ([#49](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/49)) | Windows, DirectX 11 (32-bit) through DXVK | about 70 fps with network B on 0.0.8, at 1080p Ultra and render scale 0.45, from 52-57 before it; 37-40 with network A in November | 2026-12-05 |
 | Euro Truck Simulator 2 | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | 21-22 fps at 1920x1080 and render scale 0.4 with network B; 6 at full render scale | 2026-11-04 |
 | Star Wars Battlefront II (2017) | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | about 22 fps at 1920x1080 and render scale 0.4 with network B, once the player kept the PC's other Vulkan layers out (`VK_LOADER_LAYERS_DISABLE=~implicit~`) | 2026-11-04 |
 | Alien: Isolation | Arc A770, a player's report ([#37](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/37)) | Windows, DirectX 11 through DXVK | 17-18 fps | 2026-11-04 |
@@ -164,6 +175,7 @@ date; a later release can do better or worse.
 | Mafia III | Arc B570, a player's report ([#15](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/15)) | Windows, DirectX 11 through DXVK | about 30 fps at 2560x1440, judged by eye | 2026-10-13 |
 | Assassin's Creed Unity | Arc B570, a player's report ([#15](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/15)) | Windows, DirectX 11 through DXVK | works | 2026-10-13 |
 | Dead or Alive 5 Last Round | Arc 140V | Linux, DirectX 9 (32-bit) through Proton, network B | about 50 fps at 1280x720 and render scale 0.4; NR 24 ms a frame at 0.5 and 75 at 1.0. Needs Proton's esync and fsync off (`PROTON_NO_ESYNC=1 PROTON_NO_FSYNC=1`) | 2026-12-07 |
+| Cyberpunk 2077 | Arc 140V | Linux, DirectX 12 through Proton, network B, OpenCL | about 35 fps at 1920x1080 and render scale 0.4, against 60 with NR off, the screen's limit. Ray tracing off (`VKD3D_CONFIG=nodxr`): on Ultra it resets the GPU there even without NR | 2026-12-20 |
 | DOOM (2016) | Arc 140V | Linux, Vulkan through Proton, network B | NR 18 ms a frame in a 960x540 window at render scale 0.5, 44 ms at 1.0 | 2026-12-07 |
 | NEEDY GIRL OVERDOSE | Arc 140V | Linux, DirectX 11 through Proton, network B | NR 39 ms a frame at 1920x1080 and render scale 0.5; a 2D game, which NR changes little | 2026-12-07 |
 | Tekken 7 | Arc 140V | Linux, DirectX 11 through Proton, network A | 30 fps at 800x450 and render scale 0.35 | 2026-09-27 |
@@ -218,6 +230,8 @@ If NR is useful to you, you can support its development on
   API headers lay out the types NR's FSR 3.1 path reads.
 - [Dear ImGui](https://github.com/ocornut/imgui) (MIT) draws the panel in the game, which
   Paimonshen contributed ([#20](https://github.com/Uzbekunknown/dlss-nr-on-intel/pull/20)).
+- ksenonbebil contributed the faster softmax and wide matrix kernel in NR's Vulkan network
+  ([#62](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/62)).
 - [DXVK](https://github.com/doitsujin/dxvk) 3.1.1 (zlib) ships with the Windows release, for
   DirectX 8–11 games.
 - [andyvand/dlss-nr-on-vulkan](https://github.com/andyvand/dlss-nr-on-vulkan) (Apache-2.0): the

@@ -9,8 +9,8 @@ NVIDIA's DLL or anything taken from it: `nr-setup` reads the network out of your
 ## What you need
 
 - **An Intel Arc GPU with Mesa's ANV Vulkan driver.** Lunar Lake's Arc 140V and the Arc B570 and
-  B580 are the targets; tested here on an Arc 140V with Mesa 26.2. Arc A-series cards under Mesa
-  are refused at start-up when they compute NR's matrix shape wrong (issue #48).
+  B580 are the targets; tested here on an Arc 140V with Mesa 26.2 and 26.3. Arc A-series cards under
+  Mesa are refused at start-up when they compute NR's matrix shape wrong (issue #48).
 - **Python 3.10 or later**, for `nr-setup`'s extraction of the network and for the controls.
   NumPy and safetensors come with `nr-setup` if your Python lacks them; on Debian and Ubuntu that
   needs the `python3-venv` package.
@@ -67,13 +67,18 @@ There is no in-game panel on Linux: it is built for Windows alone.
 
 ## Speed
 
-NR's network runs every frame, so its time sets the frame rate. On the Arc 140V with Mesa 26.2
-(2026-12-07), for a 1280x720 game:
+NR's network runs every frame, so its time sets the frame rate. What NR takes for a frame on the
+Arc 140V, in ms, with Mesa 26.2 and the GPU's clock held at 1950 MHz (2026-12-13):
 
-| network | render scale 0.5 | render scale 1.0 |
-| --- | --- | --- |
-| B | 24 ms a frame (about 40 fps at most) | 75 ms |
-| A | 42 ms | 138 ms |
+| network, render scale | 1280x720, Vulkan | 1280x720, OpenCL | 1920x1080, Vulkan | 1920x1080, OpenCL |
+| --- | ---: | ---: | ---: | ---: |
+| B, 0.4 | 14 | 8 | 28 | 14 |
+| B, 1.0 | 73 | 35 | 148 | 75 |
+| A, 0.4 | 27 | 14 | 49 | 24 |
+
+Vulkan is the default, and OpenCL the first of the optional modes below. On Mesa 26.3 the network
+takes 12-14 % less time on Vulkan and the same on OpenCL (2026-12-19). In Cyberpunk 2077 at
+1920x1080, render scale 0.4 and network B, OpenCL gave about 35 fps (2026-12-20).
 
 The release starts at render scale 0.4. A lower scale is faster and draws a different picture,
 not only a coarser one; a smaller game window is the other lever.
@@ -84,12 +89,16 @@ Both modes are opt-in (Vulkan synchronous presentation remains the default) and 
 globally via `nr-setup`, per game via `nr-run` flags, or with environment variables:
 
 - **Intel Xe2 OpenCL backend — recommended on Xe2 (`--opencl` / `nr-setup --backend opencl` /
-  `XMX_OPENCL=1`):** runs the neural network through Intel NEO OpenCL 2D-Block-IO + XMX DPAS with
-  zero-copy DMA-BUF sharing and bit-exact output vs Vulkan (`1.8–2.1x` faster network inference on
-  Arc 140V with zero frame lag: e.g. `720p B@0.4` `14.2 -> 8.0 ms`, `1080p B@0.4` `27.6 -> 14.1 ms`,
-  `720p B@1.0` `72.6 -> 34.6 ms`; automatically falls back to Vulkan if OpenCL NEO or Xe2 extensions
-  are absent). Use `--opencl-fast` (`XMX_OPENCL=fast`) for the slightly faster `no-e4m3` variant, or
-  `--vulkan` (`XMX_OPENCL=0`) to force Vulkan for one game.
+  `XMX_OPENCL=1`):** runs the neural network through Intel's OpenCL driver, with Xe2's 2D block
+  reads and DPAS, and shares its buffers with Vulkan without a copy. NR's frame takes about half
+  of Vulkan's time (the table above), and the picture does not lag behind the game. It is
+  Vulkan's picture: of 36 captured game frames at render scale 0.4, 35 came out the same bytes; at
+  full scale with network A about half did, and the others differed slightly (48 dB or closer).
+  It needs Intel's OpenCL runtime (`intel-opencl-icd` on Ubuntu and Debian,
+  `intel-compute-runtime` on Arch); without it, or where the GPU lacks those reads, NR runs on
+  Vulkan.
+  `--opencl-fast` (`XMX_OPENCL=fast`) is slightly faster and its picture differs from the exact
+  one (about 38 dB); `--vulkan` (`XMX_OPENCL=0`) forces Vulkan for one game.
 - **Decoupled async presentation — niche (`--async` / `nr-setup --async` / `NR_LAYER_GPU_ASYNC=1`):**
   decouples neural inference from the game's `vkQueuePresentKHR` (`~0.1 ms` present-thread overhead;
   `nr-run` automatically sets `XMX_QUEUE_FAMILY=compute`). Works well in lighter or FPS-capped games
