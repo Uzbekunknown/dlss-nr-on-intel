@@ -1199,7 +1199,7 @@ static struct {
 	ID3D12Resource *upload;
 	/* the answer, at the colour's extent, or at `shrink`'s frame (run_shrink's, up to 192x128) */
 	uint8_t answer[192 * 128 * 4];
-	uint32_t shrunk_bytes;            /* run_shrink's frame, which a HELLO may name too */
+	uint32_t shrunk_bytes;            /* a frame of the test's own size, which a HELLO may name too */
 	uint32_t bytes;                   /* the session's frame */
 	int decline, down, dies, frames, hellos;
 	int delay_ms;                     /* how long the stand-in takes over a frame */
@@ -1451,6 +1451,134 @@ static int run_cut_motion(ID3D12Resource *motion, const char *name)
 	ID3D12Resource_Release(tex);
 	printf("%s %s: (%.2f, %.2f) to the frame before over %d pixels, the rest off screen; "
 	       "the game's reset said on its frame alone\n", failures ? "FAIL" : "ok  ", name, dx, dy, known);
+	return failures != 0;
+}
+
+/* The GPU's address space left so that the next buffer of `own` bytes, a whole number of 64 KiB
+ * pages, goes to `*at` with `*behind` right after its last page: a buffer that took just that much
+ * is let go. Intel's driver takes twice a buffer's pages (32.0.101.9261), so half the size is
+ * tried first. 0 where the driver leaves no such place. */
+static ID3D12Resource *tight_filler[96];
+static int tight_fillers;
+
+static int tight_place(UINT64 own, UINT64 *at, ID3D12Resource **behind)
+{
+	enum { FILLERS = 96 };
+	ID3D12Resource *filler[FILLERS], *hole = NULL;
+	int count = 0;
+	*behind = NULL;
+	for (UINT64 size = own / 2; size <= own && !*behind; size += own / 2)
+		for (int i = 0; i < FILLERS / 4 && !*behind && count + 2 <= FILLERS; i++) {
+			hole = make_buffer(D3D12_HEAP_TYPE_DEFAULT, size - BUFFER_TAIL, D3D12_RESOURCE_FLAG_NONE,
+					   D3D12_RESOURCE_STATE_COMMON);
+			ID3D12Resource *next = make_buffer(D3D12_HEAP_TYPE_DEFAULT, 1u << 22, D3D12_RESOURCE_FLAG_NONE,
+							   D3D12_RESOURCE_STATE_COMMON);
+			if (!hole || !next) break;
+			*at = ID3D12Resource_GetGPUVirtualAddress(hole);
+			if (ID3D12Resource_GetGPUVirtualAddress(next) == *at + own) {
+				*behind = next;
+				break;
+			}
+			filler[count++] = hole;
+			filler[count++] = next;
+		}
+	if (*behind) ID3D12Resource_Release(hole);
+	/* the fillers hold every hole before this one, so they stay until the buffer is made: the caller's
+	 * next make_buffer takes the lowest that fits */
+	for (int i = 0; i < count; i++) tight_filler[tight_fillers++] = filler[i];
+	return *behind != NULL;
+}
+
+/* MOTION with nothing mapped behind the game's vectors. The pass has two sources for the offsets,
+ * the vectors and the edit cache's tracker, eight bytes a pixel of the frame. It read both and took
+ * one, which ran past the vectors' copy; a root descriptor does not bound a read, and one where
+ * nothing is mapped resets the GPU (Dead or Alive 6 Last Round, 2026-12-22). In most runs something
+ * is mapped there, so the copy goes where nothing is. */
+static int run_cut_motion_edge(void)
+{
+	const char *name = "cut, motion with nothing mapped behind the vectors";
+	enum { EDGE_W = 192, EDGE_H = 128 };
+	UINT texel;
+	int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel), failures = 0;
+	struct colour_how how = { kind, 0, 0 };
+	const float vector[6] = { 3, -2 };
+	ID3D12Resource *tex = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, EDGE_W, EDGE_H, texel, fill_colour, &how);
+	ID3D12Resource *motion = texture(DXGI_FORMAT_R16G16_FLOAT, EDGE_W, EDGE_H, 4, fill_motion, vector);
+	if (!tex || !motion) {
+		printf("FAIL %s: no texture\n", name);
+		return 1;
+	}
+	xess_d3d12_init_params_t init = { .outputResolution = { 2 * EDGE_W, 2 * EDGE_H } };   /* vectors at the colour's extent */
+	xessD3D12Init((xess_context_handle_t)1, &init);
+	const float velocity[2] = { xess.velocity[0], xess.velocity[1] };
+	xess.velocity[0] = xess.velocity[1] = 1;
+	nr.width = 0;
+	config.strength = 1;
+	stand.decline = 0;
+	stand.shrunk_bytes = EDGE_W * EDGE_H * 4;
+	float first[2] = { 0.25f, -0.25f }, second[2] = { -0.25f, 0.5f };
+	xess_d3d12_execute_params_t params = params_for(tex, NULL, first);
+	params.inputColorBase.x = params.inputColorBase.y = 0;
+	params.inputWidth = EDGE_W;
+	params.inputHeight = EDGE_H;
+	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		Sleep(20);
+	}
+	if (cut.hello != 2) {
+		printf("FAIL %s: the session was not opened\n", name);
+		return 1;
+	}
+	params.pVelocityTexture = motion;
+	const UINT64 copy = (UINT64)EDGE_W * 4 * EDGE_H + BUFFER_TAIL, own = (copy + 65535) & ~65535ull;
+	UINT64 at = 0;
+	ID3D12Resource *behind;
+	release_motion();
+	int tight = tight_place(own, &at, &behind);
+	ensure_motion(EDGE_W, EDGE_H, DXGI_FORMAT_R16G16_FLOAT);
+	tight = tight && nr.motion[0] && ID3D12Resource_GetGPUVirtualAddress(nr.motion[0]) == at
+		&& (UINT64)EDGE_W * EDGE_H * 8 > own;
+	if (behind) ID3D12Resource_Release(behind);
+	for (int i = 0; i < tight_fillers; i++) ID3D12Resource_Release(tight_filler[i]);
+	tight_fillers = 0;
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	if (submit()) return 1;
+	params.jitterOffsetX = second[0];
+	params.jitterOffsetY = second[1];
+	xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+	UINT64 bytes = NR_GPU_MOTION_BYTES(EDGE_W, EDGE_H);
+	ID3D12Resource *readback = make_buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE,
+					       D3D12_RESOURCE_STATE_COPY_DEST);
+	if (cut.gpu.motion) ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, readback, 0, cut.gpu.input, cut.gpu.motion, bytes);
+	if (submit()) return 1;
+	const HRESULT removed = ID3D12Device_GetDeviceRemovedReason(gpu.device);
+	if (FAILED(removed)) {
+		printf("FAIL %s: the device was removed (0x%08lx)\n", name, (unsigned long)removed);
+		return 1;
+	}
+	float *offsets;
+	ID3D12Resource_Map(readback, 0, NULL, (void **)&offsets);
+	const float dx = 3 + first[0] - second[0], dy = -2 + first[1] - second[1];
+	int wrong = 0, known = 0;
+	for (int y = 0; y < EDGE_H; y++)
+		for (int x = 0; x < EDGE_W; x++) {
+			const float *o = offsets + 2 * ((size_t)y * EDGE_W + x);
+			int off = x + dx < -0.5f || y + dy < -0.5f || x + dx > EDGE_W - 0.5f || y + dy > EDGE_H - 0.5f;
+			known += !off;
+			if (!(off ? isnan(o[0]) && isnan(o[1]) : o[0] == dx && o[1] == dy) && wrong++ < 3)
+				printf("FAIL %s: pixel (%d, %d) has (%g, %g)\n", name, x, y, o[0], o[1]);
+		}
+	ID3D12Resource_Unmap(readback, 0, NULL);
+	ID3D12Resource_Release(readback);
+	failures += wrong != 0;
+	stand.shrunk_bytes = 0;
+	xess.velocity[0] = velocity[0];
+	xess.velocity[1] = velocity[1];
+	ID3D12Resource_Release(motion);
+	ID3D12Resource_Release(tex);
+	printf("%s %s: (%.2f, %.2f) over %d pixels%s\n", failures ? "FAIL" : "ok  ", name, dx, dy, known,
+	       tight ? "" : "; this driver left no such place, so the edge went untested");
 	return failures != 0;
 }
 
@@ -3428,6 +3556,12 @@ int main(int argc, char **argv)
 	failed += run_cut_motion(moving4, "cut, motion in R16G16B16A16_FLOAT");
 	failed += run_cut_motion(moving_as, "cut, motion in R16G16_TYPELESS");
 	failed += run_cut_motion(moving4_as, "cut, motion in R16G16B16A16_TYPELESS");
+	failed += run_cut_motion_edge();
+	if (FAILED(ID3D12Device_GetDeviceRemovedReason(gpu.device))) {
+		printf("FAILED: the tests after this one need the device\n");
+		return 1;
+	}
+	xessD3D12Init((xess_context_handle_t)1, &init);
 	config.cut = AFTER;
 	failed += run_after(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, R16G16B16A16_FLOAT");
 	failed += run_after(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, R11G11B10_FLOAT");

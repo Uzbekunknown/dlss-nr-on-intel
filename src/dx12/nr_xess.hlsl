@@ -584,7 +584,10 @@ ByteAddressBuffer motion : register(t3);       /* this frame's vectors, when `ve
 float3 fill(int2 p, float3 own)
 {
     int2 home = int2(uint2(p) / cell);
-    float2 mine = vectors ? vector_in(motion, float2(p) - jitter) : 0;
+    float2 mine = 0;
+    [branch]                            /* not `vectors ? ... : 0`, which reads without vectors too */
+    if (vectors)
+        mine = vector_in(motion, float2(p) - jitter);
     float reach = spread(mine);
     float3 sum = 0;
     float total = 0;
@@ -799,8 +802,16 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    float2 m = (options & OPTION_TRACKED) ? asfloat(motion.Load2((id.y * width + id.x) * 8))
-                                          : vector_in(motion, float2(id.xy) - jitter);
+    /* One read or the other. `tracked ? a : b` makes both, and either runs past the other's
+     * buffer: the tracker is eight bytes a pixel of the frame, the vectors' copy the vectors' own
+     * size. A root descriptor bounds neither, and a read where nothing is mapped resets the GPU
+     * (Dead or Alive 6 Last Round, 2026-12-22: a 768x432 frame, 960x540 vectors). */
+    float2 m;
+    [branch]
+    if (options & OPTION_TRACKED)
+        m = asfloat(motion.Load2((id.y * width + id.x) * 8));
+    else
+        m = vector_in(motion, float2(id.xy) - jitter);
     float2 d = m + previous_jitter - jitter;
     float2 g = float2(id.xy) + d;
     bool off = g.x < -0.5 || g.y < -0.5 || g.x > width - 0.5 || g.y > height - 0.5;
@@ -1109,6 +1120,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
      * the threads past the last row read up to seven rows beyond the buffer, which a root
      * descriptor does not bound. */
     float4 c = 0;
+    [branch]
     if (active)
         c = load_texel(at);
     if (!answered_in(other_size.x * other_size.y) || strength <= 0) {
