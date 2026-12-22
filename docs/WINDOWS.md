@@ -71,12 +71,13 @@ the first value going on without NR. Without it Marvel's Spider-Man Remastered, 
 OptiScaler's XeSS, gave NR its light almost black, and its exposure after XeSS made NR's smallest
 changes green speckle (issue #59). A game may also tell XeSS no exposure and leave it to find one
 (`XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE`). Most such games' light is a picture's as it is, Hogwarts
-Legacy's among them, and is taken at exposure 1. Dead or Alive 6 Last Round's is 100 to 200 times
-darker, so that NR was given black and changed nothing: since 2026-12-22 the proxy reads 24 rows of
-the picture back every eighth frame, and light so far from a picture's is shown to NR at the
-exposure that brings its logarithmic mean to 0.045, Hogwarts Legacy's own. The proxy's log says when
-it does. FSR 3.1's pre-exposure and exposure texture are not taken yet: its colour is taken at
-exposure 1, and the proxy's log says what a game hands.
+Legacy's among them, and is taken at exposure 1. Dead or Alive 6 Last Round's is not, and its scale
+differs from fight to fight: 114 to 176 times too dark in one, where NR was given black and changed
+nothing, and 760 times too bright in another. Since 2026-12-22 the proxy reads 24 rows of the picture
+back every eighth frame, and light so far from a picture's is shown to NR at the exposure that brings
+its logarithmic mean to 0.045, Hogwarts Legacy's own. The proxy's log says when it does. FSR 3.1's
+pre-exposure and exposure texture are not taken yet: its colour is taken at exposure 1, and the
+proxy's log says what a game hands.
 
 Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, since 0.0.7.5,
 on unless `nr-xess.txt` says `shrink=0`): the daemon gets the very frame it would make of the output

@@ -947,12 +947,13 @@ static int exposure_given(const xess_d3d12_execute_params_t *p)
  *
  * Under XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE the game tells XeSS no exposure and applies its own after
  * it. Most such games' light is at that exposure already, as Unreal Engine's pre-exposed colour is,
- * and NR is shown it as it is. Dead or Alive 6 Last Round's is 100 to 200 times darker (2026-12-22):
- * taken at exposure 1, NR was given black, and there was nothing for it to change. So rows of the
- * picture are read back every LIGHT_EVERY executes, and light that is no picture at exposure 1
- * (light_judge) is shown to NR at the exposure that brings its logarithmic mean to LIGHT_KEY, which
- * is what Hogwarts Legacy's frames have at exposure 1 (0.037-0.058 over three recordings). Until the
- * first rows are read, frames go to XeSS without NR. */
+ * and NR is shown it as it is. Dead or Alive 6 Last Round's was 114 to 176 times darker in one fight
+ * and 760 times brighter in another (2026-12-22): taken at exposure 1, NR was given black in the
+ * first, and there was nothing for it to change. So rows of the picture are read back every
+ * LIGHT_EVERY executes, and light that is no picture at exposure 1 (light_judge) is shown to NR at
+ * the exposure that brings its logarithmic mean to LIGHT_KEY, which is what Hogwarts Legacy's frames
+ * have at exposure 1 (0.037-0.058 over three recordings). Until the first rows are read, frames go to
+ * XeSS without NR. */
 #define XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE 256u
 #define LIGHT_KEY 0.045f
 #define LIGHT_EVERY 8u
