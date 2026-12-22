@@ -38,6 +38,8 @@
  *     --no-shrink       mode=after's `shrink=0`: the daemon given the whole output
  *     --shrink-buffer   keep shrink but use the original full-resolution copies
  *     --no-prime        the session's first frame waited for, as before `prime`
+ *     --show WHITE      the pictures written at this white rather than the recording's: runs at
+ *                       different whites compared on one scale
  *
  * Writes <out>\%04u.ppm: XeSS's output for each frame through the proxy's display encode,
  * so a change to the proxy can be seen, and compared with XeSS alone, without anyone
@@ -47,6 +49,8 @@
 #include "nr_xess.c"
 
 typedef xess_result_t (*create_fn)(ID3D12Device *, xess_context_handle_t *);
+
+static float show_white;   /* --show */
 
 static struct {
 	ID3D12Device *device;
@@ -142,7 +146,7 @@ static void write_frame(const char *path, const uint8_t *mapped, D3D12_PLACED_SU
 	if (!file) return;
 	fprintf(file, "P6\n%u %u\n255\n", width, height);
 	uint8_t *row = malloc((size_t)width * 3);
-	float inverse_white = 1 / config.white;
+	float inverse_white = 1 / (show_white > 0 ? show_white : config.white);
 	uint8_t px[4];
 	for (UINT y = 0; y < height; y++) {
 		const uint8_t *line = mapped + f.Offset + (size_t)y * f.Footprint.RowPitch;
@@ -192,6 +196,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--no-shrink")) config.shrink = 0;
 		else if (!strcmp(argv[i], "--shrink-buffer")) config.shrink_texture = 0;
 		else if (!strcmp(argv[i], "--no-prime")) config.prime = 0;
+		else if (!strcmp(argv[i], "--show") && i + 1 < argc) show_white = (float)atof(argv[++i]);
 		else if (!strcmp(argv[i], "--settings") && i + 1 < argc
 			 && MultiByteToWideChar(CP_UTF8, 0, argv[++i], -1, daemon_scale.path, MAX_PATH))
 			read_daemon_scale(1);
@@ -314,7 +319,11 @@ int main(int argc, char **argv)
 	ID3D12Resource *output = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, out_width, out_height,
 					      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 					      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	if (!colour || !motion || !output) {
+	/* a recording holds no depth, which XeSS asks for with vectors at the render extent: a flat one */
+	ID3D12Resource *depth = flags & XESS_INIT_FLAG_HIGH_RES_MV ? NULL
+		: make_texture(DXGI_FORMAT_R32_FLOAT, width, height, D3D12_RESOURCE_FLAG_NONE,
+			       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	if (!colour || !motion || !output || (!depth && !(flags & XESS_INIT_FLAG_HIGH_RES_MV))) {
 		printf("could not make the textures\n");
 		return 1;
 	}
@@ -354,7 +363,8 @@ int main(int argc, char **argv)
 		upload(colour, colour_up, data, width * texel, height);
 		upload(motion, motion_up, data + colour_size, motion_width * 4, motion_height);
 		xess_d3d12_execute_params_t params = {
-			.pColorTexture = colour, .pVelocityTexture = motion, .pOutputTexture = output,
+			.pColorTexture = colour, .pVelocityTexture = motion, .pDepthTexture = depth,
+			.pOutputTexture = output,
 			.jitterOffsetX = frames[i].jitter[0], .jitterOffsetY = frames[i].jitter[1],
 			.exposureScale = frames[i].exposure, .resetHistory = frames[i].reset,
 			.inputWidth = width, .inputHeight = height,

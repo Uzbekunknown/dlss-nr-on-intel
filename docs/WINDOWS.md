@@ -69,8 +69,14 @@ a white that the exposure divides, so that it sees the picture about as the game
 texture (`XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE`), read back a frame or two late, the frames before
 the first value going on without NR. Without it Marvel's Spider-Man Remastered, through
 OptiScaler's XeSS, gave NR its light almost black, and its exposure after XeSS made NR's smallest
-changes green speckle (issue #59). FSR 3.1's pre-exposure and exposure texture are not taken yet:
-its colour is taken at exposure 1, and the proxy's log says what a game hands.
+changes green speckle (issue #59). A game may also tell XeSS no exposure and leave it to find one
+(`XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE`). Most such games' light is a picture's as it is, Hogwarts
+Legacy's among them, and is taken at exposure 1. Dead or Alive 6 Last Round's is 100 to 200 times
+darker, so that NR was given black and changed nothing: since 2026-12-22 the proxy reads 24 rows of
+the picture back every eighth frame, and light so far from a picture's is shown to NR at the
+exposure that brings its logarithmic mean to 0.045, Hogwarts Legacy's own. The proxy's log says when
+it does. FSR 3.1's pre-exposure and exposure texture are not taken yet: its colour is taken at
+exposure 1, and the proxy's log says what a game hands.
 
 Below render scale 1 the proxy makes the upscaler's output smaller itself (`shrink`, since 0.0.7.5,
 on unless `nr-xess.txt` says `shrink=0`): the daemon gets the very frame it would make of the output
@@ -82,9 +88,10 @@ edit cache or an 8-bit output. `mode=deferred`, which setup does not offer, lets
 context of the proxy's own enlarge NR's answer to the render-size colour; it leaves halos at edges,
 as `mode=before` does. An XeSS output in `R16G16B16A16_FLOAT` is read and updated in place through
 a typed UAV (`shrink_texture=0` keeps the two full-size copies of before); the game's motion
-vectors are followed in `R16G16_FLOAT` and `R16G16B16A16_FLOAT`. A session's first frame goes to
-the daemon without the game's queue waiting for it (`prime`, on unless `prime=0`): the daemon
-prepares for the frame's size in 0.3-1.5 s, and the game goes on without NR until it is done.
+vectors are followed in `R16G16_FLOAT` and `R16G16B16A16_FLOAT`, and in those formats' typeless
+ones, read as floats. A session's first frame goes to the daemon without the game's queue waiting
+for it (`prime`, on unless `prime=0`): the daemon prepares for the frame's size in 0.3-1.5 s, and
+the game goes on without NR until it is done.
 
 **Experimental; first run on Windows on 2026-09-29/30** (Arc 140V, Intel's driver 101.8991,
 then 101.9033). The compute side builds and runs there, and since PR #3 joined (2026-10-02) the

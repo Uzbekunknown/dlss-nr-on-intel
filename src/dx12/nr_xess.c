@@ -943,6 +943,50 @@ static int exposure_given(const xess_d3d12_execute_params_t *p)
 	return (xess.flags & XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) && p->pExposureScaleTexture && !game_exposure.broken;
 }
 
+/* ---- The light's own scale, where the game leaves the exposure to XeSS ----
+ *
+ * Under XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE the game tells XeSS no exposure and applies its own after
+ * it. Most such games' light is at that exposure already, as Unreal Engine's pre-exposed colour is,
+ * and NR is shown it as it is. Dead or Alive 6 Last Round's is 100 to 200 times darker (2026-12-22):
+ * taken at exposure 1, NR was given black, and there was nothing for it to change. So rows of the
+ * picture are read back every LIGHT_EVERY executes, and light that is no picture at exposure 1
+ * (light_judge) is shown to NR at the exposure that brings its logarithmic mean to LIGHT_KEY, which
+ * is what Hogwarts Legacy's frames have at exposure 1 (0.037-0.058 over three recordings). Until the
+ * first rows are read, frames go to XeSS without NR. */
+#define XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE 256u
+#define LIGHT_KEY 0.045f
+#define LIGHT_EVERY 8u
+#define LIGHT_STREAK 8           /* measures in a row that change what is known of a game's light */
+#define LIGHT_ROWS 24u           /* rows of the picture in a slot, spread over its height ... */
+#define LIGHT_TEXELS 2048u       /* ... of so many texels at most: a wider picture's take turns across it */
+#define LIGHT_PITCH (LIGHT_TEXELS * 8u)
+#define LIGHT_SLOT (LIGHT_ROWS * LIGHT_PITCH + 512u)   /* the rows, then the copy's number */
+#define LIGHT_SLOTS 4u
+static struct {
+	ID3D12Device *device;           /* the ring's */
+	ID3D12Resource *ring;           /* READBACK, LIGHT_SLOTS slots of LIGHT_SLOT bytes, mapped */
+	const uint8_t *mapped;
+	struct {
+		uint64_t copy;          /* the copy it holds, counted from 1; 0 for none */
+		int kind;
+		UINT texel, texels;
+		float base;             /* the scene value that was white at exposure 1 */
+	} slot[LIGHT_SLOTS];
+	uint64_t copies, newest;        /* copies recorded; the newest read */
+	uint64_t cut;                   /* the first copy after a cut, whose exposure is taken at once; 0 for none */
+	uint32_t wait;                  /* executes until the next copy */
+	int state;                      /* 0 nothing read yet, 1 a picture at exposure 1, 2 shown at `exposure` */
+	int streak;                     /* measures in a row that say otherwise */
+	float exposure, target, said;   /* state 2: in use; what the newest measure asks for; last said in the log */
+	int broken;                     /* no ring could be made: the light is taken as it is */
+} light;
+
+/* This execute's light comes with no exposure of the game's: XeSS is to find one. */
+static int light_unknown(const xess_d3d12_execute_params_t *p)
+{
+	return (xess.flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) && !exposure_given(p) && !light.broken;
+}
+
 /* The scene value NR is shown as display white for this execute's colour. A display picture takes
  * none of it: the passes leave `white` alone for one. */
 static float scene_white(const xess_d3d12_execute_params_t *p)
@@ -950,15 +994,18 @@ static float scene_white(const xess_d3d12_execute_params_t *p)
 	float white = config.white;
 	if (p->exposureScale > 0) white /= p->exposureScale;
 	if (exposure_given(p) && game_exposure.state == 1) white /= game_exposure.value;
+	if (light_unknown(p) && light.state == 2) white /= light.exposure;
 	return white;
 }
 
-/* The frame's exposure as a recording keeps it: both together, which a replay hands XeSS as
+/* The frame's exposure as a recording keeps it: all of it together, which a replay hands XeSS as
  * `exposureScale` with no texture. */
 static float exposure_of(const xess_d3d12_execute_params_t *p)
 {
-	if (!exposure_given(p) || game_exposure.state != 1) return p->exposureScale;
-	return (p->exposureScale > 0 ? p->exposureScale : 1) * game_exposure.value;
+	float own = p->exposureScale > 0 ? p->exposureScale : 1;
+	if (exposure_given(p) && game_exposure.state == 1) return own * game_exposure.value;
+	if (light_unknown(p) && light.state == 2) return own * light.exposure;
+	return p->exposureScale;
 }
 
 /* Round to nearest even, as the GPU's f32tof16 does. */
@@ -1980,6 +2027,14 @@ static void flush(ID3D12GraphicsCommandList *list, struct batch *b)
 	b->count = 0;
 }
 
+/* The vectors' format as they are read. A typeless texture is read as its family's floats, as the
+ * upscalers read it (Dead or Alive 6 Last Round hands DLSS its vectors in R16G16_TYPELESS). */
+static DXGI_FORMAT vectors_as(DXGI_FORMAT format)
+{
+	return format == DXGI_FORMAT_R16G16_TYPELESS ? DXGI_FORMAT_R16G16_FLOAT
+	     : format == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : format;
+}
+
 /* The region of the motion texture XeSS reads: the output's size with high-resolution
  * vectors, the colour's otherwise, and its format. 0 when the vectors cannot be followed here.
  * R16G16_FLOAT, or R16G16B16A16_FLOAT, whose first two channels are the vector (Cyberpunk 2077
@@ -1996,7 +2051,8 @@ static int motion_region(const xess_d3d12_execute_params_t *p, UINT width, UINT 
 		w = xess.output.x;
 		h = xess.output.y;
 	}
-	if ((desc.Format != DXGI_FORMAT_R16G16_FLOAT && desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) || !w || !h
+	const DXGI_FORMAT format = vectors_as(desc.Format);
+	if ((format != DXGI_FORMAT_R16G16_FLOAT && format != DXGI_FORMAT_R16G16B16A16_FLOAT) || !w || !h
 	    || (UINT64)p->inputMotionVectorBase.x + w > desc.Width
 	    || (UINT64)p->inputMotionVectorBase.y + h > desc.Height) {
 		if (!told++)
@@ -2008,7 +2064,7 @@ static int motion_region(const xess_d3d12_execute_params_t *p, UINT width, UINT 
 	}
 	*motion_width = w;
 	*motion_height = h;
-	*motion_format = desc.Format;
+	*motion_format = format;
 	return 1;
 }
 
@@ -4670,6 +4726,229 @@ static int exposure_watch(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 	return 0;
 }
 
+/* ---- The light's scale, measured (`light` above) ---- */
+
+static int light_ring(ID3D12Device *device)
+{
+	if (light.ring && light.device == device) return 1;
+	if (light.ring) {
+		ID3D12Resource_Release(light.ring);   /* its last copies may be in flight: not unmapped */
+		light.ring = NULL;
+		light.mapped = NULL;
+	}
+	memset(light.slot, 0, sizeof light.slot);
+	D3D12_HEAP_PROPERTIES properties = { .Type = D3D12_HEAP_TYPE_READBACK };
+	D3D12_RESOURCE_DESC desc = {
+		.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = (UINT64)LIGHT_SLOTS * LIGHT_SLOT,
+		.Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_UNKNOWN,
+		.SampleDesc = { 1, 0 }, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+	};
+	void *mapped = NULL;
+	if (FAILED(ID3D12Device_CreateCommittedResource(device, &properties, D3D12_HEAP_FLAG_NONE, &desc,
+			D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&light.ring))
+	    || FAILED(ID3D12Resource_Map(light.ring, 0, NULL, &mapped))) {
+		if (light.ring) ID3D12Resource_Release(light.ring);
+		light.ring = NULL;
+		light.broken = 1;
+		say("the game's light cannot be read back here: NR is shown it at exposure 1\n");
+		return 0;
+	}
+	light.device = device;
+	light.mapped = mapped;
+	return 1;
+}
+
+/* The GPU has finished a slot's copy: its number is after its rows. */
+static int light_done(unsigned s)
+{
+	uint32_t done;
+	memcpy(&done, light.mapped + (size_t)s * LIGHT_SLOT + LIGHT_ROWS * LIGHT_PITCH, sizeof done);
+	return done == (uint32_t)light.slot[s].copy;
+}
+
+/* A slot's rows, some 128 texels of each: the logarithmic mean of the light over `base`, and the share
+ * of the lit texels past 0.05 of white. 0 where most hold no light: a black screen says nothing. */
+static int light_measure(const uint8_t *rows, int kind, UINT texel, UINT texels, float base, float *mean, float *bright)
+{
+	uint32_t looked = 0, lit = 0, high = 0;
+	double sum = 0;
+	const UINT step = texels / 128 ? texels / 128 : 1;
+	for (UINT r = 0; r < LIGHT_ROWS; r++)
+		for (UINT x = step / 2; x < texels; x += step) {
+			float rgb[3];
+			load_texel(rows + (size_t)r * LIGHT_PITCH + (size_t)x * texel, kind, rgb);
+			const float y = (0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]) / base;
+			looked++;
+			if (!(y > 1e-7f && y < 1e30f)) continue;
+			lit++;
+			high += y > 0.05f;
+			sum += log(y);
+		}
+	if (!lit || lit * 4 < looked) return 0;
+	*mean = (float)exp(sum / lit);
+	*bright = (float)high / lit;
+	return 1;
+}
+
+static void light_say(void)
+{
+	const float e = light.exposure;
+	say("the game leaves its exposure to %s, and its light is %.3g times %s than a picture's: NR is shown it at "
+	    "exposure %.3g\n", upscaler, e > 1 ? e : 1 / e, e > 1 ? "darker" : "brighter", e);
+	light.said = e;
+}
+
+/* What a measure says of the game's light. It is no picture at exposure 1 where it is LIGHT_KEY / 16 on
+ * average or less with hardly a texel past 0.05, or past white eight times over on average. The first
+ * measure settles it. After that a game known for pictures may be dark for a while: LIGHT_STREAK
+ * measures in a row change it, either way. */
+static void light_judge(float mean, float bright, int at_once)
+{
+	light.target = LIGHT_KEY / mean;
+	if (light.state == 2) {
+		light.streak = mean > LIGHT_KEY / 4 && mean < LIGHT_KEY * 4 ? light.streak + 1 : 0;
+		if (light.streak < LIGHT_STREAK) {
+			if (at_once) light.exposure = light.target;
+			return;
+		}
+		light.state = 1;
+		say("the game's light is a picture's now: NR is shown it at exposure 1\n");
+	} else {
+		const int none = (mean < LIGHT_KEY / 16 && bright < 0.005f) || mean > 8;
+		light.streak = none ? light.streak + 1 : 0;
+		if (light.state == 0 ? !none : light.streak < LIGHT_STREAK) {
+			light.state = 1;
+			return;
+		}
+		light.state = 2;
+		light.exposure = light.target;
+		light_say();
+	}
+	light.streak = 0;
+}
+
+/* The newest copy the GPU has finished. */
+static void light_harvest(void)
+{
+	int from = -1;
+	for (unsigned s = 0; s < LIGHT_SLOTS; s++)
+		if (light.slot[s].copy > light.newest && light_done(s)) {
+			light.newest = light.slot[s].copy;
+			from = (int)s;
+		}
+	if (from < 0) return;
+	const int at_once = light.cut && light.newest >= light.cut;
+	float mean, bright;
+	if (!light_measure(light.mapped + (size_t)from * LIGHT_SLOT, light.slot[from].kind, light.slot[from].texel,
+			   light.slot[from].texels, light.slot[from].base, &mean, &bright)) {
+		/* ... but NR does not wait on a black screen for ever */
+		if (light.state == 0 && ++light.streak >= LIGHT_STREAK) {
+			light.state = 1;
+			light.streak = 0;
+		}
+		return;
+	}
+	if (at_once) light.cut = 0;
+	light_judge(mean, bright, at_once);
+}
+
+/* The exposure in use goes to the newest measure's over some 20 frames, as an eye's does; to one more
+ * than four times off, another scene's, at once. */
+static void light_follow(void)
+{
+	const float ratio = light.target / light.exposure;
+	light.exposure = ratio > 4 || ratio < 0.25f ? light.target : light.exposure * powf(ratio, 0.05f);
+	if (light.exposure > 4 * light.said || 4 * light.exposure < light.said) light_say();
+}
+
+/* Rows of a region of `texture`, which is in `at`, into the next slot, then the copy's number. */
+static void light_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *texture, D3D12_RESOURCE_STATES at,
+		       xess_2d_t base, UINT width, UINT height, float white)
+{
+	D3D12_RESOURCE_DESC desc;
+	ID3D12Resource_GetDesc(texture, &desc);
+	UINT texel;
+	const int kind = kind_of(desc.Format, &texel);
+	if (kind < 0 || display_kind(kind) || !width || !height || (UINT64)base.x + width > desc.Width
+	    || (UINT64)base.y + height > desc.Height) {
+		light.state = 1;   /* a display picture has no exposure to find; the others the cut declines */
+		return;
+	}
+	ID3D12Device *device = NULL;
+	if (FAILED(ID3D12GraphicsCommandList_GetDevice(list, &IID_ID3D12Device, (void **)&device))) return;
+	const int ready = light_ring(device);
+	ID3D12Device_Release(device);
+	if (!ready) return;
+	const unsigned s = (unsigned)(light.copies % LIGHT_SLOTS);
+	if (light.slot[s].copy && !light_done(s)) return;   /* the GPU is a ring behind */
+	ID3D12GraphicsCommandList2 *list2 = NULL;
+	if (FAILED(ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList2, (void **)&list2))) {
+		light.broken = 1;
+		say("the game's command list cannot mark a copy's end: NR is shown its light at exposure 1\n");
+		return;
+	}
+	const uint64_t n = ++light.copies;
+	light.slot[s].copy = n;
+	light.slot[s].kind = kind;
+	light.slot[s].texel = texel;
+	light.slot[s].texels = width < LIGHT_TEXELS ? width : LIGHT_TEXELS;
+	light.slot[s].base = white;
+	const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	struct batch b = { .count = 0 };
+	add(&b, texture, at, source);
+	flush(list, &b);
+	D3D12_TEXTURE_COPY_LOCATION from = { .pResource = texture, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+		.SubresourceIndex = 0 };
+	for (UINT r = 0; r < LIGHT_ROWS; r++) {
+		const UINT texels = light.slot[s].texels;
+		const UINT x = base.x + r % 3 * ((width - texels) / 2);
+		const UINT y = base.y + (UINT)((UINT64)(2 * r + 1) * height / (2 * LIGHT_ROWS));
+		D3D12_TEXTURE_COPY_LOCATION to = { .pResource = light.ring, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+			.PlacedFootprint = { .Offset = (UINT64)s * LIGHT_SLOT + (UINT64)r * LIGHT_PITCH,
+					     .Footprint = { desc.Format, texels, 1, 1, LIGHT_PITCH } } };
+		D3D12_BOX box = { x, y, 0, x + texels, y + 1, 1 };
+		ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &from, &box);
+	}
+	add(&b, texture, source, at);
+	flush(list, &b);
+	D3D12_WRITEBUFFERIMMEDIATE_PARAMETER mark = {
+		ID3D12Resource_GetGPUVirtualAddress(light.ring) + (UINT64)s * LIGHT_SLOT + LIGHT_ROWS * LIGHT_PITCH, (UINT)n };
+	D3D12_WRITEBUFFERIMMEDIATE_MODE mode = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+	ID3D12GraphicsCommandList2_WriteBufferImmediate(list2, 1, &mark, &mode);
+	ID3D12GraphicsCommandList2_Release(list2);
+}
+
+/* Before a cut, for light that comes with no exposure: what the finished measures say of it, and now
+ * and then rows of the picture NR is to change (`output`: the upscaler's, or the colour it upscales)
+ * for the next. 0 while nothing has been read: the frame goes to XeSS without NR. */
+static int light_watch(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p, int output)
+{
+	if (!light_unknown(p)) return 1;
+	if (light.ring) light_harvest();
+	if (light.state == 2) light_follow();
+	if (p->resetHistory && !light.cut) {   /* another shot, maybe at another exposure */
+		light.cut = light.copies + 1;
+		light.wait = 0;
+	}
+	if (light.wait) {
+		light.wait--;
+	} else {
+		ID3D12Resource *texture = output ? p->pOutputTexture : p->pColorTexture;
+		D3D12_RESOURCE_DESC desc;
+		ID3D12Resource_GetDesc(texture, &desc);
+		const xess_2d_t base = output ? p->outputColorBase : p->inputColorBase;
+		const UINT width = output ? xess.output.x : p->inputWidth, height = output ? xess.output.y : p->inputHeight;
+		light_copy(list, texture, output ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+						 : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+			   base, width ? width : (UINT)desc.Width - base.x, height ? height : desc.Height - base.y,
+			   p->exposureScale > 0 ? config.white / p->exposureScale : config.white);
+		light.wait = LIGHT_EVERY - 1;
+	}
+	if (light.state != 0 || light.broken) return 1;
+	cut_said("measuring the game's light, whose exposure it leaves to XeSS");
+	return 0;
+}
+
 static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
 			  D3D12_RESOURCE_STATES frame_at, D3D12_RESOURCE_STATES vectors_at,
 			  D3D12_RESOURCE_STATES depth_at, int reversed)
@@ -4763,7 +5042,8 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 		 * the daemon the colour XeSS was given, and lays NR's edit on its output through our own
 		 * XeSS; an execute it cannot take gets mode=after. */
 		xess_result_t result = real_execute(context, list, params);
-		if (result == 0 && params->pOutputTexture && exposure_watch(list, params, read)) {
+		if (result == 0 && params->pOutputTexture && exposure_watch(list, params, read)
+		    && light_watch(list, params, config.cut == AFTER)) {
 			if (config.cut == DEFERRED && own_ready(list, params))
 				record_cut(list, params, 0, read, read, NULL, CUT_DEFERRED);
 			else
@@ -4772,7 +5052,8 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 		}
 		return result;
 	}
-	if (!exposure_watch(list, params, read)) return real_execute(context, list, params);
+	if (!exposure_watch(list, params, read) || !light_watch(list, params, 0))
+		return real_execute(context, list, params);
 	ID3D12Resource *mixed = config.cut == BEFORE ? record_cut(list, params, 0, read, read, NULL, CUT_PLAIN)
 							 : record(list, params);
 	if (!mixed) return real_execute(context, list, params);
@@ -4800,6 +5081,10 @@ xess_result_t xessD3D12Init(xess_context_handle_t context, const xess_d3d12_init
 			game_exposure.since = game_exposure.copies;
 			game_exposure.state = 0;
 			game_exposure.said = 0;
+			/* ... and its light measured afresh, from what is known of the game's */
+			light.cut = light.copies + 1;
+			light.wait = 0;
+			light.streak = 0;
 		}
 	}
 	return result;

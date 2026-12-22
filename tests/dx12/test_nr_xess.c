@@ -1948,15 +1948,114 @@ static int run_daemon_scale(void)
 	return failures != 0;
 }
 
-/* An output pixel's display level, as ENCODE gives it to NR */
-static void output_level(int kind, UINT x, UINT y, float exposure, uint8_t level[4])
+/* An output pixel's display level, as ENCODE gives it to NR: the game's light `dark` times under the
+ * scene, NR shown it at `exposure` */
+static void output_level(int kind, UINT x, UINT y, float dark, float exposure, uint8_t level[4])
 {
 	float rgba[4];
 	uint8_t packed[8];
 	scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
-	for (int i = 0; i < 3; i++) rgba[i] /= exposure;
+	for (int i = 0; i < 3; i++) rgba[i] /= dark;
 	pack(kind, rgba, packed);
 	give_texel(packed, kind, exposure / config.white, level);
+}
+
+/* ---- The light's own scale (XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) ---- */
+
+/* A slot's rows of grey light whose logarithm runs over a stop either way of `level`, `black` in every
+ * 100 texels without any. */
+static void light_rows(uint8_t *rows, int kind, UINT texel, UINT texels, float level, int black)
+{
+	for (UINT r = 0; r < LIGHT_ROWS; r++)
+		for (UINT x = 0; x < texels; x++) {
+			const uint32_t dice = (x * 7919u + r * 104729u) % 1000u;
+			const float v = (int)((x * 31u + r * 17u) % 100u) < black ? 0 : level * powf(2, dice / 499.5f - 1);
+			const float rgba[4] = { v, v, v, 1 };
+			pack(kind, rgba, rows + (size_t)r * LIGHT_PITCH + (size_t)x * texel);
+		}
+}
+
+/* The measure reads a slot's light in each format NR takes, over the white it was copied at; a mostly
+ * black screen and numbers that are none say nothing. Then what the measures decide: a picture stays
+ * at exposure 1 through a short dark spell, and light far from one is shown at the exposure that makes
+ * it one, which follows the light slowly and a cut at once. */
+static int run_light(void)
+{
+	int failures = 0;
+	uint8_t *rows = calloc(1, LIGHT_ROWS * LIGHT_PITCH);
+	if (!rows) return 1;
+	const struct { DXGI_FORMAT format; const char *name; } formats[] = {
+		{ DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT" }, { DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10_FLOAT" } };
+	const struct { float level, base; UINT texels; } cases[] = {
+		{ 0.0003f, 1, 1920 }, { 0.045f, 1, 960 }, { 0.09f, 2, 100 }, { 40, 1, LIGHT_TEXELS }, { 0.0003f, 1.0f / 128, 256 } };
+	for (int f = 0; f < 2; f++) {
+		UINT texel;
+		const int kind = kind_of(formats[f].format, &texel);
+		for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+			for (int black = 0; black <= 60; black += 60) {
+				float mean = 0, bright = 0;
+				light_rows(rows, kind, texel, cases[c].texels, cases[c].level, black);
+				const int told = light_measure(rows, kind, texel, cases[c].texels, cases[c].base, &mean, &bright);
+				const float want = cases[c].level / cases[c].base;
+				if (!told || fabsf(mean / want - 1) > 0.05f || (want < 0.01f && bright > 0) || (want > 1 && bright < 1)) {
+					printf("FAIL light, %s: %g over %g measured as %g, bright %g\n", formats[f].name,
+					       cases[c].level, cases[c].base, mean, bright);
+					failures++;
+				}
+			}
+		float mean, bright;
+		light_rows(rows, kind, texel, 960, 0.045f, 90);
+		if (light_measure(rows, kind, texel, 960, 1, &mean, &bright)) {
+			printf("FAIL light, %s: a black screen was measured\n", formats[f].name);
+			failures++;
+		}
+		memset(rows, 0xFF, LIGHT_ROWS * LIGHT_PITCH);   /* not a number, in every channel */
+		if (light_measure(rows, kind, texel, 960, 1, &mean, &bright)) {
+			printf("FAIL light, %s: no numbers were measured\n", formats[f].name);
+			failures++;
+		}
+	}
+	free(rows);
+
+#define LIGHT_IS(what, wanted) do { if (!(wanted)) { printf("FAIL light, %s: state %d, exposure %g, target %g\n", what, \
+			light.state, light.exposure, light.target); failures++; } } while (0)
+	light.state = light.streak = 0;
+	light_judge(0.045f, 0.4f, 0);
+	LIGHT_IS("a picture at the first measure", light.state == 1);
+	for (int i = 1; i < LIGHT_STREAK; i++) light_judge(0.0003f, 0, 0);
+	LIGHT_IS("a dark spell", light.state == 1);
+	light_judge(0.02f, 0.05f, 0);
+	for (int i = 1; i < LIGHT_STREAK; i++) light_judge(0.0003f, 0, 0);
+	LIGHT_IS("a dark spell after another", light.state == 1);
+	light_judge(0.0003f, 0, 0);
+	LIGHT_IS("dark for good", light.state == 2 && fabsf(light.exposure - LIGHT_KEY / 0.0003f) < 0.1f);
+	light.state = light.streak = 0;
+	light_judge(0.002f, 0.02f, 0);
+	LIGHT_IS("a night with lamps", light.state == 1);
+	light.state = light.streak = 0;
+	light_judge(0.0003f, 0, 0);
+	LIGHT_IS("dark at the first measure", light.state == 2 && fabsf(light.exposure - LIGHT_KEY / 0.0003f) < 0.1f);
+	light_judge(0.0006f, 0, 0);
+	const float before = light.exposure;
+	light_follow();
+	LIGHT_IS("light twice as bright, one frame on", light.exposure < before && light.exposure > before * 0.95f);
+	for (int i = 0; i < 100; i++) light_follow();
+	LIGHT_IS("... and a hundred", fabsf(light.exposure / light.target - 1) < 0.01f);
+	light_judge(0.0002f, 0, 1);
+	LIGHT_IS("a cut", light.exposure == light.target);
+	light_judge(0.00001f, 0, 0);
+	light_follow();
+	LIGHT_IS("light 20 times darker", light.exposure == light.target);
+	for (int i = 0; i < LIGHT_STREAK; i++) light_judge(0.04f, 0.3f, 0);
+	LIGHT_IS("a picture for good", light.state == 1);
+	light.state = light.streak = 0;
+	light_judge(500, 1, 0);
+	LIGHT_IS("light in candelas", light.state == 2 && light.exposure < 1e-3f);
+#undef LIGHT_IS
+	light.state = light.streak = 0;
+	light.exposure = light.target = light.said = 0;
+	printf("%s the light's scale measured, and what it decides\n", failures ? "FAIL" : "ok  ");
+	return failures != 0;
 }
 
 /* mode=after with `shrink`, the daemon's settings at render scale `scale` and minimum `minimum`, and an
@@ -1971,9 +2070,11 @@ static void output_level(int kind, UINT x, UINT y, float exposure, uint8_t level
  * `exposure` other than 1: the game hands XeSS its exposure in a 1x1 texture
  * (XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) and its light over it, as Spider-Man Remastered does
  * (#59). NR is given the same frame as at exposure 1 and lays its change on at the game's scale; the
- * first frame, before the texture is read back, goes to XeSS without NR. */
+ * first frame, before the texture is read back, goes to XeSS without NR. With `untold` the game tells XeSS
+ * no exposure (XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE), as Dead or Alive 6 Last Round does: NR is shown the
+ * light at the exposure measured from the output, once it is. */
 static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out_h, double scale,
-		      unsigned minimum, UINT want_w, UINT want_h, float exposure)
+		      unsigned minimum, UINT want_w, UINT want_h, float exposure, int untold)
 {
 	UINT texel;
 	int kind = kind_of(format, &texel), failures = 0;
@@ -1982,9 +2083,10 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 	ID3D12Resource *out = texture_as(format, out_w + 2 * BASE_X, out_h + 2 * BASE_Y, texel, fill_colour, &how,
 					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	ID3D12Resource *exposure_texture = exposure != 1 ? texture(DXGI_FORMAT_R32_FLOAT, 1, 1, 4, fill_float, &exposure)
-							 : NULL;
-	if (!tex || !out || (exposure != 1 && !exposure_texture)) {
+	const int handed_one = exposure != 1 && !untold;
+	ID3D12Resource *exposure_texture = handed_one ? texture(DXGI_FORMAT_R32_FLOAT, 1, 1, 4, fill_float, &exposure)
+						      : NULL;
+	if (!tex || !out || (handed_one && !exposure_texture)) {
 		printf("FAIL %s: no texture\n", name);
 		return 1;
 	}
@@ -2000,12 +2102,54 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 		return 1;
 	}
 	xess_d3d12_init_params_t init = { .outputResolution = { out_w, out_h },
-					  .initFlags = exposure_texture ? XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE : 0 };
+					  .initFlags = untold ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE
+						: exposure_texture ? XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE : 0 };
+	light.state = light.streak = 0;
+	light.newest = light.copies;
 	xessD3D12Init((xess_context_handle_t)1, &init);
 	nr.width = 0;
 	config.strength = 1;
 	stand.decline = 0;
 	stand.shrunk_bytes = want_w * want_h * 4;
+	xess_d3d12_execute_params_t params = params_for(tex, NULL, NULL);
+	params.pOutputTexture = out;
+	params.outputColorBase.x = BASE_X;
+	params.outputColorBase.y = BASE_Y;
+	params.pExposureScaleTexture = exposure_texture;
+	float shown_at = exposure;              /* what NR is shown the game's light at */
+	if (exposure_texture || untold) {
+		/* nothing read back yet: this frame goes on without NR, its texel or rows copied for the next */
+		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
+		if (submit()) return 1;
+		if (cut_now || !strstr(cut.said, untold ? "light" : "exposure")) {
+			printf("FAIL %s: a frame was cut before the game's exposure was known (%s)\n", name, cut.said);
+			return 1;
+		}
+	}
+	if (untold) {
+		double sum = 0;
+		int lit = 0;
+		for (UINT y = 0; y < out_h; y++)
+			for (UINT x = 0; x < out_w; x++) {
+				float rgba[4];
+				uint8_t packed[8];
+				scene(BASE_X + (int)x, BASE_Y + (int)y, rgba);
+				for (int i = 0; i < 3; i++) rgba[i] /= exposure;
+				pack(kind, rgba, packed);
+				load_texel(packed, kind, rgba);
+				const float light_at = 0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2];
+				if (light_at > 1e-7f) sum += log(light_at), lit++;
+			}
+		const float whole_mean = lit ? (float)exp(sum / lit) : 0;
+		light_harvest();
+		/* the copied rows stand for the whole output, to a fifth */
+		if (light.state != 2 || fabsf(light.exposure * whole_mean / LIGHT_KEY - 1) > 0.2f) {
+			printf("FAIL %s: the light's exposure is %g (state %d); the whole output asks for %g\n", name,
+			       light.exposure, light.state, LIGHT_KEY / whole_mean);
+			return 1;
+		}
+		shown_at = light.exposure;
+	}
 	const UINT fx = out_w / want_w, fy = out_h / want_h;
 	const int whole = fx * want_w == out_w && fy * want_h == out_h && fx > 1 && fy > 1;
 	const float sx = (float)((double)out_w / want_w), sy = (float)((double)out_h / want_h);
@@ -2017,7 +2161,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			if (whole) {
 				for (UINT dy = 0; dy < fy; dy++)
 					for (UINT dx = 0; dx < fx; dx++) {
-						output_level(kind, x * fx + dx, y * fy + dy, exposure, a);
+						output_level(kind, x * fx + dx, y * fy + dy, exposure, shown_at, a);
 						for (int i = 0; i < 3; i++) v[i] += a[i];
 					}
 				for (int i = 0; i < 3; i++) v[i] /= (float)(fx * fy);
@@ -2028,10 +2172,10 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 				UINT ly = (UINT)clampf(floorf(cy), 0, (float)(out_h - 1));
 				UINT hx = lx + 1 < out_w ? lx + 1 : out_w - 1, hy = ly + 1 < out_h ? ly + 1 : out_h - 1;
 				float wx = clampf(cx - (float)lx, 0, 1), wy = clampf(cy - (float)ly, 0, 1);
-				output_level(kind, lx, ly, exposure, a);
-				output_level(kind, lx, hy, exposure, b);
-				output_level(kind, hx, ly, exposure, c);
-				output_level(kind, hx, hy, exposure, d);
+				output_level(kind, lx, ly, exposure, shown_at, a);
+				output_level(kind, lx, hy, exposure, shown_at, b);
+				output_level(kind, hx, ly, exposure, shown_at, c);
+				output_level(kind, hx, hy, exposure, shown_at, d);
 				for (int i = 0; i < 3; i++) {
 					float left = a[i] + wy * ((float)b[i] - a[i]), right = c[i] + wy * ((float)d[i] - c[i]);
 					v[i] = left + wx * (right - left);
@@ -2042,20 +2186,6 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			g[3] = 255;
 		}
 	brighten(given, NULL, stand.answer, want_w, want_h);
-	xess_d3d12_execute_params_t params = params_for(tex, NULL, NULL);
-	params.pOutputTexture = out;
-	params.outputColorBase.x = BASE_X;
-	params.outputColorBase.y = BASE_Y;
-	params.pExposureScaleTexture = exposure_texture;
-	if (exposure_texture) {
-		/* nothing read back yet: this frame goes on without NR, its texel copied for the next */
-		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
-		if (submit()) return 1;
-		if (cut_now || !strstr(cut.said, "exposure")) {
-			printf("FAIL %s: a frame was cut before the game's exposure was read (%s)\n", name, cut.said);
-			return 1;
-		}
-	}
 	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
 		xessD3D12Execute((xess_context_handle_t)1, gpu.list, &params);
 		if (submit()) return 1;
@@ -2153,7 +2283,7 @@ static int run_shrink(DXGI_FORMAT format, const char *name, UINT out_w, UINT out
 			float v = clampf((y + 0.5f) * sv - 0.5f, 0, (float)(want_h - 1));
 			int qx = (int)u, qy = (int)v;
 			int rx = qx + 1 < (int)want_w ? qx + 1 : qx, ry = qy + 1 < (int)want_h ? qy + 1 : qy;
-			float tx = u - qx, ty = v - qy, white = config.white / exposure;
+			float tx = u - qx, ty = v - qy, white = config.white / shown_at;
 			float lit = (0.2126f * (o[0] > 0 ? o[0] : 0) + 0.7152f * (o[1] > 0 ? o[1] : 0)
 				     + 0.0722f * (o[2] > 0 ? o[2] : 0)) / white;
 			float roll = lit > 0.75f ? (0.75f + 0.25f * (1 - expf(-(lit - 0.75f) / 0.25f))) / lit : 1;
@@ -3241,6 +3371,8 @@ int main(int argc, char **argv)
 	ID3D12Resource *none = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, rest);
 	ID3D12Resource *moving = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, uniform);
 	ID3D12Resource *moving4 = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, MOTION_W, MOTION_H, 8, fill_motion4, uniform);
+	ID3D12Resource *moving_as = texture(DXGI_FORMAT_R16G16_TYPELESS, MOTION_W, MOTION_H, 4, fill_motion, uniform);
+	ID3D12Resource *moving4_as = texture(DXGI_FORMAT_R16G16B16A16_TYPELESS, MOTION_W, MOTION_H, 8, fill_motion4, uniform);
 	ID3D12Resource *partly = texture(DXGI_FORMAT_R16G16_FLOAT, MOTION_W, MOTION_H, 4, fill_motion, block);
 	float half_left[2] = { 0.5f, 0 };
 	failed += run(DXGI_FORMAT_R16G16B16A16_FLOAT, "motion (3, -2), the picture with it", 1, 3, -2,
@@ -3264,7 +3396,9 @@ int main(int argc, char **argv)
 	failed += run_rise(none);
 	failed += run_record(moving, "R16G16_FLOAT");
 	failed += run_record(moving4, "R16G16B16A16_FLOAT");
+	failed += run_record(moving_as, "R16G16_TYPELESS");
 	failed += run_carry_display();
+	failed += run_light();
 
 	/* mode=cut, with the stand-in for the daemon on a queue of its own */
 	config.cut = BEFORE;
@@ -3292,6 +3426,8 @@ int main(int argc, char **argv)
 	failed += run_cut(DXGI_FORMAT_B8G8R8A8_UNORM, "cut, B8G8R8A8_UNORM, declined by the daemon", 1, 1);
 	failed += run_cut_motion(moving, "cut, motion");
 	failed += run_cut_motion(moving4, "cut, motion in R16G16B16A16_FLOAT");
+	failed += run_cut_motion(moving_as, "cut, motion in R16G16_TYPELESS");
+	failed += run_cut_motion(moving4_as, "cut, motion in R16G16B16A16_TYPELESS");
 	config.cut = AFTER;
 	failed += run_after(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, R16G16B16A16_FLOAT");
 	failed += run_after(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, R11G11B10_FLOAT");
@@ -3321,22 +3457,27 @@ int main(int argc, char **argv)
 	}
 	daemon_settings_gone();
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, R16G16B16A16_FLOAT",
-			     384, 256, 0.5, 128, 192, 128, 1);
+			     384, 256, 0.5, 128, 192, 128, 1, 0);
 	config.shrink_texture = 0;
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 2, FP16 buffer fallback",
-			     384, 256, 0.5, 128, 192, 128, 1);
+			     384, 256, 0.5, 128, 192, 128, 1, 0);
 	config.shrink_texture = 1;
 	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT",
-			     384, 256, 0.5, 128, 192, 128, 1);
+			     384, 256, 0.5, 128, 192, 128, 1, 0);
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT",
-			     300, 200, 0.45, 128, 192, 128, 1);
+			     300, 200, 0.45, 128, 192, 128, 1, 0);
 	failed += run_shrink(DXGI_FORMAT_R10G10B10A2_UNORM, "after XeSS, shrink by 1.5625, R10G10B10A2_UNORM",
-			     300, 200, 0.45, 128, 192, 128, 1);
+			     300, 200, 0.45, 128, 192, 128, 1, 0);
 	/* #59: the game's exposure in a texture, its light 4 times darker than the scene */
 	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT, exposure 4 in a "
-			     "texture", 384, 256, 0.5, 128, 192, 128, 4);
+			     "texture", 384, 256, 0.5, 128, 192, 128, 4, 0);
 	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT, exposure "
-			     "4 in a texture", 300, 200, 0.45, 128, 192, 128, 4);
+			     "4 in a texture", 300, 200, 0.45, 128, 192, 128, 4, 0);
+	/* the game leaves the exposure to XeSS, its light 5000 times darker than the scene */
+	failed += run_shrink(DXGI_FORMAT_R11G11B10_FLOAT, "after XeSS, shrink by 2, R11G11B10_FLOAT, dark light and no "
+			     "exposure told", 384, 256, 0.5, 128, 192, 128, 5000, 1);
+	failed += run_shrink(DXGI_FORMAT_R16G16B16A16_FLOAT, "after XeSS, shrink by 1.5625, R16G16B16A16_FLOAT, dark light "
+			     "and no exposure told", 300, 200, 0.45, 128, 192, 128, 5000, 1);
 	failed += run_reopen(moving);
 	failed += run_cache();
 	failed += run_cache_display();
