@@ -38,6 +38,8 @@
  *     --no-shrink       mode=after's `shrink=0`: the daemon given the whole output
  *     --shrink-buffer   keep shrink but use the original full-resolution copies
  *     --no-prime        the session's first frame waited for, as before `prime`
+ *     --output-format N XeSS's output in this DXGI format (default 10, R16G16B16A16_FLOAT; 26,
+ *                       R11G11B10_FLOAT, is what Dead or Alive 6 Last Round gives it)
  *     --show WHITE      the pictures written at this white rather than the recording's: runs at
  *                       different whites compared on one scale
  *
@@ -51,6 +53,7 @@
 typedef xess_result_t (*create_fn)(ID3D12Device *, xess_context_handle_t *);
 
 static float show_white;   /* --show */
+static DXGI_FORMAT output_format = DXGI_FORMAT_R16G16B16A16_FLOAT;   /* --output-format */
 
 static struct {
 	ID3D12Device *device;
@@ -138,7 +141,7 @@ static int read_file(const char *path, uint8_t *data, size_t bytes)
 	return got == bytes ? 0 : -1;
 }
 
-/* XeSS's output (RGBA16F), or the colour it was handed, through the proxy's encode, as a PPM. */
+/* XeSS's output, or the colour it was handed, through the proxy's encode, as a PPM. */
 static void write_frame(const char *path, const uint8_t *mapped, D3D12_PLACED_SUBRESOURCE_FOOTPRINT f,
 			UINT width, UINT height, int kind, UINT texel)
 {
@@ -197,6 +200,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--shrink-buffer")) config.shrink_texture = 0;
 		else if (!strcmp(argv[i], "--no-prime")) config.prime = 0;
 		else if (!strcmp(argv[i], "--show") && i + 1 < argc) show_white = (float)atof(argv[++i]);
+		else if (!strcmp(argv[i], "--output-format") && i + 1 < argc) output_format = (DXGI_FORMAT)atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--settings") && i + 1 < argc
 			 && MultiByteToWideChar(CP_UTF8, 0, argv[++i], -1, daemon_scale.path, MAX_PATH))
 			read_daemon_scale(1);
@@ -316,7 +320,13 @@ int main(int argc, char **argv)
 					      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	ID3D12Resource *motion = make_texture(DXGI_FORMAT_R16G16_FLOAT, motion_width, motion_height,
 					      D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-	ID3D12Resource *output = make_texture(DXGI_FORMAT_R16G16B16A16_FLOAT, out_width, out_height,
+	UINT output_texel;
+	const int output_kind = kind_of(output_format, &output_texel);
+	if (output_kind < 0) {
+		printf("NR takes no output in DXGI format %d\n", (int)output_format);
+		return 1;
+	}
+	ID3D12Resource *output = make_texture(output_format, out_width, out_height,
 					      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 					      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 	/* a recording holds no depth, which XeSS asks for with vectors at the render extent: a flat one */
@@ -462,7 +472,7 @@ int main(int argc, char **argv)
 			D3D12_RANGE all = { 0, (SIZE_T)output_bytes }, none = { 0, 0 };
 			ID3D12Resource_Map(readback, 0, &all, (void **)&mapped);
 			snprintf(path, sizeof path, "%s\\%04zu.ppm", out, i);
-			write_frame(path, mapped, output_layout, out_width, out_height, KIND_RGBA16F, 8);
+			write_frame(path, mapped, output_layout, out_width, out_height, output_kind, output_texel);
 			ID3D12Resource_Unmap(readback, 0, &none);
 		}
 		if (input) {
