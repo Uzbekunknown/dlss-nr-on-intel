@@ -180,20 +180,7 @@ inline int8 unpack_e4m3_vnni8(ushort8 raw) {
     return as_int8(x + (x & 0x40004000u));
 }
 
-/* Keep the square-sum pair in float to preserve the reference double rounding,
- * then butterfly transpose-reduce all 8 rows across lanes 0..7 in exact
- * (xor 4 -> xor 2 -> xor 1) IEEE-754 order: 7 native scalar shuffles vs 32. */
-inline half cosine_partial_h(half a0, half a1) {
-    half a0_o = shuf_xor_h(a0, 8u);
-    half a1_o = shuf_xor_h(a1, 8u);
-    float f0_o = convert_float(a0_o), f1_o = convert_float(a1_o);
-    half p0 = a0 * a0;
-    half p1 = a1 * a1;
-    half first  = convert_half_rte(f0_o * f0_o + convert_float(p0));
-    half second = convert_half_rte(f1_o * f1_o + convert_float(p1));
-    return first + second;
-}
-
+/* Each half of the subgroup reduces the eight ViT rows in XOR 4, 2, 1 order. */
 inline half reduce8_h_to_lane(half p0, half p1, half p2, half p3,
                               half p4, half p5, half p6, half p7) {
     uint lane = get_sub_group_local_id();
@@ -216,18 +203,34 @@ inline half reduce8_h_to_lane(half p0, half p1, half p2, half p3,
     return max(q0 + shuf_xor_h(r0, 1u), COSINE_NORM_FLOOR_H);
 }
 
+/* The cosine tree uses only the lower lane's sum for each pair (i, i+8).
+ * Exchange four rows so lanes 0..7 compute rows 0..3 and 8..15 compute
+ * rows 4..7. In both halves the low channel's square rounds to half first.
+ * The high square is exact in float, so its addition has the original order. */
+inline half4 cosine_pairs(half8 x, uint lane) {
+    half4 send = lane < 8 ? x.hi : x.lo;
+    half4 peer = (half4)(shuf_xor_h(send.x, 8u), shuf_xor_h(send.y, 8u),
+                         shuf_xor_h(send.z, 8u), shuf_xor_h(send.w, 8u));
+    half4 lo = lane < 8 ? x.lo : peer;
+    float4 hi = convert_float4(lane < 8 ? peer : x.hi);
+    return convert_half4_rte(fma(hi, hi, convert_float4(lo * lo)));
+}
+
 inline half8 cosine_rcp_8_h(half8 h0v, half8 h1v) {
-    half nl = reduce8_h_to_lane(
-        cosine_partial_h(h0v.s0, h1v.s0), cosine_partial_h(h0v.s1, h1v.s1),
-        cosine_partial_h(h0v.s2, h1v.s2), cosine_partial_h(h0v.s3, h1v.s3),
-        cosine_partial_h(h0v.s4, h1v.s4), cosine_partial_h(h0v.s5, h1v.s5),
-        cosine_partial_h(h0v.s6, h1v.s6), cosine_partial_h(h0v.s7, h1v.s7));
+    uint lane = get_sub_group_local_id();
+    half4 p = cosine_pairs(h0v, lane) + cosine_pairs(h1v, lane);
+    /* Keep XOR 4, 2, 1 order. Each row ends in two adjacent lanes. */
+    bool b4 = (lane & 4u) != 0u, b2 = (lane & 2u) != 0u;
+    half t0 = (b4 ? p.s2 : p.s0) + shuf_xor_h(b4 ? p.s0 : p.s2, 4u);
+    half t1 = (b4 ? p.s3 : p.s1) + shuf_xor_h(b4 ? p.s1 : p.s3, 4u);
+    half t = (b2 ? t1 : t0) + shuf_xor_h(b2 ? t0 : t1, 2u);
+    half nl = max(t + shuf_xor_h(t, 1u), COSINE_NORM_FLOOR_H);
     half rl = convert_half_rte(rsqrt(convert_float(nl)));
     return (half8)(
-        sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
-        sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
-        sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
-        sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+        sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 2),
+        sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 6),
+        sub_group_broadcast(rl, 8), sub_group_broadcast(rl, 10),
+        sub_group_broadcast(rl, 12), sub_group_broadcast(rl, 14));
 }
 
 inline half8 inv_half_reduce_sum8(float8 v) {
@@ -1898,25 +1901,65 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4)
     float8 res0 = fma(skip0, c0, proj0); \
     float8 res1 = fma(skip1, c1, proj1);
 
-#define WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, interior, res0, res1) \
+/* A surface spans just one image row. The second coordinate selects
+ * the pixel, so shifted windows read zeros and their writes stop at W. */
+inline void read_c32(global uchar *src, bool narrow, int wy, int wx0, int W,
+                     float8 *lo, float8 *hi) {
+    if (narrow) {
+        global half *row = (global half *)src + (size_t)wy * W * 32u;
+        ushort16 v;
+        intel_sub_group_2d_block_read_16b_8r16x2c(row, 64, W, 64, (int2)(0, wx0), (ushort *)&v);
+        *lo = convert_float8(as_half8(v.lo));
+        *hi = convert_float8(as_half8(v.hi));
+    } else {
+        global float *row = (global float *)src + (size_t)wy * W * 32u;
+        uint8 a, b;
+        intel_sub_group_2d_block_read_32b_8r16x1c(row, 128, W, 128, (int2)(0, wx0), (uint *)&a);
+        intel_sub_group_2d_block_read_32b_8r16x1c(row, 128, W, 128, (int2)(16, wx0), (uint *)&b);
+        *lo = as_float8(a);
+        *hi = as_float8(b);
+    }
+}
+
+/* A lane holds one channel for eight pixels. Interleave channel halves
+ * to write four complete pixels per subgroup block, clipping only the
+ * windows that actually cross a row boundary. */
+inline void write_half_c32(global half *row, int wx0, int W, ushort8 lo, ushort8 hi, bool full) {
+    if (full || (wx0 >= 0 && wx0 + 8 <= W)) {
+        global ushort *dst = (global ushort *)(row + wx0 * 32u);
+        ushort16 data = (ushort16)(lo, hi);
+        intel_sub_group_block_write_us8(dst, data.s08192a3b);
+        intel_sub_group_block_write_us8(dst + 128, data.s4c5d6e7f);
+    } else {
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, 64, W, 64, (int2)(0, wx0), (ushort *)&lo);
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, 64, W, 64, (int2)(16, wx0), (ushort *)&hi);
+    }
+}
+
+inline void write_c32(global uchar *dst, uint flags, int wy, int wx0, int H, int W,
+                      float8 lo, float8 hi) {
+    if (wy < 0 || wy >= H) return;
+    uint epi = (flags >> 8) & 0xFu;
+    if (epi != 0u) {
+        lo = apply_epi_8(epi, lo);
+        hi = apply_epi_8(epi, hi);
+    }
+    if (flags & 0x1000u) {
+        global half *row = (global half *)dst + (size_t)wy * W * 32u;
+        ushort8 a = as_ushort8(convert_half8_rte(lo)), b = as_ushort8(convert_half8_rte(hi));
+        write_half_c32(row, wx0, W, a, b, false);
+    } else {
+        global float *row = (global float *)dst + (size_t)wy * W * 32u;
+        uint8 a = as_uint8(lo), b = as_uint8(hi);
+        intel_sub_group_2d_block_write_32b_8r16x1c(row, 128, W, 128, (int2)(0, wx0), (uint *)&a);
+        intel_sub_group_2d_block_write_32b_8r16x1c(row, 128, W, 128, (int2)(16, wx0), (uint *)&b);
+    }
+}
+
+#define WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, res0, res1) \
     float8 skip0 = 0.0f, skip1 = 0.0f; \
-    if (interior) { \
-        global float *tp = ImgIn + ((size_t)(wy) * (size_t)W + (size_t)(wx0)) * 32u; \
-        uint8 s0, s1; \
-        intel_sub_group_2d_block_read_32b_8r16x1c(tp, 128, 8, 128, (int2)(0,  0), (uint *)&s0); \
-        intel_sub_group_2d_block_read_32b_8r16x1c(tp, 128, 8, 128, (int2)(16, 0), (uint *)&s1); \
-        skip0 = as_float8(s0); skip1 = as_float8(s1); \
-    } else if ((wy) >= 0 && (wy) < H) { \
-        float s0[8], s1[8]; \
-        global float *rp = ImgIn + (size_t)(wy) * (size_t)W * 32u; \
-        for (int t = 0; t < 8; ++t) { \
-            int x = (wx0) + t; \
-            if (x >= 0 && x < W) { s0[t] = rp[(size_t)x * 32u + lane]; s1[t] = rp[(size_t)x * 32u + 16 + lane]; } \
-            else { s0[t] = 0.0f; s1[t] = 0.0f; } \
-        } \
-        skip0 = (float8)(s0[0], s0[1], s0[2], s0[3], s0[4], s0[5], s0[6], s0[7]); \
-        skip1 = (float8)(s1[0], s1[1], s1[2], s1[3], s1[4], s1[5], s1[6], s1[7]); \
-    } \
+    if ((wy) >= 0 && (wy) < H) \
+        read_c32((global uchar *)(ImgIn), false, wy, wx0, W, &skip0, &skip1); \
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1)
 
 /* 7a. Regular C=32 Window Block (FP32 in -> FP16 E4M3 or FP32 out; minimal GRF!) */
@@ -1933,36 +1976,49 @@ kernel void window_block_c32_reg(
     local uint slm_V[2][32][16];
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
-    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, interior, res0, res1);
+    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, res0, res1);
 
-    uint epi = (flags >> 8) & 0xFu;
-    bool narrow = (flags & 0x1000u) != 0u;
-    if (epi != 0u) { res0 = apply_epi_8(epi, res0); res1 = apply_epi_8(epi, res1); }
-    if (interior) {
-        size_t base_px = (size_t)wy * (size_t)W + (size_t)wx0;
-        if (narrow) {
-            global half *dp = ((global half *)Target_raw) + base_px * 32u;
-            ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1));
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
+    write_c32(Target_raw, flags, wy, wx0, H, W, res0, res1);
+}
+
+/* Pool the unquantized result in the original left-to-right sum order.
+ * The K/V scratch is free after the last attention read. Lay out the odd
+ * row in channel halves so both producer and consumer use block I/O. */
+typedef union {
+    struct { uint K[2][4][8][16]; uint V[2][32][16]; } kv;
+    uint odd[4][2][8][16];
+} c32_pool_slm;
+
+inline void publish_pool_c32(local c32_pool_slm *slm, global half *SkipOut, global half *PoolOut,
+                             float8 res0, float8 res1, int sub, int wy, int wx0, int H, int W,
+                             bool aligned) {
+    ushort8 lo = as_ushort8(convert_half8_rte(e4m3_8(res0)));
+    ushort8 hi = as_ushort8(convert_half8_rte(e4m3_8(res1)));
+    if (aligned || (wy >= 0 && wy < H))
+        write_half_c32(SkipOut + (size_t)wy * W * 32u, wx0, W, lo, hi, aligned);
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int pair = sub >> 1;
+    if ((sub & 1) != 0) {
+        intel_sub_group_block_write8(&slm->odd[pair][0][0][0], as_uint8(res0));
+        intel_sub_group_block_write8(&slm->odd[pair][1][0][0], as_uint8(res1));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if ((sub & 1) == 0 && wy >= 0 && wy < H) {
+        float8 odd0 = as_float8(intel_sub_group_block_read8(&slm->odd[pair][0][0][0]));
+        float8 odd1 = as_float8(intel_sub_group_block_read8(&slm->odd[pair][1][0][0]));
+        float4 sum0 = ((res0.even + odd0.even) + res0.odd) + odd0.odd;
+        float4 sum1 = ((res1.even + odd1.even) + res1.odd) + odd1.odd;
+        ushort4 h0 = as_ushort4(convert_half4_rte(e4m3_4(sum0 * 0.25f)));
+        ushort4 h1 = as_ushort4(convert_half4_rte(e4m3_4(sum1 * 0.25f)));
+        global half *row = PoolOut + (size_t)(wy / 2) * (W / 2) * 32u;
+        if (aligned) {
+            ushort8 data = (ushort8)(h0, h1);
+            intel_sub_group_block_write_us8((global ushort *)(row + (wx0 / 2) * 32u), data.s04152637);
         } else {
-            global float *dp = ((global float *)Target_raw) + base_px * 32u;
-            uint8 o0 = as_uint8(res0), o1 = as_uint8(res1);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(0,  0), (uint *)&o0);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(16, 0), (uint *)&o1);
-        }
-    } else if (wy >= 0 && wy < H) {
-        float o0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float o1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) {
-                size_t idx = ((size_t)wy * (size_t)W + (size_t)x) * 32u;
-                if (narrow) { ((global half *)Target_raw)[idx + lane] = convert_half_rte(o0[t]); ((global half *)Target_raw)[idx + 16 + lane] = convert_half_rte(o1[t]); }
-                else        { ((global float *)Target_raw)[idx + lane] = o0[t]; ((global float *)Target_raw)[idx + 16 + lane] = o1[t]; }
-            }
+            intel_sub_group_2d_block_write_16b_4r16x1c(row, 64, W / 2, 64, (int2)(0, wx0 / 2), (ushort *)&h0);
+            intel_sub_group_2d_block_write_16b_4r16x1c(row, 64, W / 2, 64, (int2)(16, wx0 / 2), (ushort *)&h1);
         }
     }
 }
@@ -1977,81 +2033,44 @@ kernel void window_block_c32_pool(
     int win = get_group_id(0);
     if (win >= num_windows) return;
     int sub = get_sub_group_id(), lane = get_sub_group_local_id();
-    local union {
-        struct { uint K[2][4][8][16]; uint V[2][32][16]; } kv;
-        float odd_f32[4][8][32];
-    } slm;
+    local c32_pool_slm slm;
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
-    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, wy, wx0, interior, res0, res1);
+    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, wy, wx0, res0, res1);
 
-    half8 pub0 = convert_half8_rte(e4m3_8(res0));
-    half8 pub1 = convert_half8_rte(e4m3_8(res1));
-    if (interior) {
-        global half *dp = SkipOut + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-        ushort8 o0 = as_ushort8(pub0), o1 = as_ushort8(pub1);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
-    } else if (wy >= 0 && wy < H) {
-        half o0[8] = { pub0.s0, pub0.s1, pub0.s2, pub0.s3, pub0.s4, pub0.s5, pub0.s6, pub0.s7 };
-        half o1[8] = { pub1.s0, pub1.s1, pub1.s2, pub1.s3, pub1.s4, pub1.s5, pub1.s6, pub1.s7 };
-        global half *rp = SkipOut + (size_t)wy * (size_t)W * 32u;
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) { rp[(size_t)x * 32u + lane] = o0[t]; rp[(size_t)x * 32u + 16 + lane] = o1[t]; }
-        }
-    }
+    publish_pool_c32(&slm, SkipOut, PoolOut, res0, res1, sub, wy, wx0, H, W, false);
+}
 
-    barrier(CLK_LOCAL_MEM_FENCE);
-    /* Only odd rows spill to SLM (4 KB vs 8 KB); even rows keep their pixels in registers! */
-    if ((sub & 1) != 0) {
-        int pair = sub >> 1;
-        float f0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float f1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            slm.odd_f32[pair][t][lane]      = f0[t];
-            slm.odd_f32[pair][t][16 + lane] = f1[t];
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if ((sub & 1) == 0 && wy >= 0 && wy < H) {
-        int pair = sub >> 1;
-        float4 ev0_l = (float4)(res0.s0, res0.s2, res0.s4, res0.s6);
-        float4 ev0_r = (float4)(res0.s1, res0.s3, res0.s5, res0.s7);
-        float4 od0_l = (float4)(slm.odd_f32[pair][0][lane], slm.odd_f32[pair][2][lane],
-                                slm.odd_f32[pair][4][lane], slm.odd_f32[pair][6][lane]);
-        float4 od0_r = (float4)(slm.odd_f32[pair][1][lane], slm.odd_f32[pair][3][lane],
-                                slm.odd_f32[pair][5][lane], slm.odd_f32[pair][7][lane]);
-        float4 t0 = ((ev0_l + od0_l) + ev0_r) + od0_r;
-        half4 h0 = convert_half4_rte(e4m3_4(t0 * 0.25f));
-
-        float4 ev1_l = (float4)(res1.s0, res1.s2, res1.s4, res1.s6);
-        float4 ev1_r = (float4)(res1.s1, res1.s3, res1.s5, res1.s7);
-        float4 od1_l = (float4)(slm.odd_f32[pair][0][16 + lane], slm.odd_f32[pair][2][16 + lane],
-                                slm.odd_f32[pair][4][16 + lane], slm.odd_f32[pair][6][16 + lane]);
-        float4 od1_r = (float4)(slm.odd_f32[pair][1][16 + lane], slm.odd_f32[pair][3][16 + lane],
-                                slm.odd_f32[pair][5][16 + lane], slm.odd_f32[pair][7][16 + lane]);
-        float4 t1 = ((ev1_l + od1_l) + ev1_r) + od1_r;
-        half4 h1 = convert_half4_rte(e4m3_4(t1 * 0.25f));
-
-        half a0[4] = { h0.s0, h0.s1, h0.s2, h0.s3 };
-        half a1[4] = { h1.s0, h1.s1, h1.s2, h1.s3 };
-        int hw = W / 2;
-        size_t row_base = (size_t)(wy / 2) * (size_t)hw;
-        #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            int xx = wx0 + 2 * px;
-            if (xx >= 0 && xx < W) {
-                size_t at = (row_base + (size_t)(xx / 2)) * 32u;
-                PoolOut[at + lane]      = a0[px];
-                PoolOut[at + 16 + lane] = a1[px];
+/* HeadW is 32x16 half. Two transformed reads put its pairs directly
+ * in DPAS order. Treat one image row as a 4- or 16-column surface so
+ * a single store clips both the unused channels and shifted edge pixels. */
+inline void project_head_c32(global half *HeadW, global float *HeadOut, float8 res0, float8 res1,
+                             int wy, int wx0, int H, int W, int out_cols) {
+    if (wy < 0 || wy >= H) return;
+    short8 bo0 = as_short8(convert_half8_rte(res0));
+    short8 bo1 = as_short8(convert_half8_rte(res1));
+    uint8 hw0, hw1;
+    intel_sub_group_2d_block_read_transform_16b_16r16x1c(HeadW, 32, 32, 32, (int2)(0, 0), (uint *)&hw0);
+    intel_sub_group_2d_block_read_transform_16b_16r16x1c(HeadW, 32, 32, 32, (int2)(0, 16), (uint *)&hw1);
+    float8 hacc = intel_sub_group_f16_f16_matrix_mad_k16(bo0, as_int8(hw0), (float8)(0.0f));
+    hacc = intel_sub_group_f16_f16_matrix_mad_k16(bo1, as_int8(hw1), hacc);
+    uint8 outv = as_uint8(hacc);
+    global float *row = HeadOut + (size_t)wy * W * out_cols;
+    /* A standalone compact head can have a row stride not divisible by 64. */
+    if (out_cols == 4 && (W & 3) != 0) {
+        int lane = get_sub_group_local_id();
+        if (lane < 4) {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                int x = wx0 + t;
+                if (x >= 0 && x < W) row[x * 4 + lane] = hacc[t];
             }
         }
+        return;
     }
+    intel_sub_group_2d_block_write_32b_8r16x1c(row, out_cols * 4, W, out_cols * 4,
+                                              (int2)(0, wx0), (uint *)&outv);
 }
 
 /* 7c. Block 70 Fused Head C=32 Window Block */
@@ -2068,39 +2087,10 @@ kernel void window_block_c32_head(
     local uint slm_V[2][32][16];
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
-    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, interior, res0, res1);
+    WINDOW_BLOCK_CORE_F32(ImgIn, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, wy, wx0, res0, res1);
 
-    short8 bo0 = as_short8(convert_half8_rte(res0));
-    short8 bo1 = as_short8(convert_half8_rte(res1));
-    const global ushort *hwp = (const global ushort *)HeadW;
-    ushort8 h0 = intel_sub_group_block_read_us8(hwp);
-    ushort8 h1 = intel_sub_group_block_read_us8(hwp + 128u);
-    ushort8 h2 = intel_sub_group_block_read_us8(hwp + 256u);
-    ushort8 h3 = intel_sub_group_block_read_us8(hwp + 384u);
-    int8 hw0 = as_int8((uint8)(
-        (uint)h0.s0 | ((uint)h0.s1 << 16), (uint)h0.s2 | ((uint)h0.s3 << 16),
-        (uint)h0.s4 | ((uint)h0.s5 << 16), (uint)h0.s6 | ((uint)h0.s7 << 16),
-        (uint)h1.s0 | ((uint)h1.s1 << 16), (uint)h1.s2 | ((uint)h1.s3 << 16),
-        (uint)h1.s4 | ((uint)h1.s5 << 16), (uint)h1.s6 | ((uint)h1.s7 << 16)));
-    int8 hw1 = as_int8((uint8)(
-        (uint)h2.s0 | ((uint)h2.s1 << 16), (uint)h2.s2 | ((uint)h2.s3 << 16),
-        (uint)h2.s4 | ((uint)h2.s5 << 16), (uint)h2.s6 | ((uint)h2.s7 << 16),
-        (uint)h3.s0 | ((uint)h3.s1 << 16), (uint)h3.s2 | ((uint)h3.s3 << 16),
-        (uint)h3.s4 | ((uint)h3.s5 << 16), (uint)h3.s6 | ((uint)h3.s7 << 16)));
-    float8 hacc = intel_sub_group_f16_f16_matrix_mad_k16(bo0, hw0, (float8)(0.0f));
-    hacc        = intel_sub_group_f16_f16_matrix_mad_k16(bo1, hw1, hacc);
-
-    if (wy >= 0 && wy < H && lane < out_cols) {
-        float hv[8] = { hacc.s0, hacc.s1, hacc.s2, hacc.s3, hacc.s4, hacc.s5, hacc.s6, hacc.s7 };
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W)
-                HeadOut[((size_t)wy * (size_t)W + (size_t)x) * (size_t)out_cols + (size_t)lane] = hv[t];
-        }
-    }
+    project_head_c32(HeadW, HeadOut, res0, res1, wy, wx0, H, W, out_cols);
 }
 
 /* ============================================================================
@@ -2108,8 +2098,10 @@ kernel void window_block_c32_head(
  *     Eliminates full-frame FP32 intermediate DRAM round-trips completely!
  * ============================================================================ */
 
+/* Keep one 32-channel step in the instruction stream for the fused kernels. */
 #define FFN_C32_8ROW_ACC(x0_s, x1_s, W1_p, W2_p, out0, out1) do { \
     out0 = (float8)(0.0f); out1 = (float8)(0.0f); \
+    _Pragma("unroll 1") \
     for (int hc_ = 0; hc_ < 128; hc_ += 32) { \
         uint16 w1_0_, w1_1_; \
         intel_sub_group_2d_block_read_transform_16b_16r16x2c((W1_p), 256, 32, 256, (int2)(hc_, 0),  (uint *)&w1_0_); \
@@ -2136,110 +2128,32 @@ kernel void mega_stem_window_pool(
     global half *Feat, global half *Adapter, global half *W1, global half *W2, global float *FfnCos,
     global half *W_qkv, global half *W_out, global half *SkipOut,
     global float *Bias, global float *ResCos, global float *QkvScale, global half *PoolOut,
-    int num_windows, int H, int W, int win_cols, int pad_top, int pad_left)
+    int num_windows, int H, int W, int win_cols)
 {
     int win = get_group_id(0);
     if (win >= num_windows) return;
     int sub = get_sub_group_id(), lane = get_sub_group_local_id();
-    local union {
-        struct { uint K[2][4][8][16]; uint V[2][32][16]; } kv;
-        float odd_f32[4][8][32];
-    } slm;
-    int wy = (win / win_cols) * 8 + sub - pad_top;
-    int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
+    local c32_pool_slm slm;
+    int wy = (win / win_cols) * 8 + sub;
+    int wx0 = (win % win_cols) * 8;
 
-    float8 skip0 = 0.0f, skip1 = 0.0f;
-    if (wy >= 0 && wy < H) {
-        short8 fa;
-        if (interior) {
-            fa = as_short8(intel_sub_group_block_read_us8(
-                (const global ushort *)(Feat + ((size_t)wy * (size_t)W + (size_t)wx0) * 16u)));
-        } else {
-            short fv[8];
-            global half *rp = Feat + (size_t)wy * (size_t)W * 16u;
-            for (int t = 0; t < 8; ++t) {
-                int x = wx0 + t;
-                fv[t] = (x >= 0 && x < W) ? as_short(rp[(size_t)x * 16u + lane]) : (short)0;
-            }
-            fa = (short8)(fv[0], fv[1], fv[2], fv[3], fv[4], fv[5], fv[6], fv[7]);
-        }
-        uint16 ad;
-        intel_sub_group_2d_block_read_transform_16b_16r16x2c(Adapter, 64, 16, 64, (int2)(0, 0), (uint *)&ad);
-        float8 st0 = intel_sub_group_f16_f16_matrix_mad_k16(fa, as_int8(ad.lo), (float8)(0.0f));
-        float8 st1 = intel_sub_group_f16_f16_matrix_mad_k16(fa, as_int8(ad.hi), (float8)(0.0f));
-        short8 x0 = as_short8(convert_half8_rte(e4m3_8(st0)));
-        short8 x1 = as_short8(convert_half8_rte(e4m3_8(st1)));
-        float8 fo0, fo1;
-        FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-        skip0 = fma(st0, FfnCos[lane], fo0);
-        skip1 = fma(st1, FfnCos[16 + lane], fo1);
-    }
+    /* The host fuses the stem only for an unshifted grid of full windows. */
+    short8 fa = as_short8(intel_sub_group_block_read_us8(
+        (const global ushort *)(Feat + ((size_t)wy * W + wx0) * 16u)));
+    uint16 ad;
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(Adapter, 64, 16, 64, (int2)(0, 0), (uint *)&ad);
+    float8 st0 = intel_sub_group_f16_f16_matrix_mad_k16(fa, as_int8(ad.lo), (float8)(0.0f));
+    float8 st1 = intel_sub_group_f16_f16_matrix_mad_k16(fa, as_int8(ad.hi), (float8)(0.0f));
+    short8 x0 = as_short8(convert_half8_rte(e4m3_8(st0)));
+    short8 x1 = as_short8(convert_half8_rte(e4m3_8(st1)));
+    float8 fo0, fo1;
+    FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
+    float8 skip0 = fma(st0, FfnCos[lane], fo0);
+    float8 skip1 = fma(st1, FfnCos[16 + lane], fo1);
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
 
-    half8 pub0 = convert_half8_rte(e4m3_8(res0));
-    half8 pub1 = convert_half8_rte(e4m3_8(res1));
-    if (interior) {
-        global half *dp = SkipOut + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-        ushort8 o0 = as_ushort8(pub0), o1 = as_ushort8(pub1);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
-    } else if (wy >= 0 && wy < H) {
-        half o0[8] = { pub0.s0, pub0.s1, pub0.s2, pub0.s3, pub0.s4, pub0.s5, pub0.s6, pub0.s7 };
-        half o1[8] = { pub1.s0, pub1.s1, pub1.s2, pub1.s3, pub1.s4, pub1.s5, pub1.s6, pub1.s7 };
-        global half *rp = SkipOut + (size_t)wy * (size_t)W * 32u;
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) { rp[(size_t)x * 32u + lane] = o0[t]; rp[(size_t)x * 32u + 16 + lane] = o1[t]; }
-        }
-    }
-
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if ((sub & 1) != 0) {
-        int pair = sub >> 1;
-        float f0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float f1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            slm.odd_f32[pair][t][lane]      = f0[t];
-            slm.odd_f32[pair][t][16 + lane] = f1[t];
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if ((sub & 1) == 0 && wy >= 0 && wy < H) {
-        int pair = sub >> 1;
-        float4 ev0_l = (float4)(res0.s0, res0.s2, res0.s4, res0.s6);
-        float4 ev0_r = (float4)(res0.s1, res0.s3, res0.s5, res0.s7);
-        float4 od0_l = (float4)(slm.odd_f32[pair][0][lane], slm.odd_f32[pair][2][lane],
-                                slm.odd_f32[pair][4][lane], slm.odd_f32[pair][6][lane]);
-        float4 od0_r = (float4)(slm.odd_f32[pair][1][lane], slm.odd_f32[pair][3][lane],
-                                slm.odd_f32[pair][5][lane], slm.odd_f32[pair][7][lane]);
-        half4 h0 = convert_half4_rte(e4m3_4((((ev0_l + od0_l) + ev0_r) + od0_r) * 0.25f));
-
-        float4 ev1_l = (float4)(res1.s0, res1.s2, res1.s4, res1.s6);
-        float4 ev1_r = (float4)(res1.s1, res1.s3, res1.s5, res1.s7);
-        float4 od1_l = (float4)(slm.odd_f32[pair][0][16 + lane], slm.odd_f32[pair][2][16 + lane],
-                                slm.odd_f32[pair][4][16 + lane], slm.odd_f32[pair][6][16 + lane]);
-        float4 od1_r = (float4)(slm.odd_f32[pair][1][16 + lane], slm.odd_f32[pair][3][16 + lane],
-                                slm.odd_f32[pair][5][16 + lane], slm.odd_f32[pair][7][16 + lane]);
-        half4 h1 = convert_half4_rte(e4m3_4((((ev1_l + od1_l) + ev1_r) + od1_r) * 0.25f));
-
-        half a0[4] = { h0.s0, h0.s1, h0.s2, h0.s3 };
-        half a1[4] = { h1.s0, h1.s1, h1.s2, h1.s3 };
-        int hw = W / 2;
-        size_t row_base = (size_t)(wy / 2) * (size_t)hw;
-        #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            int xx = wx0 + 2 * px;
-            if (xx >= 0 && xx < W) {
-                size_t at = (row_base + (size_t)(xx / 2)) * 32u;
-                PoolOut[at + lane]      = a0[px];
-                PoolOut[at + 16 + lane] = a1[px];
-            }
-        }
-    }
+    publish_pool_c32(&slm, SkipOut, PoolOut, res0, res1, sub, wy, wx0, H, W, true);
 }
 
 /* Block 70 Mega-Kernel: Fuses ffn_fused_merge + window_block_c32_head (ZERO FP32 DRAM!) */
@@ -2302,35 +2216,7 @@ kernel void mega_merge_window_head(
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
 
-    short8 bo0 = as_short8(convert_half8_rte(res0));
-    short8 bo1 = as_short8(convert_half8_rte(res1));
-    const global ushort *hwp = (const global ushort *)HeadW;
-    ushort8 h0 = intel_sub_group_block_read_us8(hwp);
-    ushort8 h1 = intel_sub_group_block_read_us8(hwp + 128u);
-    ushort8 h2 = intel_sub_group_block_read_us8(hwp + 256u);
-    ushort8 h3 = intel_sub_group_block_read_us8(hwp + 384u);
-    int8 hw0 = as_int8((uint8)(
-        (uint)h0.s0 | ((uint)h0.s1 << 16), (uint)h0.s2 | ((uint)h0.s3 << 16),
-        (uint)h0.s4 | ((uint)h0.s5 << 16), (uint)h0.s6 | ((uint)h0.s7 << 16),
-        (uint)h1.s0 | ((uint)h1.s1 << 16), (uint)h1.s2 | ((uint)h1.s3 << 16),
-        (uint)h1.s4 | ((uint)h1.s5 << 16), (uint)h1.s6 | ((uint)h1.s7 << 16)));
-    int8 hw1 = as_int8((uint8)(
-        (uint)h2.s0 | ((uint)h2.s1 << 16), (uint)h2.s2 | ((uint)h2.s3 << 16),
-        (uint)h2.s4 | ((uint)h2.s5 << 16), (uint)h2.s6 | ((uint)h2.s7 << 16),
-        (uint)h3.s0 | ((uint)h3.s1 << 16), (uint)h3.s2 | ((uint)h3.s3 << 16),
-        (uint)h3.s4 | ((uint)h3.s5 << 16), (uint)h3.s6 | ((uint)h3.s7 << 16)));
-    float8 hacc = intel_sub_group_f16_f16_matrix_mad_k16(bo0, hw0, (float8)(0.0f));
-    hacc        = intel_sub_group_f16_f16_matrix_mad_k16(bo1, hw1, hacc);
-
-    if (wy >= 0 && wy < H && lane < out_cols) {
-        float hv[8] = { hacc.s0, hacc.s1, hacc.s2, hacc.s3, hacc.s4, hacc.s5, hacc.s6, hacc.s7 };
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W)
-                HeadOut[((size_t)wy * (size_t)W + (size_t)x) * (size_t)out_cols + (size_t)lane] = hv[t];
-        }
-    }
+    project_head_c32(HeadW, HeadOut, res0, res1, wy, wx0, H, W, out_cols);
 }
 
 /* Blocks 1, 2, 68, 69 Mega-Kernel: Fuses ffn_fused_c32 + window_block_c32_reg */
@@ -2349,7 +2235,6 @@ kernel void mega_ffn_window_c32(
     local uint slm_V[2][32][16];
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
     float8 skip0 = 0.0f, skip1 = 0.0f;
     if (wy >= 0 && wy < H) {
@@ -2364,70 +2249,17 @@ kernel void mega_ffn_window_c32(
         if (ffn_skip_mode == 2) {
             skip0 = fma(convert_float8(as_half8(x0)), fc0, fo0);
             skip1 = fma(convert_float8(as_half8(x1)), fc1, fo1);
-        } else if (ffn_skip_mode == 1) {
-            float8 fs0, fs1;
-            ushort16 sv;
-            intel_sub_group_2d_block_read_16b_8r16x2c(
-                ((global half *)FfnSkip_raw) + (size_t)wy * (size_t)W * 32u,
-                64, W, 64, (int2)(0, wx0), (ushort *)&sv);
-            fs0 = convert_float8(as_half8(sv.lo)); fs1 = convert_float8(as_half8(sv.hi));
-            skip0 = fma(fs0, fc0, fo0); skip1 = fma(fs1, fc1, fo1);
         } else {
             float8 fs0, fs1;
-            if (interior) {
-                global float *sp = ((global float *)FfnSkip_raw) + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-                uint8 s0, s1;
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(0, 0), (uint *)&s0);
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(16, 0), (uint *)&s1);
-                fs0 = as_float8(s0); fs1 = as_float8(s1);
-            } else {
-                float sv0[8], sv1[8];
-                global float *sp = ((global float *)FfnSkip_raw) + (size_t)wy * (size_t)W * 32u;
-                for (int t = 0; t < 8; ++t) {
-                    int x = wx0 + t;
-                    if (x >= 0 && x < W) { sv0[t] = sp[(size_t)x * 32u + lane]; sv1[t] = sp[(size_t)x * 32u + 16 + lane]; }
-                    else { sv0[t] = 0.0f; sv1[t] = 0.0f; }
-                }
-                fs0 = (float8)(sv0[0], sv0[1], sv0[2], sv0[3], sv0[4], sv0[5], sv0[6], sv0[7]);
-                fs1 = (float8)(sv1[0], sv1[1], sv1[2], sv1[3], sv1[4], sv1[5], sv1[6], sv1[7]);
-            }
-            skip0 = fma(fs0, fc0, fo0); skip1 = fma(fs1, fc1, fo1);
+            read_c32(FfnSkip_raw, ffn_skip_mode == 1, wy, wx0, W, &fs0, &fs1);
+            skip0 = fma(fs0, fc0, fo0);
+            skip1 = fma(fs1, fc1, fo1);
         }
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
 
-    uint epi = (wb_flags >> 8) & 0xFu;
-    bool narrow = (wb_flags & 0x1000u) != 0u;
-    if (epi != 0u) {
-        res0 = apply_epi_8(epi, res0);
-        res1 = apply_epi_8(epi, res1);
-    }
-    if (interior) {
-        size_t base_px = (size_t)wy * (size_t)W + (size_t)wx0;
-        if (narrow) {
-            global half *dp = ((global half *)Target_raw) + base_px * 32u;
-            ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1));
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
-        } else {
-            global float *dp = ((global float *)Target_raw) + base_px * 32u;
-            uint8 o0 = as_uint8(res0), o1 = as_uint8(res1);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(0,  0), (uint *)&o0);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(16, 0), (uint *)&o1);
-        }
-    } else if (wy >= 0 && wy < H) {
-        float o0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float o1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) {
-                size_t idx = ((size_t)wy * (size_t)W + (size_t)x) * 32u;
-                if (narrow) { ((global half *)Target_raw)[idx + lane] = convert_half_rte(o0[t]); ((global half *)Target_raw)[idx + 16 + lane] = convert_half_rte(o1[t]); }
-                else        { ((global float *)Target_raw)[idx + lane] = o0[t]; ((global float *)Target_raw)[idx + 16 + lane] = o1[t]; }
-            }
-        }
-    }
+    write_c32(Target_raw, wb_flags, wy, wx0, H, W, res0, res1);
 }
 
 /* Encoder Stage-0 Transition Mega-Kernel: Fuses FFN + WindowBlock + E4M3 Skip + 2x2 Pool (ZERO raw_a FP32 DRAM!) */
@@ -2441,13 +2273,9 @@ kernel void mega_ffn_window_c32_pool(
     int win = get_group_id(0);
     if (win >= num_windows) return;
     int sub = get_sub_group_id(), lane = get_sub_group_local_id();
-    local union {
-        struct { uint K[2][4][8][16]; uint V[2][32][16]; } kv;
-        float odd_f32[4][8][32];
-    } slm;
+    local c32_pool_slm slm;
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
     float8 skip0 = 0.0f, skip1 = 0.0f;
     if (wy >= 0 && wy < H) {
@@ -2462,101 +2290,17 @@ kernel void mega_ffn_window_c32_pool(
         if (ffn_skip_mode == 2) {
             skip0 = fma(convert_float8(as_half8(x0)), fc0, fo0);
             skip1 = fma(convert_float8(as_half8(x1)), fc1, fo1);
-        } else if (ffn_skip_mode == 1) {
-            float8 fs0, fs1;
-            ushort16 sv;
-            intel_sub_group_2d_block_read_16b_8r16x2c(
-                ((global half *)FfnSkip_raw) + (size_t)wy * (size_t)W * 32u,
-                64, W, 64, (int2)(0, wx0), (ushort *)&sv);
-            fs0 = convert_float8(as_half8(sv.lo)); fs1 = convert_float8(as_half8(sv.hi));
-            skip0 = fma(fs0, fc0, fo0); skip1 = fma(fs1, fc1, fo1);
         } else {
             float8 fs0, fs1;
-            if (interior) {
-                global float *sp = ((global float *)FfnSkip_raw) + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-                uint8 s0, s1;
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(0, 0), (uint *)&s0);
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(16, 0), (uint *)&s1);
-                fs0 = as_float8(s0); fs1 = as_float8(s1);
-            } else {
-                float sv0[8], sv1[8];
-                global float *sp = ((global float *)FfnSkip_raw) + (size_t)wy * (size_t)W * 32u;
-                for (int t = 0; t < 8; ++t) {
-                    int x = wx0 + t;
-                    if (x >= 0 && x < W) { sv0[t] = sp[(size_t)x * 32u + lane]; sv1[t] = sp[(size_t)x * 32u + 16 + lane]; }
-                    else { sv0[t] = 0.0f; sv1[t] = 0.0f; }
-                }
-                fs0 = (float8)(sv0[0], sv0[1], sv0[2], sv0[3], sv0[4], sv0[5], sv0[6], sv0[7]);
-                fs1 = (float8)(sv1[0], sv1[1], sv1[2], sv1[3], sv1[4], sv1[5], sv1[6], sv1[7]);
-            }
-            skip0 = fma(fs0, fc0, fo0); skip1 = fma(fs1, fc1, fo1);
+            read_c32(FfnSkip_raw, ffn_skip_mode == 1, wy, wx0, W, &fs0, &fs1);
+            skip0 = fma(fs0, fc0, fo0);
+            skip1 = fma(fs1, fc1, fo1);
         }
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
 
-    half8 pub0 = convert_half8_rte(e4m3_8(res0));
-    half8 pub1 = convert_half8_rte(e4m3_8(res1));
-    if (interior) {
-        global half *dp = SkipOut + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-        ushort8 o0 = as_ushort8(pub0), o1 = as_ushort8(pub1);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
-    } else if (wy >= 0 && wy < H) {
-        half o0[8] = { pub0.s0, pub0.s1, pub0.s2, pub0.s3, pub0.s4, pub0.s5, pub0.s6, pub0.s7 };
-        half o1[8] = { pub1.s0, pub1.s1, pub1.s2, pub1.s3, pub1.s4, pub1.s5, pub1.s6, pub1.s7 };
-        global half *rp = SkipOut + (size_t)wy * (size_t)W * 32u;
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) { rp[(size_t)x * 32u + lane] = o0[t]; rp[(size_t)x * 32u + 16 + lane] = o1[t]; }
-        }
-    }
-
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if ((sub & 1) != 0) {
-        int pair = sub >> 1;
-        float f0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float f1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            slm.odd_f32[pair][t][lane]      = f0[t];
-            slm.odd_f32[pair][t][16 + lane] = f1[t];
-        }
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if ((sub & 1) == 0 && wy >= 0 && wy < H) {
-        int pair = sub >> 1;
-        float4 ev0_l = (float4)(res0.s0, res0.s2, res0.s4, res0.s6);
-        float4 ev0_r = (float4)(res0.s1, res0.s3, res0.s5, res0.s7);
-        float4 od0_l = (float4)(slm.odd_f32[pair][0][lane], slm.odd_f32[pair][2][lane],
-                                slm.odd_f32[pair][4][lane], slm.odd_f32[pair][6][lane]);
-        float4 od0_r = (float4)(slm.odd_f32[pair][1][lane], slm.odd_f32[pair][3][lane],
-                                slm.odd_f32[pair][5][lane], slm.odd_f32[pair][7][lane]);
-        half4 h0 = convert_half4_rte(e4m3_4((((ev0_l + od0_l) + ev0_r) + od0_r) * 0.25f));
-
-        float4 ev1_l = (float4)(res1.s0, res1.s2, res1.s4, res1.s6);
-        float4 ev1_r = (float4)(res1.s1, res1.s3, res1.s5, res1.s7);
-        float4 od1_l = (float4)(slm.odd_f32[pair][0][16 + lane], slm.odd_f32[pair][2][16 + lane],
-                                slm.odd_f32[pair][4][16 + lane], slm.odd_f32[pair][6][16 + lane]);
-        float4 od1_r = (float4)(slm.odd_f32[pair][1][16 + lane], slm.odd_f32[pair][3][16 + lane],
-                                slm.odd_f32[pair][5][16 + lane], slm.odd_f32[pair][7][16 + lane]);
-        half4 h1 = convert_half4_rte(e4m3_4((((ev1_l + od1_l) + ev1_r) + od1_r) * 0.25f));
-
-        half a0[4] = { h0.s0, h0.s1, h0.s2, h0.s3 };
-        half a1[4] = { h1.s0, h1.s1, h1.s2, h1.s3 };
-        int hw = W / 2;
-        size_t row_base = (size_t)(wy / 2) * (size_t)hw;
-        #pragma unroll
-        for (int px = 0; px < 4; ++px) {
-            int xx = wx0 + 2 * px;
-            if (xx >= 0 && xx < W) {
-                size_t at = (row_base + (size_t)(xx / 2)) * 32u;
-                PoolOut[at + lane]      = a0[px];
-                PoolOut[at + 16 + lane] = a1[px];
-            }
-        }
-    }
+    publish_pool_c32(&slm, SkipOut, PoolOut, res0, res1, sub, wy, wx0, H, W, false);
 }
 
 /* Decoder Stage-3 Upsample+Add + FFN + WindowBlock Mega-Kernel (eliminates raw_a FP32 + cur FP16 DRAM!) */
@@ -2576,56 +2320,20 @@ kernel void mega_upsample_ffn_window_c32(
     local uint slm_V[2][32][16];
     int wy = (win / win_cols) * 8 + sub - pad_top;
     int wx0 = (win % win_cols) * 8 - pad_left;
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W);
 
     float8 skip0 = 0.0f, skip1 = 0.0f;
     if (wy >= 0 && wy < H) {
         float f0 = Factors[lane], f1 = Factors[16 + lane];
         bool sk_half = (up_flags & 0x10000u) != 0u;
-        float8 m0, m1;
-        if (interior && ((wx0 & 1) == 0)) {
-            float8 sk0, sk1;
-            if (sk_half) {
-                ushort16 sk;
-                intel_sub_group_2d_block_read_16b_8r16x2c(
-                    ((global half *)EncSkip_raw) + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u,
-                    64, 8, 64, (int2)(0, 0), (ushort *)&sk);
-                sk0 = convert_float8(as_half8(sk.lo)); sk1 = convert_float8(as_half8(sk.hi));
-            } else {
-                global float *sp = ((global float *)EncSkip_raw) + ((size_t)wy * (size_t)W + (size_t)wx0) * 32u;
-                uint8 s0, s1;
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(0, 0), (uint *)&s0);
-                intel_sub_group_2d_block_read_32b_8r16x1c(sp, 128, 8, 128, (int2)(16, 0), (uint *)&s1);
-                sk0 = as_float8(s0); sk1 = as_float8(s1);
-            }
-            global float *ap = Above + ((size_t)(wy >> 1) * (size_t)above_w + (size_t)(wx0 >> 1)) * 32u;
-            float8 av = as_float8(intel_sub_group_block_read8((const global uint *)ap));
-            float8 sc0 = sk0 * f0, sc1 = sk1 * f1;
-            m0 = (float8)(av.s0, av.s0, av.s2, av.s2, av.s4, av.s4, av.s6, av.s6) + sc0;
-            m1 = (float8)(av.s1, av.s1, av.s3, av.s3, av.s5, av.s5, av.s7, av.s7) + sc1;
-        } else {
-            float s0v[8], s1v[8], a0v[8], a1v[8];
-            global float *arp = Above + (size_t)(wy >> 1) * (size_t)above_w * 32u;
-            for (int t = 0; t < 8; ++t) {
-                int x = wx0 + t;
-                if (x >= 0 && x < W) {
-                    size_t si = ((size_t)wy * (size_t)W + (size_t)x) * 32u;
-                    if (sk_half) {
-                        s0v[t] = (float)((global half *)EncSkip_raw)[si + lane];
-                        s1v[t] = (float)((global half *)EncSkip_raw)[si + 16 + lane];
-                    } else {
-                        s0v[t] = ((global float *)EncSkip_raw)[si + lane];
-                        s1v[t] = ((global float *)EncSkip_raw)[si + 16 + lane];
-                    }
-                    size_t ax = (size_t)(x >> 1) * 32u;
-                    a0v[t] = arp[ax + lane]; a1v[t] = arp[ax + 16 + lane];
-                } else { s0v[t] = 0.0f; s1v[t] = 0.0f; a0v[t] = 0.0f; a1v[t] = 0.0f; }
-            }
-            float8 sc0 = (float8)(s0v[0], s0v[1], s0v[2], s0v[3], s0v[4], s0v[5], s0v[6], s0v[7]) * f0;
-            float8 sc1 = (float8)(s1v[0], s1v[1], s1v[2], s1v[3], s1v[4], s1v[5], s1v[6], s1v[7]) * f1;
-            m0 = (float8)(a0v[0], a0v[1], a0v[2], a0v[3], a0v[4], a0v[5], a0v[6], a0v[7]) + sc0;
-            m1 = (float8)(a1v[0], a1v[1], a1v[2], a1v[3], a1v[4], a1v[5], a1v[6], a1v[7]) + sc1;
-        }
+        float8 sk0, sk1;
+        read_c32(EncSkip_raw, sk_half, wy, wx0, W, &sk0, &sk1);
+        /* The fusion guard ensures each pair maps to one source pixel. */
+        global float *row = Above + (size_t)(wy >> 1) * above_w * 32u;
+        uint4 a, b;
+        intel_sub_group_2d_block_read_32b_4r16x1c(row, 128, W / 2, 128, (int2)(0, wx0 / 2), (uint *)&a);
+        intel_sub_group_2d_block_read_32b_4r16x1c(row, 128, W / 2, 128, (int2)(16, wx0 / 2), (uint *)&b);
+        float8 m0 = as_float4(a).s00112233 + sk0 * f0;
+        float8 m1 = as_float4(b).s00112233 + sk1 * f1;
         short8 x0 = as_short8(convert_half8_rte(e4m3_8(m0)));
         short8 x1 = as_short8(convert_half8_rte(e4m3_8(m1)));
         float8 fo0, fo1;
@@ -2636,34 +2344,7 @@ kernel void mega_upsample_ffn_window_c32(
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
 
-    uint epi = (wb_flags >> 8) & 0xFu;
-    bool narrow = (wb_flags & 0x1000u) != 0u;
-    if (epi != 0u) { res0 = apply_epi_8(epi, res0); res1 = apply_epi_8(epi, res1); }
-    if (interior) {
-        size_t base_px = (size_t)wy * (size_t)W + (size_t)wx0;
-        if (narrow) {
-            global half *dp = ((global half *)Target_raw) + base_px * 32u;
-            ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1));
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&o0);
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&o1);
-        } else {
-            global float *dp = ((global float *)Target_raw) + base_px * 32u;
-            uint8 o0 = as_uint8(res0), o1 = as_uint8(res1);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(0,  0), (uint *)&o0);
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, 128, 8, 128, (int2)(16, 0), (uint *)&o1);
-        }
-    } else if (wy >= 0 && wy < H) {
-        float o0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 };
-        float o1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 };
-        for (int t = 0; t < 8; ++t) {
-            int x = wx0 + t;
-            if (x >= 0 && x < W) {
-                size_t idx = ((size_t)wy * (size_t)W + (size_t)x) * 32u;
-                if (narrow) { ((global half *)Target_raw)[idx + lane] = convert_half_rte(o0[t]); ((global half *)Target_raw)[idx + 16 + lane] = convert_half_rte(o1[t]); }
-                else        { ((global float *)Target_raw)[idx + lane] = o0[t]; ((global float *)Target_raw)[idx + 16 + lane] = o1[t]; }
-            }
-        }
-    }
+    write_c32(Target_raw, wb_flags, wy, wx0, H, W, res0, res1);
 }
 
 /* ============================================================================

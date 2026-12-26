@@ -92,7 +92,7 @@ def has_xe2_opencl():
     return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS"
 
 
-def run_net_c(height, width, seed, opencl: str | None, no_extmem=False):
+def run_net_c(height, width, seed, opencl: str | None, no_extmem=False, *, compact=True, fused=True):
     sys.path.insert(0, str(ROOT / "src" / "ref"))
     import nr_frame  # noqa: E402
     rng = np.random.default_rng(seed)
@@ -103,6 +103,8 @@ def run_net_c(height, width, seed, opencl: str | None, no_extmem=False):
         out_path = pathlib.Path(td) / "head.f32"
         features.tofile(in_path)
         env = dict(os.environ)
+        env["NR_COMPACT_HEAD"] = "1" if compact else "0"
+        env["XMX_CL_NO_MEGA"] = "0" if fused else "1"
         if opencl:
             env["XMX_OPENCL"] = opencl
         else:
@@ -163,6 +165,19 @@ def main():
         check(f"Preset B {w}x{h} bit-exact vs Vulkan",
               vk_arr.shape == cl_arr.shape and max_err == 0.0,
               f"max_err={max_err:.6f} exact={exact:.3f}%")
+
+    # The shifted last window clips four pixels at either side of the field.
+    # Check both widths of the block store and the separate window kernels
+    # used when fusion is unavailable, including every border pixel.
+    ref = vk_ref[(288, 512)].reshape(288, 512, 4)
+    for fused in (True, False):
+        full, log = run_net_c(288, 512, 101, opencl="1", compact=False, fused=fused)
+        full = full.reshape(288, 512, 16)
+        name = "fused" if fused else "unfused"
+        check(f"Preset B {name} C32 head matches compact Vulkan and zero-fills columns 4..15",
+              "OpenCL Xe2 backend active" in log and
+              np.array_equal(full[..., :4].view(np.uint32), ref.view(np.uint32)) and
+              not np.any(full[..., 4:]))
 
     # Fast mode builds a separate pair of programs. Each must supply all kernels
     # selected for its register mode, even when an individual frame uses only some.

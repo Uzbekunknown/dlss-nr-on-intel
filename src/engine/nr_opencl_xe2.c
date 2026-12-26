@@ -1161,20 +1161,23 @@ static void fuse_c32_graph(void)
 			const struct cl_rec_meta *m0 = &cl.rec_meta[i];
 			const struct cl_rec_meta *m1 = &cl.rec_meta[i + 1];
 
+			/* The fused stem reads and writes complete unshifted 8x8 windows. */
 			if (n0->kid == K_FFN_STEM && n1->kid == K_WB_POOL &&
 			    m0->nargs == 7 && m1->nargs == 14 &&
 			    m0->args[5].buf_id == m1->args[0].buf_id &&
 			    m0->args[6].v.i32 == m1->args[9].v.i32 * m1->args[10].v.i32 &&
-			    (m1->args[12].v.i32 & 1) == 0 && (m1->args[13].v.i32 & 1) == 0 &&
+			    m1->args[12].v.i32 == 0 && m1->args[13].v.i32 == 0 &&
+			    (m1->args[9].v.i32 & 7) == 0 && (m1->args[10].v.i32 & 7) == 0 &&
+			    m1->args[11].v.i32 == m1->args[10].v.i32 / 8 &&
+			    m1->args[8].v.i32 == m0->args[6].v.i32 / 64 &&
 			    buf_dead_after(i + 2, m0->args[5].buf_id)) {
-				struct cl_arg fa[18] = {
+				struct cl_arg fa[16] = {
 					m0->args[0], m0->args[1], m0->args[2], m0->args[3], m0->args[4],
 					m1->args[1], m1->args[2], m1->args[3], m1->args[4], m1->args[5],
 					m1->args[6], m1->args[7],
-					m1->args[8], m1->args[9], m1->args[10], m1->args[11], m1->args[12],
-					m1->args[13],
+					m1->args[8], m1->args[9], m1->args[10], m1->args[11],
 				};
-				cl_kernel ck = clone_with_args(K_MEGA_STEM_POOL, 18, fa);
+				cl_kernel ck = clone_with_args(K_MEGA_STEM_POOL, 16, fa);
 				if (ck) {
 					cl.ReleaseKernel(n0->kern);
 					cl.ReleaseKernel(n1->kern);
@@ -1184,7 +1187,7 @@ static void fuse_c32_graph(void)
 					if (cl.profile)
 						snprintf(merged.tag, sizeof merged.tag, "%dx%d stem+pool",
 							 m1->args[9].v.i32, m1->args[10].v.i32);
-					emit_fused_node(&out_n, merged, 18, fa);
+					emit_fused_node(&out_n, merged, 16, fa);
 					i++;
 					fused = 1;
 				}
@@ -1465,6 +1468,9 @@ static void fuse_c32_graph(void)
 			    m0->nargs == 11 && m1->nargs == 19 &&
 			    m0->args[8].v.u32 == 8u && m0->args[10].v.i32 == 1 &&
 			    (m0->args[9].v.u32 & 0x1F00u) == 0u &&
+			    /* Four source pixels cover the window only for even x origins and widths. */
+			    (m1->args[16].v.i32 & 1) == 0 && (m0->args[6].v.u32 & 1u) == 0u &&
+			    m0->args[7].v.u32 >= m0->args[6].v.u32 / 2u &&
 			    m1->args[17].v.i32 == 0 &&
 			    m0->args[4].buf_id == m1->args[0].buf_id &&
 			    m0->args[3].buf_id == m1->args[3].buf_id &&
