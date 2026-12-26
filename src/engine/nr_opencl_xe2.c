@@ -1275,8 +1275,10 @@ static void fuse_c32_graph(void)
 						merged.kid = mkid;
 						merged.kern = ck;
 						merged.dim = 1;
-						size_t lws0 = (C == 64) ? 256u : 512u;
-						size_t groups = ((size_t)M + 63u) / 64u;
+						/* Match STRIPS in DEFINE_FFN_MIX_REG. C128 shares weights across two strips. */
+						size_t rows = (C == 64) ? 8u : 16u;
+						size_t lws0 = (size_t)G * 16u;
+						size_t groups = ((size_t)M + rows - 1u) / rows;
 						merged.gws[0] = groups * lws0;
 						merged.gws[1] = 1; merged.gws[2] = 1;
 						merged.lws[0] = lws0;
@@ -1635,17 +1637,18 @@ static int rec_e4m3_gemm(int a, int b, int c, int skip, int cos_buf,
 	if (sk > 1u && (N % 4u) == 0u) {
 		int partials = ensure_splitk((uint64_t)sk * (uint64_t)M * (uint64_t)N * 4ull);
 		if (partials < 0) return -1;
-		sg_n = 1u;
+		/* Neighboring columns reuse A on long reductions. Keep the same K splits. */
+		sg_n = (K >= 4096u && N >= 64u) ? 2u : 1u;
 		unsigned tm = (M + 31u) / 32u;
 		sg_m = (tm >= 2u && tm <= 4u) ? tm : ((M >= 64u) ? 2u : 1u);
-		unsigned gn = (N + 31u) / 32u;
+		unsigned gn = (N + 32u * sg_n - 1u) / (32u * sg_n);
 		unsigned gm = (M + 32u * sg_m - 1u) / (32u * sg_m);
 		struct cl_arg args1[] = {
 			A_BUF(a), A_BUF(b), A_BUF(partials), A_BUF(skip), A_BUF(cos_buf),
 			A_I32((int32_t)M), A_I32((int32_t)N), A_I32((int32_t)K), A_U32(flags),
 			A_I32((int32_t)sg_n), A_I32((int32_t)sk),
 		};
-		if (rec_dispatch(K_GEMM_E4M3, 3, gn * 16u, gm * sg_m, sk, 16u, sg_m, 1, 11, args1) != 0)
+		if (rec_dispatch(K_GEMM_E4M3, 3, gn * 16u * sg_n, gm * sg_m, sk, 16u * sg_n, sg_m, 1, 11, args1) != 0)
 			return -1;
 		unsigned total4 = (M * N) / 4u;
 		unsigned lws_r = 256u;
@@ -1658,10 +1661,10 @@ static int rec_e4m3_gemm(int a, int b, int c, int skip, int cos_buf,
 	}
 
 	unsigned tiles64 = ((M + 63u) / 64u) * ((N + 31u) / 32u);
-	/* For K>=4096 bottleneck shapes with 257..384 64x32 tiles (e.g. 640x1024x4096 at 1080p@1.0),
-	 * 64x32's 128-float accumulators under-occupy the GPU (~1.25 waves); 32x32 gives 2.5 waves
-	 * at 2.4x faster kernel time with exact bitwise parity. */
-	if (M >= 64u && tiles64 >= 128u && !(K >= 4096u && tiles64 > 256u && tiles64 <= 384u)) {
+	/* At 128 or 257..384 tiles, long reductions benefit from the extra
+	 * concurrent subgroups of 32x32 (256 and 640 rows at N=1024). */
+	int prefer32 = K >= 4096u && (tiles64 == 128u || (tiles64 > 256u && tiles64 <= 384u));
+	if (M >= 64u && tiles64 >= 128u && !prefer32) {
 		unsigned tn = (N + 31u) / 32u;
 		unsigned tm = (M + 63u) / 64u;
 		sg_n = (tn >= 4u) ? 4u : ((tn >= 2u) ? 2u : 1u);

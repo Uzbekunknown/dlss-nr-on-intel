@@ -6,7 +6,8 @@ Exercises the opt-in Intel Xe2 OpenCL 3.0 backend (`nr_opencl_xe2.{h,c}` +
   - skips cleanly (exit 77) when the OpenCL runtime or required Intel extensions are absent;
   - checks kernel creation and a complete inference in both exact and fast modes;
   - verifies exact bit-for-bit head parity (`max_err == 0.0`) between default Vulkan
-    and `XMX_OPENCL=1` on Preset B (`320x320` and `512x288`) via `work/test_net_c`;
+    and `XMX_OPENCL=1` on Preset B via `work/test_net_c`, including the 1080p
+    fields at render scales 0.4 and 0.55;
   - on Linux, verifies end-to-end zero-copy Vulkan DMA-BUF <-> OpenCL execution inside live
     `work/nr_daemon` + `work/libnr_layer.so` under `NR_LAYER_GPU_ASYNC=1` +
     `XMX_OPENCL=1` + `XMX_QUEUE_FAMILY=compute` with Khronos Validation + Sync
@@ -153,7 +154,9 @@ def main():
 
     print("test_opencl_xe2: OpenCL Xe2 backend bit-exactness & live daemon checks")
     vk_ref = {}
-    for h, w in ((320, 320), (288, 512)):
+    # 768x448 exercises the 96-row split-K dispatch. 1088x640 reaches
+    # 256 rows, where the long projection switches to 32x32 tiles.
+    for h, w in ((320, 320), (288, 512), (448, 768), (640, 1088)):
         vk_arr, _ = run_net_c(h, w, 101, opencl=None)
         vk_ref[(h, w)] = vk_arr
         cl_arr, cl_err = run_net_c(h, w, 101, opencl="1")
