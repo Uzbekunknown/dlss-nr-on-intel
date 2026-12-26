@@ -24,6 +24,15 @@
  *    zero stack, completely immune to IGC's fpext(fptrunc(x)) folding (0/65536 diffs)!
  * ============================================================================ */
 
+#ifdef NO_E4M3
+inline float half_round(float x) {
+    return convert_float(convert_half_rte(x));
+}
+
+inline half8 half_barrier8(float8 x) {
+    return convert_half8_rte(x);
+}
+#else
 inline float half_round(float x) {
     return convert_float(sub_group_shuffle(convert_half_rte(x), get_sub_group_local_id()));
 }
@@ -41,6 +50,7 @@ inline half8 half_barrier8(float8 x) {
         sub_group_shuffle(h.s6, lane),
         sub_group_shuffle(h.s7, lane));
 }
+#endif
 
 inline half shuf_xor_h(half x, uint mask) {
     return as_half(sub_group_shuffle_xor(as_ushort(x), mask));
@@ -233,6 +243,49 @@ inline half8 cosine_rcp_8_h(half8 h0v, half8 h1v) {
         sub_group_broadcast(rl, 12), sub_group_broadcast(rl, 14));
 }
 
+#ifdef NO_E4M3
+inline float fast_reduce_sum8_f(float8 v) {
+    uint lane = get_sub_group_local_id();
+    bool b4 = (lane & 4u) != 0u;
+    float t0 = (b4 ? v.s4 : v.s0) + sub_group_shuffle_xor(b4 ? v.s0 : v.s4, 4u);
+    float t1 = (b4 ? v.s5 : v.s1) + sub_group_shuffle_xor(b4 ? v.s1 : v.s5, 4u);
+    float t2 = (b4 ? v.s6 : v.s2) + sub_group_shuffle_xor(b4 ? v.s2 : v.s6, 4u);
+    float t3 = (b4 ? v.s7 : v.s3) + sub_group_shuffle_xor(b4 ? v.s3 : v.s7, 4u);
+    bool b2 = (lane & 2u) != 0u;
+    float o0 = (b2 ? t2 : t0) + sub_group_shuffle_xor(b2 ? t0 : t2, 2u);
+    float o1 = (b2 ? t3 : t1) + sub_group_shuffle_xor(b2 ? t1 : t3, 2u);
+    bool b1 = (lane & 1u) != 0u;
+    float s = (b1 ? o1 : o0) + sub_group_shuffle_xor(b1 ? o0 : o1, 1u);
+    return s + sub_group_shuffle_xor(s, 8u);
+}
+
+inline float8 fast_norm_rcp_f8(float8 v0, float8 v1, float scale) {
+    float s = fast_reduce_sum8_f(fma(v0, v0, v1 * v1));
+    float rl = native_rsqrt(max(s, COSINE_NORM_FLOOR)) * scale;
+    return (float8)(
+        sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
+        sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
+        sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
+        sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+}
+
+inline half8 window_weight_h8_bias(float8 logit, half8 bias_h) {
+    half8 affine = clamp(fma(convert_half8_rte(logit), (half8)(0.044921875h), bias_h),
+                         (half8)(1.03125h), (half8)(1.5693359375h));
+    ushort8 bits = as_ushort8(affine);
+    return as_half8((bits << (ushort)5) + (ushort)0x8000);
+}
+
+inline half8 inv_half_reduce_sum8(float8 v) {
+    float s = fast_reduce_sum8_f(v);
+    half rl = convert_half_rte(native_recip(s));
+    return (half8)(
+        sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
+        sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
+        sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
+        sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+}
+#else
 inline half8 inv_half_reduce_sum8(float8 v) {
     uint lane = get_sub_group_local_id();
     bool b4 = (lane & 4u) != 0u;
@@ -261,6 +314,7 @@ inline half8 inv_half_reduce_sum8(float8 v) {
         sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
 }
+#endif
 
 inline half vit_partial_h(half a0, half a1) {
     float f0 = convert_float(a0);
@@ -997,6 +1051,12 @@ inline void qkv_epilogue_strip(
 
     half8 out0, out1;
     if (part < 2) {
+#ifdef NO_E4M3
+        float sc = (part == 0) ? (Scale[head] * (is_vit ? VIT_ROOT : 1.0f)) : 1.0f;
+        float8 rv = fast_norm_rcp_f8(acc0, acc1, sc);
+        out0 = convert_half8_rte(acc0 * rv);
+        out1 = convert_half8_rte(acc1 * rv);
+#else
         half sc = (part == 0) ? convert_half_rte(Scale[head]) : (half)1.0h;
         half8 h0v = half_barrier8(acc0);
         half8 h1v = half_barrier8(acc1);
@@ -1009,6 +1069,7 @@ inline void qkv_epilogue_strip(
         }
         out0 = publish_half8(q0);
         out1 = publish_half8(q1);
+#endif
     } else {
         out0 = convert_half8_rte(e4m3_8(acc0));
         out1 = convert_half8_rte(e4m3_8(acc1));
@@ -1702,30 +1763,25 @@ kernel void ffn_fused_branched(
 
 #endif
 
-#ifndef NR_GRF_256
-/* A subgroup supplies eight rows of 16 channels. DPAS reads keys as pairs of
- * adjacent channels. Exchange two rows per shuffle, then let each even lane
- * interleave its eight keys with the odd lane's keys in one vector store. */
-inline void store_keys(local uint keys[4][8][16], half8 key, int sub, int lane) {
-    uint4 packed = as_uint4(key), neighbor;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        neighbor[i] = sub_group_shuffle_xor(packed[i], 1u);
-    if ((lane & 1) == 0) {
-        half16 pair = (half16)(key, as_half8(neighbor));
-        vstore8(as_uint8(pair.s08192a3b4c5d6e7f), sub & 1, &keys[sub >> 1][lane >> 1][0]);
-    }
-}
-
-/* Values pair consecutive rows of the same channel. Each packed dword
- * advances by one subgroup width, exactly the layout of a block write. */
-inline void store_values(local uint values[32][16], half8 value, int sub) {
-    intel_sub_group_block_write4(&values[sub * 4][0], as_uint4(value));
-}
-
 /* Exchange one strip of eight rows between the 32-channel branches in
- * C64. C128 reuses the larger weight tiles for two strips per subgroup.
- * The 2D loads and stores keep the original M bound for the last strip. */
+ * C64 (auto GRF). C128 (256-GRF) reuses the larger weight tiles for two strips
+ * per subgroup without spilling. Keep the original M bound for the last strip. */
+#ifdef NO_E4M3
+#define FFN_GATE_ACT(h) gate_half8(h)
+#define FFN_MIX_INIT_ACC(acc0, acc1, xv_r0, xv_r1, c0, c1) \
+    float8 acc0 = convert_float8(as_half8(xv_r0)) * (c0); \
+    float8 acc1 = convert_float8(as_half8(xv_r1)) * (c1)
+#define FFN_MIX_FIN_ACC(acc0, acc1, xv_r0, xv_r1, c0, c1) ((void)0)
+#else
+#define FFN_GATE_ACT(h) gate_publish8(h)
+#define FFN_MIX_INIT_ACC(acc0, acc1, xv_r0, xv_r1, c0, c1) \
+    float8 acc0 = 0.0f, acc1 = 0.0f
+#define FFN_MIX_FIN_ACC(acc0, acc1, xv_r0, xv_r1, c0, c1) do { \
+    (acc0) = fma(convert_float8(as_half8(xv_r0)), (c0), (acc0)); \
+    (acc1) = fma(convert_float8(as_half8(xv_r1)), (c1), (acc1)); \
+} while (0)
+#endif
+
 #define DEFINE_FFN_MIX_REG(NAME, C_DIM, G_GROUPS, STRIPS) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void NAME( \
@@ -1771,7 +1827,7 @@ kernel void NAME( \
             intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, 64, 128, 64, (int2)(0, hc + part * 16), (uint *)&w2); \
             _Pragma("unroll") \
             for (int r = 0; r < (STRIPS); ++r) { \
-                short8 a = as_short8(gate_publish8(part == 0 ? h0[r] : h1[r])); \
+                short8 a = as_short8(FFN_GATE_ACT(part == 0 ? h0[r] : h1[r])); \
                 out0[r] = intel_sub_group_f16_f16_matrix_mad_k16(a, as_int8(w2.lo), out0[r]); \
                 out1[r] = intel_sub_group_f16_f16_matrix_mad_k16(a, as_int8(w2.hi), out1[r]); \
             } \
@@ -1786,10 +1842,11 @@ kernel void NAME( \
     } \
     barrier(CLK_LOCAL_MEM_FENCE); \
     int col_base = g * 32; \
+    float c0 = Cos[col_base + lane], c1 = Cos[col_base + 16 + lane]; \
     _Pragma("unroll") \
     for (int r = 0; r < (STRIPS); ++r) { \
         int row0 = base + r * 8; \
-        float8 acc0 = 0.0f, acc1 = 0.0f; \
+        FFN_MIX_INIT_ACC(acc0, acc1, sk0[r], sk1[r], c0, c1); \
         _Pragma("unroll") \
         for (int k16 = 0; k16 < (C_DIM) / 16; ++k16) { \
             short8 a_k = as_short8(intel_sub_group_block_read_us8(&slm_ffn[r][k16][0][0])); \
@@ -1798,9 +1855,7 @@ kernel void NAME( \
             acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(wm.lo), acc0); \
             acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(wm.hi), acc1); \
         } \
-        float c0 = Cos[col_base + lane], c1 = Cos[col_base + 16 + lane]; \
-        acc0 = fma(convert_float8(as_half8(sk0[r])), c0, acc0); \
-        acc1 = fma(convert_float8(as_half8(sk1[r])), c1, acc1); \
+        FFN_MIX_FIN_ACC(acc0, acc1, sk0[r], sk1[r], c0, c1); \
         uint epi = (flags >> 8) & 0xFu; \
         if (epi != 0u) { acc0 = apply_epi_8(epi, acc0); acc1 = apply_epi_8(epi, acc1); } \
         if ((flags & 0x1000u) != 0u) { \
@@ -1815,48 +1870,131 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_FFN_MIX_REG(ffn_mix_c64,  64,  2, 1)
+#ifdef NR_GRF_256
 DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4, 2)
+#endif
+
+#ifndef NR_GRF_256
+/* A subgroup supplies eight rows of 16 channels. DPAS reads keys as pairs of
+ * adjacent channels. Exchange two rows per shuffle, then let each even lane
+ * interleave its eight keys with the odd lane's keys in one vector store. */
+inline void store_keys(local uint keys[4][8][16], half8 key, int sub, int lane) {
+    uint4 packed = as_uint4(key), neighbor;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        neighbor[i] = sub_group_shuffle_xor(packed[i], 1u);
+    if ((lane & 1) == 0) {
+        half16 pair = (half16)(key, as_half8(neighbor));
+        vstore8(as_uint8(pair.s08192a3b4c5d6e7f), sub & 1, &keys[sub >> 1][lane >> 1][0]);
+    }
+}
+
+/* Values pair consecutive rows of the same channel. Each packed dword
+ * advances by one subgroup width, exactly the layout of a block write. */
+inline void store_values(local uint values[32][16], half8 value, int sub) {
+    intel_sub_group_block_write4(&values[sub * 4][0], as_uint4(value));
+}
+
+DEFINE_FFN_MIX_REG(ffn_mix_c64,  64,  2, 1)
 
 /* ============================================================================
  * 7. Specialized C=32 Fused Window Block Kernels (128-GRF, 8 KB SLM, 1 barrier!)
  *    Shared inline core -> zero code duplication, ZERO cross-mode dead branches!
  * ============================================================================ */
 
+#ifdef NO_E4M3
+#define WINDOW_NORM_K(k0, k1, kv0v, kv1v) do { \
+    float8 rv_ = fast_norm_rcp_f8(k0, k1, 1.0f); \
+    kv0v = convert_half8_rte((k0) * rv_); \
+    kv1v = convert_half8_rte((k1) * rv_); \
+} while (0)
+#define WINDOW_NORM_Q(q0, q1, qscale_f, qa0, qa1) do { \
+    float8 rv_ = fast_norm_rcp_f8(q0, q1, qscale_f); \
+    qa0 = as_short8(convert_half8_rte((q0) * rv_)); \
+    qa1 = as_short8(convert_half8_rte((q1) * rv_)); \
+} while (0)
+#define WINDOW_BIAS_PTR(Bias, head, BiasH) \
+    global half *BiasH = ((global half *)(Bias)) + (size_t)(head) * 4096u
+#define WINDOW_SCORE_AND_INV(slmK0, slmK1, qa0, qa1, BiasPtr, sub, w_att, inv_h) \
+    _Pragma("unroll") \
+    for (int kt = 0; kt < 4; kt += 2) { \
+        ushort16 bh_; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global half *)(BiasPtr), 128, 64, 128, (int2)(kt * 16, (sub) * 8), (ushort *)&bh_); \
+        uint8 kt0_ = intel_sub_group_block_read8(&(slmK0)[kt][0][0]); \
+        uint8 kt1_ = intel_sub_group_block_read8(&(slmK1)[kt][0][0]); \
+        float8 lg_ = intel_sub_group_f16_f16_matrix_mad_k16(qa0, as_int8(kt0_), (float8)(0.0f)); \
+        lg_        = intel_sub_group_f16_f16_matrix_mad_k16(qa1, as_int8(kt1_), lg_); \
+        (w_att)[kt] = window_weight_h8_bias(lg_, as_half8(bh_.lo)); \
+        kt0_ = intel_sub_group_block_read8(&(slmK0)[kt + 1][0][0]); \
+        kt1_ = intel_sub_group_block_read8(&(slmK1)[kt + 1][0][0]); \
+        lg_  = intel_sub_group_f16_f16_matrix_mad_k16(qa0, as_int8(kt0_), (float8)(0.0f)); \
+        lg_  = intel_sub_group_f16_f16_matrix_mad_k16(qa1, as_int8(kt1_), lg_); \
+        (w_att)[kt + 1] = window_weight_h8_bias(lg_, as_half8(bh_.hi)); \
+    } \
+    half8 inv_h = inv_half_reduce_sum8(convert_float8(((w_att)[0] + (w_att)[1]) + ((w_att)[2] + (w_att)[3])))
+#define WINDOW_PROB_A(w, inv_h) as_short8((w) * (inv_h))
+#else
+#define WINDOW_NORM_K(k0, k1, kv0v, kv1v) do { \
+    half8 h0v_ = half_barrier8(k0), h1v_ = half_barrier8(k1); \
+    half8 rv_ = cosine_rcp_8_h(h0v_, h1v_); \
+    kv0v = publish_half8(h0v_ * rv_); \
+    kv1v = publish_half8(h1v_ * rv_); \
+} while (0)
+#define WINDOW_NORM_Q(q0, q1, qscale_f, qa0, qa1) do { \
+    half qscale_ = convert_half_rte(qscale_f); \
+    half8 h0v_ = half_barrier8(q0), h1v_ = half_barrier8(q1); \
+    half8 rv_ = cosine_rcp_8_h(h0v_, h1v_); \
+    qa0 = as_short8(publish_half8((h0v_ * rv_) * qscale_)); \
+    qa1 = as_short8(publish_half8((h1v_ * rv_) * qscale_)); \
+} while (0)
+#define WINDOW_BIAS_PTR(Bias, head, BiasH) \
+    global float *BiasH = (Bias) + (size_t)(head) * 4096u
+#define WINDOW_SCORE_AND_INV(slmK0, slmK1, qa0, qa1, BiasPtr, sub, w_att, inv_h) \
+    float8 row_sum_ = 0.0f; \
+    _Pragma("unroll") \
+    for (int kt = 0; kt < 4; ++kt) { \
+        uint8 kt0_ = intel_sub_group_block_read8(&(slmK0)[kt][0][0]); \
+        uint8 kt1_ = intel_sub_group_block_read8(&(slmK1)[kt][0][0]); \
+        float8 lg_ = intel_sub_group_f16_f16_matrix_mad_k16(qa0, as_int8(kt0_), (float8)(0.0f)); \
+        lg_        = intel_sub_group_f16_f16_matrix_mad_k16(qa1, as_int8(kt1_), lg_); \
+        uint8 bias_u_; \
+        intel_sub_group_2d_block_read_32b_8r16x1c(BiasPtr, 256, 64, 256, (int2)(kt * 16, (sub) * 8), (uint *)&bias_u_); \
+        lg_ += as_float8(bias_u_); \
+        (w_att)[kt] = window_weight_h8(lg_); \
+        row_sum_ += convert_float8((w_att)[kt]); \
+    } \
+    half8 inv_h = inv_half_reduce_sum8(row_sum_)
+#define WINDOW_PROB_A(w, inv_h) as_short8(publish_half8((w) * (inv_h)))
+#endif
+
+#ifdef NO_E4M3
+#define WB_C32_OUT_PROJ(skip0, skip1, att0, att1, W_out, ResCos, res0, res1) \
+    float8 res0 = (skip0) * (ResCos)[lane]; \
+    float8 res1 = (skip1) * (ResCos)[16 + lane]; \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 0),  (uint *)&w01); \
+    res0 = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.lo), res0); \
+    res1 = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.hi), res1); \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 16), (uint *)&w01); \
+    res0 = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.lo), res0); \
+    res1 = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.hi), res1)
+#else
+#define WB_C32_OUT_PROJ(skip0, skip1, att0, att1, W_out, ResCos, res0, res1) \
+    float8 proj0_ = 0.0f, proj1_ = 0.0f; \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 0),  (uint *)&w01); \
+    proj0_ = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.lo), proj0_); \
+    proj1_ = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.hi), proj1_); \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 16), (uint *)&w01); \
+    proj0_ = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.lo), proj0_); \
+    proj1_ = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.hi), proj1_); \
+    float c0_ = (ResCos)[lane], c1_ = (ResCos)[16 + lane]; \
+    float8 res0 = fma((skip0), c0_, proj0_); \
+    float8 res1 = fma((skip1), c1_, proj1_)
+#endif
+
 #define WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1) \
     short8 r0 = as_short8(convert_half8_rte(e4m3_8(skip0))); \
     short8 r1 = as_short8(convert_half8_rte(e4m3_8(skip1))); \
     uint16 w01; \
-    float8 q0 = 0.0f, q1 = 0.0f; \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(0,  0),  (uint *)&w01); \
-    q0 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.lo), q0); \
-    q1 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.hi), q1); \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(0,  16), (uint *)&w01); \
-    q0 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.lo), q0); \
-    q1 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.hi), q1); \
-    half qscale = convert_half_rte(QkvScale[0]); \
-    short8 q_a0, q_a1; \
-    { \
-        half8 h0v = half_barrier8(q0), h1v = half_barrier8(q1); \
-        half8 rv = cosine_rcp_8_h(h0v, h1v); \
-        q_a0 = as_short8(publish_half8((h0v * rv) * qscale)); \
-        q_a1 = as_short8(publish_half8((h1v * rv) * qscale)); \
-    } \
-    float8 k0 = 0.0f, k1 = 0.0f; \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(32, 0),  (uint *)&w01); \
-    k0 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.lo), k0); \
-    k1 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.hi), k1); \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(32, 16), (uint *)&w01); \
-    k0 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.lo), k0); \
-    k1 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.hi), k1); \
-    { \
-        half8 h0v = half_barrier8(k0), h1v = half_barrier8(k1); \
-        half8 rv = cosine_rcp_8_h(h0v, h1v); \
-        half8 kv0v = publish_half8(h0v * rv); \
-        half8 kv1v = publish_half8(h1v * rv); \
-        store_keys(slm_K[0], kv0v, sub, lane); \
-        store_keys(slm_K[1], kv1v, sub, lane); \
-    } \
     float8 v0 = 0.0f, v1 = 0.0f; \
     intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(64, 0),  (uint *)&w01); \
     v0 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.lo), v0); \
@@ -1868,24 +2006,35 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4, 2)
     half8 hv1 = convert_half8_rte(e4m3_8(v1)); \
     store_values(slm_V[0], hv0, sub); \
     store_values(slm_V[1], hv1, sub); \
+    float8 k0 = 0.0f, k1 = 0.0f; \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(32, 0),  (uint *)&w01); \
+    k0 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.lo), k0); \
+    k1 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.hi), k1); \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(32, 16), (uint *)&w01); \
+    k0 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.lo), k0); \
+    k1 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.hi), k1); \
+    { \
+        half8 kv0v, kv1v; \
+        WINDOW_NORM_K(k0, k1, kv0v, kv1v); \
+        store_keys(slm_K[0], kv0v, sub, lane); \
+        store_keys(slm_K[1], kv1v, sub, lane); \
+    } \
+    float8 q0 = 0.0f, q1 = 0.0f; \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(0,  0),  (uint *)&w01); \
+    q0 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.lo), q0); \
+    q1 = intel_sub_group_f16_f16_matrix_mad_k16(r0, as_int8(w01.hi), q1); \
+    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_qkv, 192, 32, 192, (int2)(0,  16), (uint *)&w01); \
+    q0 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.lo), q0); \
+    q1 = intel_sub_group_f16_f16_matrix_mad_k16(r1, as_int8(w01.hi), q1); \
+    short8 q_a0, q_a1; \
+    WINDOW_NORM_Q(q0, q1, QkvScale[0], q_a0, q_a1); \
     barrier(CLK_LOCAL_MEM_FENCE); \
     half8 w_att[4]; \
-    float8 row_sum = 0.0f; \
-    for (int kt = 0; kt < 4; ++kt) { \
-        uint8 kt0 = intel_sub_group_block_read8(&slm_K[0][kt][0][0]); \
-        uint8 kt1 = intel_sub_group_block_read8(&slm_K[1][kt][0][0]); \
-        float8 logit = intel_sub_group_f16_f16_matrix_mad_k16(q_a0, as_int8(kt0), (float8)(0.0f)); \
-        logit        = intel_sub_group_f16_f16_matrix_mad_k16(q_a1, as_int8(kt1), logit); \
-        uint8 bias_u; \
-        intel_sub_group_2d_block_read_32b_8r16x1c(Bias, 256, 64, 256, (int2)(kt * 16, sub * 8), (uint *)&bias_u); \
-        logit += as_float8(bias_u); \
-        w_att[kt] = window_weight_h8(logit); \
-        row_sum += convert_float8(w_att[kt]); \
-    } \
-    half8 inv_h = inv_half_reduce_sum8(row_sum); \
+    WINDOW_SCORE_AND_INV(slm_K[0], slm_K[1], q_a0, q_a1, Bias, sub, w_att, inv_h); \
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
+    _Pragma("unroll") \
     for (int kt = 0; kt < 4; ++kt) { \
-        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h)); \
+        short8 p_a = WINDOW_PROB_A(w_att[kt], inv_h); \
         int tb = kt * 8; \
         uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][tb][0]); \
         uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][tb][0]); \
@@ -1894,16 +2043,7 @@ DEFINE_FFN_MIX_REG(ffn_mix_c128, 128, 4, 2)
     } \
     short8 att0 = as_short8(convert_half8_rte(e4m3_8(ctx0))); \
     short8 att1 = as_short8(convert_half8_rte(e4m3_8(ctx1))); \
-    float8 proj0 = 0.0f, proj1 = 0.0f; \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 0),  (uint *)&w01); \
-    proj0 = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.lo), proj0); \
-    proj1 = intel_sub_group_f16_f16_matrix_mad_k16(att0, as_int8(w01.hi), proj1); \
-    intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_out, 64, 32, 64, (int2)(0, 16), (uint *)&w01); \
-    proj0 = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.lo), proj0); \
-    proj1 = intel_sub_group_f16_f16_matrix_mad_k16(att1, as_int8(w01.hi), proj1); \
-    float c0 = ResCos[lane], c1 = ResCos[16 + lane]; \
-    float8 res0 = fma(skip0, c0, proj0); \
-    float8 res1 = fma(skip1, c1, proj1);
+    WB_C32_OUT_PROJ(skip0, skip1, att0, att1, W_out, ResCos, res0, res1);
 
 /* A surface spans just one image row. The second coordinate selects
  * the pixel, so shifted windows read zeros and their writes stop at W. */
@@ -2102,29 +2242,53 @@ kernel void window_block_c32_head(
  *     Eliminates full-frame FP32 intermediate DRAM round-trips completely!
  * ============================================================================ */
 
-/* Keep one 32-channel step in the instruction stream for the fused kernels. */
-#define FFN_C32_8ROW_ACC(x0_s, x1_s, W1_p, W2_p, out0, out1) do { \
-    out0 = (float8)(0.0f); out1 = (float8)(0.0f); \
+/* Lean-GRF FFN + residual for C=32 mega kernels.
+ * In NO_E4M3 fast mode, initialize the accumulator with skip * FfnCos and iterate
+ * hc += 16 (1 uint16 live instead of 4), freeing 48 GRFs and cutting 128-GRF stalls.
+ * Exact mode preserves the original 0-initialized accumulation + trailing fma. */
+#ifdef NO_E4M3
+#define FFN_C32_8ROW_RES(x0_s, x1_s, res_in0, res_in1, FfnCos_p, W1_p, W2_p, out0, out1) do { \
+    out0 = (res_in0) * (FfnCos_p)[lane]; \
+    out1 = (res_in1) * (FfnCos_p)[16 + lane]; \
+    _Pragma("unroll") \
+    for (int hc_ = 0; hc_ < 128; hc_ += 16) { \
+        uint8 w1_0_, w1_1_; \
+        intel_sub_group_2d_block_read_transform_16b_16r16x1c((W1_p), 256, 32, 256, (int2)(hc_, 0),  (uint *)&w1_0_); \
+        intel_sub_group_2d_block_read_transform_16b_16r16x1c((W1_p), 256, 32, 256, (int2)(hc_, 16), (uint *)&w1_1_); \
+        float8 h0_ = intel_sub_group_f16_f16_matrix_mad_k16((x0_s), as_int8(w1_0_), (float8)(0.0f)); \
+        h0_        = intel_sub_group_f16_f16_matrix_mad_k16((x1_s), as_int8(w1_1_), h0_); \
+        uint16 w2_; \
+        intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_), (uint *)&w2_); \
+        short8 a0_ = as_short8(FFN_GATE_ACT(h0_)); \
+        out0 = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_.lo), out0); \
+        out1 = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_.hi), out1); \
+    } \
+} while (0)
+#else
+#define FFN_C32_8ROW_RES(x0_s, x1_s, res_in0, res_in1, FfnCos_p, W1_p, W2_p, out0, out1) do { \
+    float8 fo0_ = (float8)(0.0f), fo1_ = (float8)(0.0f); \
     _Pragma("unroll 1") \
     for (int hc_ = 0; hc_ < 128; hc_ += 32) { \
-        uint16 w1_0_, w1_1_; \
+        uint16 w1_0_, w1_1_, w2_0_, w2_1_; \
         intel_sub_group_2d_block_read_transform_16b_16r16x2c((W1_p), 256, 32, 256, (int2)(hc_, 0),  (uint *)&w1_0_); \
         intel_sub_group_2d_block_read_transform_16b_16r16x2c((W1_p), 256, 32, 256, (int2)(hc_, 16), (uint *)&w1_1_); \
         float8 h0_ = intel_sub_group_f16_f16_matrix_mad_k16((x0_s), as_int8(w1_0_.lo), (float8)(0.0f)); \
         float8 h1_ = intel_sub_group_f16_f16_matrix_mad_k16((x0_s), as_int8(w1_0_.hi), (float8)(0.0f)); \
+        intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_), (uint *)&w2_0_); \
         h0_        = intel_sub_group_f16_f16_matrix_mad_k16((x1_s), as_int8(w1_1_.lo), h0_); \
         h1_        = intel_sub_group_f16_f16_matrix_mad_k16((x1_s), as_int8(w1_1_.hi), h1_); \
-        short8 a0_ = as_short8(gate_publish8(h0_)); \
-        short8 a1_ = as_short8(gate_publish8(h1_)); \
-        uint16 w2_; \
-        intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_), (uint *)&w2_); \
-        out0 = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_.lo), out0); \
-        out1 = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_.hi), out1); \
-        intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_ + 16), (uint *)&w2_); \
-        out0 = intel_sub_group_f16_f16_matrix_mad_k16(a1_, as_int8(w2_.lo), out0); \
-        out1 = intel_sub_group_f16_f16_matrix_mad_k16(a1_, as_int8(w2_.hi), out1); \
+        intel_sub_group_2d_block_read_transform_16b_16r16x2c((W2_p), 64, 128, 64, (int2)(0, hc_ + 16), (uint *)&w2_1_); \
+        short8 a0_ = as_short8(FFN_GATE_ACT(h0_)); \
+        short8 a1_ = as_short8(FFN_GATE_ACT(h1_)); \
+        fo0_ = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_0_.lo), fo0_); \
+        fo1_ = intel_sub_group_f16_f16_matrix_mad_k16(a0_, as_int8(w2_0_.hi), fo1_); \
+        fo0_ = intel_sub_group_f16_f16_matrix_mad_k16(a1_, as_int8(w2_1_.lo), fo0_); \
+        fo1_ = intel_sub_group_f16_f16_matrix_mad_k16(a1_, as_int8(w2_1_.hi), fo1_); \
     } \
+    out0 = fma((res_in0), (FfnCos_p)[lane], fo0_); \
+    out1 = fma((res_in1), (FfnCos_p)[16 + lane], fo1_); \
 } while (0)
+#endif
 
 /* Block 0 Mega-Kernel: Fuses ffn_fused_stem + window_block_c32_pool (ZERO FP32 DRAM!) */
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -2150,10 +2314,8 @@ kernel void mega_stem_window_pool(
     float8 st1 = intel_sub_group_f16_f16_matrix_mad_k16(fa, as_int8(ad.hi), (float8)(0.0f));
     short8 x0 = as_short8(convert_half8_rte(e4m3_8(st0)));
     short8 x1 = as_short8(convert_half8_rte(e4m3_8(st1)));
-    float8 fo0, fo1;
-    FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-    float8 skip0 = fma(st0, FfnCos[lane], fo0);
-    float8 skip1 = fma(st1, FfnCos[16 + lane], fo1);
+    float8 skip0, skip1;
+    FFN_C32_8ROW_RES(x0, x1, st0, st1, FfnCos, W1, W2, skip0, skip1);
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
 
@@ -2212,10 +2374,7 @@ kernel void mega_merge_window_head(
         }
         short8 x0 = as_short8(convert_half8_rte(e4m3_8(m0)));
         short8 x1 = as_short8(convert_half8_rte(e4m3_8(m1)));
-        float8 fo0, fo1;
-        FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-        skip0 = fma(m0, FfnCos[lane], fo0);
-        skip1 = fma(m1, FfnCos[16 + lane], fo1);
+        FFN_C32_8ROW_RES(x0, x1, m0, m1, FfnCos, W1, W2, skip0, skip1);
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
@@ -2247,18 +2406,14 @@ kernel void mega_ffn_window_c32(
         intel_sub_group_2d_block_read_16b_8r16x2c(
             X + (size_t)wy * (size_t)W * 32u, 64, W, 64, (int2)(0, wx0), (ushort *)&xv);
         x0 = as_short8(xv.lo); x1 = as_short8(xv.hi);
-        float8 fo0, fo1;
-        FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-        float fc0 = FfnCos[lane], fc1 = FfnCos[16 + lane];
+        float8 fs0, fs1;
         if (ffn_skip_mode == 2) {
-            skip0 = fma(convert_float8(as_half8(x0)), fc0, fo0);
-            skip1 = fma(convert_float8(as_half8(x1)), fc1, fo1);
+            fs0 = convert_float8(as_half8(x0));
+            fs1 = convert_float8(as_half8(x1));
         } else {
-            float8 fs0, fs1;
             read_c32(FfnSkip_raw, ffn_skip_mode == 1, wy, wx0, W, &fs0, &fs1);
-            skip0 = fma(fs0, fc0, fo0);
-            skip1 = fma(fs1, fc1, fo1);
         }
+        FFN_C32_8ROW_RES(x0, x1, fs0, fs1, FfnCos, W1, W2, skip0, skip1);
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
@@ -2288,18 +2443,14 @@ kernel void mega_ffn_window_c32_pool(
         intel_sub_group_2d_block_read_16b_8r16x2c(
             X + (size_t)wy * (size_t)W * 32u, 64, W, 64, (int2)(0, wx0), (ushort *)&xv);
         x0 = as_short8(xv.lo); x1 = as_short8(xv.hi);
-        float8 fo0, fo1;
-        FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-        float fc0 = FfnCos[lane], fc1 = FfnCos[16 + lane];
+        float8 fs0, fs1;
         if (ffn_skip_mode == 2) {
-            skip0 = fma(convert_float8(as_half8(x0)), fc0, fo0);
-            skip1 = fma(convert_float8(as_half8(x1)), fc1, fo1);
+            fs0 = convert_float8(as_half8(x0));
+            fs1 = convert_float8(as_half8(x1));
         } else {
-            float8 fs0, fs1;
             read_c32(FfnSkip_raw, ffn_skip_mode == 1, wy, wx0, W, &fs0, &fs1);
-            skip0 = fma(fs0, fc0, fo0);
-            skip1 = fma(fs1, fc1, fo1);
         }
+        FFN_C32_8ROW_RES(x0, x1, fs0, fs1, FfnCos, W1, W2, skip0, skip1);
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
@@ -2340,10 +2491,7 @@ kernel void mega_upsample_ffn_window_c32(
         float8 m1 = as_float4(b).s00112233 + sk1 * f1;
         short8 x0 = as_short8(convert_half8_rte(e4m3_8(m0)));
         short8 x1 = as_short8(convert_half8_rte(e4m3_8(m1)));
-        float8 fo0, fo1;
-        FFN_C32_8ROW_ACC(x0, x1, W1, W2, fo0, fo1);
-        skip0 = fma(m0, FfnCos[lane], fo0);
-        skip1 = fma(m1, FfnCos[16 + lane], fo1);
+        FFN_C32_8ROW_RES(x0, x1, m0, m1, FfnCos, W1, W2, skip0, skip1);
     }
 
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm_K, slm_V, res0, res1);
@@ -2365,11 +2513,10 @@ kernel void mega_upsample_ffn_window_c32(
     local union { \
         struct { uint K[H_HEADS][2][4][8][16]; uint V[H_HEADS][2][32][16]; } kv; \
         ushort att[8][H_HEADS * 2][8][16]; \
-        float odd_f32[H_HEADS][4][8][32]; \
+        uint odd[H_HEADS][4][2][8][16]; \
     } slm; \
     int wy = (win / win_cols) * 8 + sub - pad_top; \
     int wx0 = (win % win_cols) * 8 - pad_left; \
-    bool interior = (wy >= 0 && wy < H && wx0 >= 0 && wx0 + 8 <= W); \
     \
     short8 xv[C_DIM / 16]; \
     if (wy >= 0 && wy < H) { \
@@ -2417,10 +2564,8 @@ kernel void mega_upsample_ffn_window_c32(
         k1 = intel_sub_group_f16_f16_matrix_mad_k16(xv[c16], as_int8(w01.hi), k1); \
     } \
     { \
-        half8 h0v = half_barrier8(k0), h1v = half_barrier8(k1); \
-        half8 rv = cosine_rcp_8_h(h0v, h1v); \
-        half8 kv0v = publish_half8(h0v * rv); \
-        half8 kv1v = publish_half8(h1v * rv); \
+        half8 kv0v, kv1v; \
+        WINDOW_NORM_K(k0, k1, kv0v, kv1v); \
         store_keys(slm.kv.K[head][0], kv0v, sub, lane); \
         store_keys(slm.kv.K[head][1], kv1v, sub, lane); \
     } \
@@ -2432,38 +2577,19 @@ kernel void mega_upsample_ffn_window_c32(
         q0 = intel_sub_group_f16_f16_matrix_mad_k16(xv[c16], as_int8(w01.lo), q0); \
         q1 = intel_sub_group_f16_f16_matrix_mad_k16(xv[c16], as_int8(w01.hi), q1); \
     } \
-    half qscale = convert_half_rte(QkvScale[head]); \
     short8 q_a0, q_a1; \
-    { \
-        half8 h0v = half_barrier8(q0), h1v = half_barrier8(q1); \
-        half8 rv = cosine_rcp_8_h(h0v, h1v); \
-        q_a0 = as_short8(publish_half8((h0v * rv) * qscale)); \
-        q_a1 = as_short8(publish_half8((h1v * rv) * qscale)); \
-    } \
+    WINDOW_NORM_Q(q0, q1, QkvScale[head], q_a0, q_a1); \
     \
     barrier(CLK_LOCAL_MEM_FENCE); \
     \
-    global float *BiasH = Bias + (size_t)head * 4096u; \
+    WINDOW_BIAS_PTR(Bias, head, BiasH); \
     half8 w_att[4]; \
-    float8 row_sum = 0.0f; \
-    _Pragma("unroll") \
-    for (int kt = 0; kt < 4; ++kt) { \
-        uint8 kt0 = intel_sub_group_block_read8(&slm.kv.K[head][0][kt][0][0]); \
-        uint8 kt1 = intel_sub_group_block_read8(&slm.kv.K[head][1][kt][0][0]); \
-        float8 logit = intel_sub_group_f16_f16_matrix_mad_k16(q_a0, as_int8(kt0), (float8)(0.0f)); \
-        logit        = intel_sub_group_f16_f16_matrix_mad_k16(q_a1, as_int8(kt1), logit); \
-        uint8 bias_u; \
-        intel_sub_group_2d_block_read_32b_8r16x1c(BiasH, 256, 64, 256, (int2)(kt * 16, sub * 8), (uint *)&bias_u); \
-        logit += as_float8(bias_u); \
-        w_att[kt] = window_weight_h8(logit); \
-        row_sum += convert_float8(w_att[kt]); \
-    } \
-    half8 inv_h = inv_half_reduce_sum8(row_sum); \
+    WINDOW_SCORE_AND_INV(slm.kv.K[head][0], slm.kv.K[head][1], q_a0, q_a1, BiasH, sub, w_att, inv_h); \
     \
     float8 ctx0 = 0.0f, ctx1 = 0.0f; \
     _Pragma("unroll") \
     for (int kt = 0; kt < 4; ++kt) { \
-        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h)); \
+        short8 p_a = WINDOW_PROB_A(w_att[kt], inv_h); \
         int tb = kt * 8; \
         uint8 vb0 = intel_sub_group_block_read8(&slm.kv.V[head][0][tb][0]); \
         uint8 vb1 = intel_sub_group_block_read8(&slm.kv.V[head][1][tb][0]); \
@@ -2479,7 +2605,8 @@ kernel void mega_upsample_ffn_window_c32(
     \
     float8 res0 = 0.0f, res1 = 0.0f; \
     if (wy >= 0 && wy < H) { \
-        float8 proj0 = 0.0f, proj1 = 0.0f; \
+        float c0 = ResCos[col_q + lane], c1 = ResCos[col_q + 16 + lane]; \
+        FFN_MIX_INIT_ACC(proj0, proj1, sk0, sk1, c0, c1); \
         const int wo_pitch = (C_DIM) * 2; \
         _Pragma("unroll") \
         for (int c16 = 0; c16 < (C_DIM) / 16; ++c16) { \
@@ -2488,9 +2615,8 @@ kernel void mega_upsample_ffn_window_c32(
             proj0 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(w01.lo), proj0); \
             proj1 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(w01.hi), proj1); \
         } \
-        float c0 = ResCos[col_q + lane], c1 = ResCos[col_q + 16 + lane]; \
-        res0 = fma(convert_float8(as_half8(sk0)), c0, proj0); \
-        res1 = fma(convert_float8(as_half8(sk1)), c1, proj1); \
+        FFN_MIX_FIN_ACC(proj0, proj1, sk0, sk1, c0, c1); \
+        res0 = proj0; res1 = proj1; \
     }
 
 #define DEFINE_WINDOW_BLOCK_WIDE(NAME, C_DIM, H_HEADS) \
@@ -2505,30 +2631,16 @@ kernel void NAME( \
     uint epi = (flags >> 8) & 0xFu; \
     bool narrow = (flags & 0x1000u) != 0u; \
     if (epi != 0u) { res0 = apply_epi_8(epi, res0); res1 = apply_epi_8(epi, res1); } \
-    if (interior) { \
-        size_t base_px = (size_t)wy * (size_t)W + (size_t)wx0; \
-        if (narrow) { \
-            global half *dp = ((global half *)Target_raw) + base_px * (size_t)(C_DIM); \
-            ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1)); \
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, (C_DIM) * 2, 8, (C_DIM) * 2, (int2)(col_q,      0), (ushort *)&o0); \
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, (C_DIM) * 2, 8, (C_DIM) * 2, (int2)(col_q + 16, 0), (ushort *)&o1); \
-        } else { \
-            global float *dp = ((global float *)Target_raw) + base_px * (size_t)(C_DIM); \
-            uint8 o0 = as_uint8(res0), o1 = as_uint8(res1); \
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, (C_DIM) * 4, 8, (C_DIM) * 4, (int2)(col_q,      0), (uint *)&o0); \
-            intel_sub_group_2d_block_write_32b_8r16x1c(dp, (C_DIM) * 4, 8, (C_DIM) * 4, (int2)(col_q + 16, 0), (uint *)&o1); \
-        } \
+    if (narrow) { \
+        global half *row = ((global half *)Target_raw) + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
+        ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1)); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q,      wx0), (ushort *)&o0); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q + 16, wx0), (ushort *)&o1); \
     } else { \
-        float o0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 }; \
-        float o1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 }; \
-        for (int t = 0; t < 8; ++t) { \
-            int x = wx0 + t; \
-            if (x >= 0 && x < W) { \
-                size_t idx = ((size_t)wy * (size_t)W + (size_t)x) * (size_t)(C_DIM) + (size_t)col_q; \
-                if (narrow) { ((global half *)Target_raw)[idx + lane] = convert_half_rte(o0[t]); ((global half *)Target_raw)[idx + 16 + lane] = convert_half_rte(o1[t]); } \
-                else        { ((global float *)Target_raw)[idx + lane] = o0[t]; ((global float *)Target_raw)[idx + 16 + lane] = o1[t]; } \
-            } \
-        } \
+        global float *row = ((global float *)Target_raw) + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
+        uint8 o0 = as_uint8(res0), o1 = as_uint8(res1); \
+        intel_sub_group_2d_block_write_32b_8r16x1c(row, (C_DIM) * 4, W, (C_DIM) * 4, (int2)(col_q,      wx0), (uint *)&o0); \
+        intel_sub_group_2d_block_write_32b_8r16x1c(row, (C_DIM) * 4, W, (C_DIM) * 4, (int2)(col_q + 16, wx0), (uint *)&o1); \
     } \
 }
 
@@ -2541,67 +2653,29 @@ kernel void NAME( \
 { \
     WINDOW_BLOCK_WIDE_CORE(C_DIM, H_HEADS) \
     if (wy >= 0 && wy < H) { \
-        half8 pub0 = convert_half8_rte(e4m3_8(res0)); \
-        half8 pub1 = convert_half8_rte(e4m3_8(res1)); \
-        if (interior) { \
-            global half *dp = SkipOut + ((size_t)wy * (size_t)W + (size_t)wx0) * (size_t)(C_DIM); \
-            ushort8 o0 = as_ushort8(pub0), o1 = as_ushort8(pub1); \
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, (C_DIM) * 2, 8, (C_DIM) * 2, (int2)(col_q,      0), (ushort *)&o0); \
-            intel_sub_group_2d_block_write_16b_8r16x1c(dp, (C_DIM) * 2, 8, (C_DIM) * 2, (int2)(col_q + 16, 0), (ushort *)&o1); \
-        } else { \
-            half o0[8] = { pub0.s0, pub0.s1, pub0.s2, pub0.s3, pub0.s4, pub0.s5, pub0.s6, pub0.s7 }; \
-            half o1[8] = { pub1.s0, pub1.s1, pub1.s2, pub1.s3, pub1.s4, pub1.s5, pub1.s6, pub1.s7 }; \
-            global half *rp = SkipOut + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
-            for (int t = 0; t < 8; ++t) { \
-                int x = wx0 + t; \
-                if (x >= 0 && x < W) { \
-                    size_t idx = (size_t)x * (size_t)(C_DIM) + (size_t)col_q; \
-                    rp[idx + lane] = o0[t]; rp[idx + 16 + lane] = o1[t]; \
-                } \
-            } \
-        } \
+        global half *row = SkipOut + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
+        ushort8 o0 = as_ushort8(convert_half8_rte(e4m3_8(res0))); \
+        ushort8 o1 = as_ushort8(convert_half8_rte(e4m3_8(res1))); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q,      wx0), (ushort *)&o0); \
+        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q + 16, wx0), (ushort *)&o1); \
     } \
     barrier(CLK_LOCAL_MEM_FENCE); \
+    int pair = sub >> 1; \
     if ((sub & 1) != 0) { \
-        int pair = sub >> 1; \
-        float f0[8] = { res0.s0, res0.s1, res0.s2, res0.s3, res0.s4, res0.s5, res0.s6, res0.s7 }; \
-        float f1[8] = { res1.s0, res1.s1, res1.s2, res1.s3, res1.s4, res1.s5, res1.s6, res1.s7 }; \
-        _Pragma("unroll") \
-        for (int t = 0; t < 8; ++t) { \
-            slm.odd_f32[head][pair][t][lane]      = f0[t]; \
-            slm.odd_f32[head][pair][t][16 + lane] = f1[t]; \
-        } \
+        intel_sub_group_block_write8(&slm.odd[head][pair][0][0][0], as_uint8(res0)); \
+        intel_sub_group_block_write8(&slm.odd[head][pair][1][0][0], as_uint8(res1)); \
     } \
     barrier(CLK_LOCAL_MEM_FENCE); \
     if ((sub & 1) == 0 && wy >= 0 && wy < H) { \
-        int pair = sub >> 1; \
-        float4 ev0_l = (float4)(res0.s0, res0.s2, res0.s4, res0.s6); \
-        float4 ev0_r = (float4)(res0.s1, res0.s3, res0.s5, res0.s7); \
-        float4 od0_l = (float4)(slm.odd_f32[head][pair][0][lane], slm.odd_f32[head][pair][2][lane], \
-                                slm.odd_f32[head][pair][4][lane], slm.odd_f32[head][pair][6][lane]); \
-        float4 od0_r = (float4)(slm.odd_f32[head][pair][1][lane], slm.odd_f32[head][pair][3][lane], \
-                                slm.odd_f32[head][pair][5][lane], slm.odd_f32[head][pair][7][lane]); \
-        half4 h0 = convert_half4_rte(e4m3_4((((ev0_l + od0_l) + ev0_r) + od0_r) * 0.25f)); \
-        float4 ev1_l = (float4)(res1.s0, res1.s2, res1.s4, res1.s6); \
-        float4 ev1_r = (float4)(res1.s1, res1.s3, res1.s5, res1.s7); \
-        float4 od1_l = (float4)(slm.odd_f32[head][pair][0][16 + lane], slm.odd_f32[head][pair][2][16 + lane], \
-                                slm.odd_f32[head][pair][4][16 + lane], slm.odd_f32[head][pair][6][16 + lane]); \
-        float4 od1_r = (float4)(slm.odd_f32[head][pair][1][16 + lane], slm.odd_f32[head][pair][3][16 + lane], \
-                                slm.odd_f32[head][pair][5][16 + lane], slm.odd_f32[head][pair][7][16 + lane]); \
-        half4 h1 = convert_half4_rte(e4m3_4((((ev1_l + od1_l) + ev1_r) + od1_r) * 0.25f)); \
-        half a0[4] = { h0.s0, h0.s1, h0.s2, h0.s3 }; \
-        half a1[4] = { h1.s0, h1.s1, h1.s2, h1.s3 }; \
-        int hw = W / 2; \
-        size_t row_base = (size_t)(wy / 2) * (size_t)hw; \
-        _Pragma("unroll") \
-        for (int px = 0; px < 4; ++px) { \
-            int xx = wx0 + 2 * px; \
-            if (xx >= 0 && xx < W) { \
-                size_t at = (row_base + (size_t)(xx / 2)) * (size_t)(C_DIM) + (size_t)col_q; \
-                PoolOut[at + lane]      = a0[px]; \
-                PoolOut[at + 16 + lane] = a1[px]; \
-            } \
-        } \
+        float8 odd0 = as_float8(intel_sub_group_block_read8(&slm.odd[head][pair][0][0][0])); \
+        float8 odd1 = as_float8(intel_sub_group_block_read8(&slm.odd[head][pair][1][0][0])); \
+        float4 sum0 = ((res0.even + odd0.even) + res0.odd) + odd0.odd; \
+        float4 sum1 = ((res1.even + odd1.even) + res1.odd) + odd1.odd; \
+        ushort4 h0 = as_ushort4(convert_half4_rte(e4m3_4(sum0 * 0.25f))); \
+        ushort4 h1 = as_ushort4(convert_half4_rte(e4m3_4(sum1 * 0.25f))); \
+        global half *prow = PoolOut + (size_t)(wy / 2) * (size_t)(W / 2) * (size_t)(C_DIM); \
+        intel_sub_group_2d_block_write_16b_4r16x1c(prow, (C_DIM) * 2, W / 2, (C_DIM) * 2, (int2)(col_q,      wx0 / 2), (ushort *)&h0); \
+        intel_sub_group_2d_block_write_16b_4r16x1c(prow, (C_DIM) * 2, W / 2, (C_DIM) * 2, (int2)(col_q + 16, wx0 / 2), (ushort *)&h1); \
     } \
 }
 
@@ -2642,9 +2716,30 @@ kernel void window_attention(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     int head = batch % heads;
-    global float *BiasH = has_bias ? (Bias + (size_t)head * 4096u) : (global float *)0;
     half8 w_att[4];
     float8 row_sum = 0.0f;
+#ifdef NO_E4M3
+    global half *BiasH = has_bias ? (((global half *)Bias) + (size_t)head * 4096u) : (global half *)0;
+    #pragma unroll
+    for (int kt = 0; kt < 4; kt += 2) {
+        ushort16 bh = (ushort16)(as_ushort((half)1.30078125h));
+        if (has_bias)
+            intel_sub_group_2d_block_read_16b_8r16x2c(BiasH, 128, 64, 128, (int2)(kt * 16, sub * 8), (ushort *)&bh);
+        uint8 kt0 = intel_sub_group_block_read8(&slm_K[0][kt][0][0]);
+        uint8 kt1 = intel_sub_group_block_read8(&slm_K[1][kt][0][0]);
+        float8 logit = intel_sub_group_f16_f16_matrix_mad_k16(q_a0, as_int8(kt0), (float8)(0.0f));
+        logit        = intel_sub_group_f16_f16_matrix_mad_k16(q_a1, as_int8(kt1), logit);
+        w_att[kt] = window_weight_h8_bias(logit, as_half8(bh.lo));
+        row_sum += convert_float8(w_att[kt]);
+        kt0 = intel_sub_group_block_read8(&slm_K[0][kt + 1][0][0]);
+        kt1 = intel_sub_group_block_read8(&slm_K[1][kt + 1][0][0]);
+        logit = intel_sub_group_f16_f16_matrix_mad_k16(q_a0, as_int8(kt0), (float8)(0.0f));
+        logit = intel_sub_group_f16_f16_matrix_mad_k16(q_a1, as_int8(kt1), logit);
+        w_att[kt + 1] = window_weight_h8_bias(logit, as_half8(bh.hi));
+        row_sum += convert_float8(w_att[kt + 1]);
+    }
+#else
+    global float *BiasH = has_bias ? (Bias + (size_t)head * 4096u) : (global float *)0;
     #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
         uint8 kt0 = intel_sub_group_block_read8(&slm_K[0][kt][0][0]);
@@ -2659,12 +2754,13 @@ kernel void window_attention(
         w_att[kt] = window_weight_h8(logit);
         row_sum += convert_float8(w_att[kt]);
     }
+#endif
     half8 inv_h = inv_half_reduce_sum8(row_sum);
 
     float8 ctx0 = 0.0f, ctx1 = 0.0f;
     #pragma unroll
     for (int kt = 0; kt < 4; ++kt) {
-        short8 p_a = as_short8(publish_half8(w_att[kt] * inv_h));
+        short8 p_a = WINDOW_PROB_A(w_att[kt], inv_h);
         int tb = kt * 8;
         uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][tb][0]);
         uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][tb][0]);
@@ -2712,8 +2808,12 @@ kernel void global_attention(
     }
 
     int blocks = (rows + 63) / 64;
+#ifdef NO_E4M3
+    float total_f = 0.0f;
+#else
     half total_r[8] = { (half)0.0h, (half)0.0h, (half)0.0h, (half)0.0h,
                         (half)0.0h, (half)0.0h, (half)0.0h, (half)0.0h };
+#endif
     float8 ctx0 = 0.0f, ctx1 = 0.0f;
 
     for (int blk = 0; blk < blocks; ++blk) {
@@ -2732,6 +2832,32 @@ kernel void global_attention(
         barrier(CLK_LOCAL_MEM_FENCE);
         if (!busy) continue;
 
+#ifdef NO_E4M3
+        float8 col_f = 0.0f;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            int start = first + chunk * 16;
+            int key_id = start + lane;
+            float8 acc = (float8)(0.0f);
+            if (start < rows) {
+                uint8 kt0 = intel_sub_group_block_read8(&slm_K[0][chunk][0][0]);
+                uint8 kt1 = intel_sub_group_block_read8(&slm_K[1][chunk][0][0]);
+                acc = intel_sub_group_f16_f16_matrix_mad_k16(q_a0, as_int8(kt0), acc);
+                acc = intel_sub_group_f16_f16_matrix_mad_k16(q_a1, as_int8(kt1), acc);
+            }
+            half8 w = (key_id < tokens) ? vit_weight_h8(acc) : (half8)(0.0h);
+            col_f += convert_float8(w);
+            if (start < rows) {
+                short8 p_a = as_short8(w);
+                int tb = chunk * 8;
+                uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][tb][0]);
+                uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][tb][0]);
+                ctx0 = intel_sub_group_f16_f16_matrix_mad_k16(p_a, as_int8(vb0), ctx0);
+                ctx1 = intel_sub_group_f16_f16_matrix_mad_k16(p_a, as_int8(vb1), ctx1);
+            }
+        }
+        total_f += fast_reduce_sum8_f(col_f);
+#else
         half8 col_r = (half8)(0.0h);
         #pragma unroll
         for (int chunk = 0; chunk < 4; ++chunk) {
@@ -2768,9 +2894,20 @@ kernel void global_attention(
             half odd  = ((c1 + c3) + c5) + c7;
             total_r[r] = total_r[r] + (even + odd);
         }
+#endif
     }
     if (!busy) return;
 
+#ifdef NO_E4M3
+    float rl = native_recip(total_f);
+    float8 rcp_v = (float8)(
+        sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
+        sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
+        sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
+        sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+    half8 o0 = convert_half8_rte(ctx0 * rcp_v);
+    half8 o1 = convert_half8_rte(ctx1 * rcp_v);
+#else
     int padding = blocks * 64 - tokens;
     half pad_sub = (padding > 0) ? -(vit_weight_h1(0.0f) * convert_half_rte((float)padding)) : (half)0.0h;
     half t0 = (padding > 0) ? (total_r[0] + pad_sub) : total_r[0];
@@ -2793,11 +2930,13 @@ kernel void global_attention(
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
     half8 o0 = publish_half8(half_barrier8(ctx0) * rcp_v);
     half8 o1 = publish_half8(half_barrier8(ctx1) * rcp_v);
+#endif
     int pitch = heads * 64;
     ushort8 u0 = as_ushort8(o0), u1 = as_ushort8(o1);
     intel_sub_group_2d_block_write_16b_8r16x1c(Out, pitch, rows, pitch, (int2)(head * 32,      row0), (ushort *)&u0);
     intel_sub_group_2d_block_write_16b_8r16x1c(Out, pitch, rows, pitch, (int2)(head * 32 + 16, row0), (ushort *)&u1);
 }
+
 
 /* ============================================================================
  * 9. Vectorized Unary Fast Paths (float4/half4, 128-bit coalesced!) + Generic Fallback
