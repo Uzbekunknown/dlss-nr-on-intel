@@ -934,9 +934,16 @@ static void run_stand_in_xess(const wchar_t *plugins, const wchar_t *folder, con
 	check(!optis_seen()->version && !optis_seen()->create && !optis_seen()->execute,
 	      "OptiScaler's own XeSS module was never called; the copy took %d frames", x->execute);
 
-	/* and the plugin that stands aside has XeSS without NR */
+	/* and the plugin that stands aside has XeSS without NR: here the libxess that NR's XeSS proxy, had it
+	 * been set up in OptiScaler's folder before the plugin, would stand in front of */
 	answered = daemon.frames;
+	wchar_t behind[MAX_PATH], other_log[MAX_PATH];
+	CopyFileW(own, under(plugins, L"..\\libxess_nr_orig.dll", behind), FALSE);
 	context = pick(&second, "NR + XeSS") ? make_context(size, size, HDR, names, sizeof names) : NULL;
+	DeleteFileW(behind);
+	const char *said = text_of(under(here, L"optiscaler-plugin-second\\OptiScaler\\plugins\\dlss-nr\\nr-xess.log", other_log));
+	check(strstr(said, "a copy of ") && strstr(strstr(said, "a copy of "), "optiscaler-plugin\\OptiScaler\\libxess_nr_orig.dll"),
+	      "where NR's XeSS proxy stands in OptiScaler's folder, XeSS is a copy of the one behind it");
 	sent = context && frame(&context, in, 3, output, 1, read, 16);
 	middle = red_of(read, output, width / 2, height / 2);
 	draw(&second, NOTHING, NULL, 0);
