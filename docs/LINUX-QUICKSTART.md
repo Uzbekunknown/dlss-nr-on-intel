@@ -97,8 +97,9 @@ globally via `nr-setup`, per game via `nr-run` flags, or with environment variab
   It needs Intel's OpenCL runtime (`intel-opencl-icd` on Ubuntu and Debian,
   `intel-compute-runtime` on Arch); without it, or where the GPU lacks those reads, NR runs on
   Vulkan.
-  `--opencl-fast` (`XMX_OPENCL=fast`) is slightly faster and its picture differs from the exact
-  one (about 38 dB); `--vulkan` (`XMX_OPENCL=0`) forces Vulkan for one game.
+  `--opencl-fast` (`XMX_OPENCL=fast`) is faster still, and its picture differs a little from the
+  exact one (44–51 dB on average over saved frames of three games, 38 dB on the worst; measured on
+  Windows). `--vulkan` (`XMX_OPENCL=0`) forces Vulkan for one game.
 - **Decoupled async presentation — niche (`--async` / `nr-setup --async` / `NR_LAYER_GPU_ASYNC=1`):**
   decouples neural inference from the game's `vkQueuePresentKHR` (`~0.1 ms` present-thread overhead;
   `nr-run` automatically sets `XMX_QUEUE_FAMILY=compute`). Works well in lighter or FPS-capped games

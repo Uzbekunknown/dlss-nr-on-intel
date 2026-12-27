@@ -675,6 +675,10 @@ kernel void gemm_i8_b16x64_blk(
         intel_sub_group_2d_block_read_16b_16r16x2c(A, K, M, K, (int2)(k >> 1, row), (ushort *)x);
         global uint *p0 = Bp0 + (size_t)(k >> 2) * 32u;
         global uint *p1 = Bp1 + (size_t)(k >> 2) * 32u;
+        if (k + 64 < k1) { /* the next step's weights */
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global ushort *)(p0 + 512), 64, 32, 64, (int2)(0, 0));
+            intel_sub_group_2d_block_prefetch_16b_32r16x2c((global ushort *)(p1 + 512), 64, 32, 64, (int2)(0, 0));
+        }
         global const float *sx_k = sx_blk + (size_t)(k >> 6) * (size_t)M + (size_t)row;
         float8 sc0 = vload8(0, sx_k);
         float8 sc1 = (row + 8 < M) ? vload8(0, sx_k + 8) : (float8)(0.0f);

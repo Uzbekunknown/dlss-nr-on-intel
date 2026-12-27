@@ -1,5 +1,10 @@
 # OpenCL Fast-Mode W8A8 INT8 DPAS and 8-Bit Attention on Arc 140V (2026-12-27)
 
+> **The quality figures below compare with the Fast mode before these changes, on Tekken frames.** That
+> mode, and this one, left out the E4M3 rounding between the layers and drew 42–107 % of NR's effect
+> differently from Exact over frames of three games. Corrected, with faster C32–C256 kernels, in
+> [the next note](windows-opencl-fast-xve-20261227.md).
+
 The baseline is `ad65384`, including the earlier [C32](windows-opencl-c32-20261226.md)
 and [C64, C128 and GEMM](windows-opencl-wide-gemm-20261227.md) changes. These
 measurements cover the Fast-mode (`XMX_OPENCL=fast`, `-DNO_E4M3=1`) optimizations

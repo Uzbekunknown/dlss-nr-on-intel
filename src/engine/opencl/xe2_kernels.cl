@@ -8,7 +8,9 @@
  * Keep the groups in sync with kernel_uses_256_grf() in nr_opencl_xe2.c.
  * NR_GRF_256 selects the wide-tile GEMM, QKV and FFN kernels. The remaining
  * kernels use automatic GRF selection.
- * Optional -DNO_E4M3=1 disables runtime E4M3 activation quantization (keeps clamp +-448).
+ * Optional -DNO_E4M3=1 builds the fast mode: cheaper sums, and no E4M3 rounding of the gate's output, Q, K
+ * and the attention weights. What one layer hands to the next is rounded in both modes: without that the
+ * network draws some pictures in another style (notes/archive/topics/windows-opencl-fast-xve-20261227.md).
  */
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL FP_CONTRACT OFF
@@ -77,42 +79,30 @@ inline float hfma(float l, float r, float acc) {
 }
 
 inline float e4m3_1(float x) {
-#ifdef NO_E4M3
-    return clamp(x, -448.0f, 448.0f);
-#else
     float mag = min(fabs(x), 448.0f);
     uint bits = as_uint(mag) & 0x7F800000u;
     float magic = as_float(max(bits, 0x3C800000u) + 0x0A400000u);
     float sum = mag + magic;
     float rounded = sum - magic;
     return (x < 0.0f) ? -rounded : rounded;
-#endif
 }
 
 inline float4 e4m3_4(float4 x) {
-#ifdef NO_E4M3
-    return clamp(x, -448.0f, 448.0f);
-#else
     float4 mag = min(fabs(x), (float4)(448.0f));
     uint4 bits = as_uint4(mag) & 0x7F800000u;
     float4 magic = as_float4(max(bits, (uint4)(0x3C800000u)) + 0x0A400000u);
     float4 sum = mag + magic;
     float4 rounded = sum - magic;
     return select(rounded, -rounded, isless(x, (float4)(0.0f)));
-#endif
 }
 
 inline float8 e4m3_8(float8 x) {
-#ifdef NO_E4M3
-    return clamp(x, -448.0f, 448.0f);
-#else
     float8 mag = min(fabs(x), (float8)(448.0f));
     uint8 bits = as_uint8(mag) & 0x7F800000u;
     float8 magic = as_float8(max(bits, (uint8)(0x3C800000u)) + 0x0A400000u);
     float8 sum = mag + magic;
     float8 rounded = sum - magic;
     return select(rounded, -rounded, isless(x, (float8)(0.0f)));
-#endif
 }
 
 inline float gate_1(float x) {
