@@ -51,7 +51,7 @@ Before proposing an optimization or backend change, check `notes/INDEX.md` and `
 - `src/daemon/` — Native C daemon (`nr_daemon.c`, `nr_daemon_core.c`) + Python fallback (`nr_daemon.py`), knobs & paths
 - `src/layer/` — Vulkan implicit layer (`nr_layer.c`), `vulkan-1.dll` proxy, and manifest generator
 - `src/overlay/` — In-game Dear ImGui settings panel (Windows Vulkan + D3D12)
-- `src/dx12/` — DirectX 12 XeSS (`nr_xess.c`) and FSR 3.1 / OptiScaler (`nr_ffx.c`) proxies
+- `src/dx12/` — DirectX 12 XeSS (`nr_xess.c`) and FSR 3.1 / OptiScaler (`nr_ffx.c`) proxies, OptiScaler v10 plugin (`nr_opti.c`)
 - `src/ref/` — CPU reference model, deterministic math (`nr_detmath.h`), and C host passes (`nr_image.c`)
 - `src/cli/` — User controls (`nr-ctl`, `nr-toggle`, `nr-panel`, `nr-photo`) and probes (`coopmat_probe.c`, `speed_test.py`)
 - `tests/` — Test runner (`run_tests.py`), repo checkers (`checks/`), and domain test suites mirroring `src/`

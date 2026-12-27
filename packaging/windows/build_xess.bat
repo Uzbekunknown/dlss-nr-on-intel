@@ -1,6 +1,6 @@
 @echo off
 rem build_xess.bat - the XeSS proxy (libxess.dll), the FSR 3.1 proxy (amd_fidelityfx_dx12.dll), their
-rem panel's probe, and their tests, with MSVC.
+rem panel's probe, OptiScaler v10's plugin (dlss-nr.asi), and their tests, with MSVC.
 rem   packaging\windows\build_xess.bat [out-dir]       default: work\xess
 setlocal
 set "HERE=%~dp0"
@@ -11,6 +11,7 @@ set "IPC=%REPO%src\ipc\"
 set "OVERLAY=%REPO%src\overlay\"
 set "TESTS=%REPO%tests\dx12\"
 set "IMGUI=%REPO%third_party\imgui\"
+set "OPTI=%REPO%third_party\optiscaler\"
 set "OUT=%~1"
 if "%OUT%"=="" set "OUT=%REPO%work\xess"
 if not exist "%OUT%" mkdir "%OUT%"
@@ -66,6 +67,12 @@ rem cut, passes and panel in a DLL of FidelityFX's five exports, and OptiScaler'
 rem its custom upscalers; a release carries it as nr_ffx.dll.
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /Fo:"%OUT%\nr_ffx.obj" /Fe:"%OUT%\amd_fidelityfx_dx12.dll" /LD "%DX12%nr_ffx.c" /link /DEF:"%DX12%nr_ffx.def" "%OUT%\nr_xess_split.obj" %PANEL% d3d12.lib dxguid.lib user32.lib gdi32.lib
 if errorlevel 1 ( echo ERROR: amd_fidelityfx_dx12.dll failed & exit /b 1 )
+rem NR as a plugin of OptiScaler v10's (nr_opti.c, which builds nr_ffx.c into it): the same cut and
+rem passes, with the panel's settings code behind a tab of OptiScaler's menu and no panel of its own.
+set SETTINGS=
+for %%O in (nr_menu_bridge nr_menu nr_menu_font nr_menu_strings nr_menu_strings_lookup nr_file) do call :settings_object %%O
+cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /I"%OPTI%." /Fo:"%OUT%\nr_opti.obj" /Fe:"%OUT%\dlss-nr.asi" /LD "%DX12%nr_opti.c" /link "%OUT%\nr_xess_split.obj" %SETTINGS% d3d12.lib dxguid.lib user32.lib gdi32.lib
+if errorlevel 1 ( echo ERROR: dlss-nr.asi failed & exit /b 1 )
 rem The probe that finds DXGI's Present in a process of its own; a release carries it beside nr_xess.dll.
 cl /nologo /O2 /W4 /std:c11 /TC /Fo:"%OUT%\nr_present_probe.obj" /Fe:"%OUT%\nr_present_probe.exe" "%DX12%nr_present_probe.c" /link d3d12.lib dxgi.lib dxguid.lib user32.lib
 if errorlevel 1 ( echo ERROR: nr_present_probe.exe failed & exit /b 1 )
@@ -75,6 +82,9 @@ cl /nologo /O2 /W4 /std:c11 /TC /I"%TESTS%." /Fo:"%OUT%\test_ffx_original.obj" /
 if errorlevel 1 ( echo ERROR: test_ffx_original.dll failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /I"%TESTS%." /Fo:"%OUT%\test_nr_xess.obj" /Fe:"%OUT%\test_nr_xess.exe" "%TESTS%test_nr_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
 if errorlevel 1 ( echo ERROR: test_nr_xess.exe failed & exit /b 1 )
+rem OptiScaler's part, played to dlss-nr.asi, with the same stand-in for the upscaler.
+cl /nologo /O2 /W4 /std:c11 /TC /I"%OPTI%." /I"%TESTS%." /Fo:"%OUT%\test_nr_opti.obj" /Fe:"%OUT%\test_nr_opti.exe" "%TESTS%test_nr_opti.c" /link d3d12.lib dxguid.lib
+if errorlevel 1 ( echo ERROR: test_nr_opti.exe failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /Fo:"%OUT%\replay_nr_xess.obj" /Fe:"%OUT%\replay_nr_xess.exe" "%TESTS%replay_nr_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
 if errorlevel 1 ( echo ERROR: replay_nr_xess.exe failed & exit /b 1 )
 rem A prototype, offline: the deferred private-XeSS scheme on a recording (not in a release).
@@ -83,7 +93,7 @@ if errorlevel 1 ( echo ERROR: proto_deferred_xess.exe failed & exit /b 1 )
 rem The panel over a swap chain of the test's own, through the probe and the hook, read back.
 cl /nologo /O2 /W4 /std:c11 /TC /I"%DX12%." /I"%OVERLAY%." /I"%LAYER%." /Fo:"%OUT%\test_xess_panel.obj" /Fe:"%OUT%\test_xess_panel.exe" "%TESTS%test_xess_panel.c" /link "%OUT%\nr_xess_split.obj" %PANEL% d3d12.lib dxgi.lib dxguid.lib user32.lib gdi32.lib
 if errorlevel 1 ( echo ERROR: test_xess_panel.exe failed & exit /b 1 )
-echo built %OUT%\libxess.dll, amd_fidelityfx_dx12.dll, nr_present_probe.exe, test_ffx_original.dll, test_nr_xess.exe, replay_nr_xess.exe and test_xess_panel.exe
+echo built %OUT%\libxess.dll, amd_fidelityfx_dx12.dll, dlss-nr.asi, nr_present_probe.exe, test_ffx_original.dll, test_nr_xess.exe, test_nr_opti.exe, replay_nr_xess.exe and test_xess_panel.exe
 exit /b 0
 
 rem One pass: nr_xess.hlsl with the pass's name defined, upper-cased, to nr_xess_<pass>.h.
@@ -99,6 +109,11 @@ exit /b 0
 rem One of the panel's objects onto the list both links take, each quoted.
 :panel_object
 set PANEL=%PANEL% "%OUT%\%~1.obj"
+exit /b 0
+
+rem ... and one of those the plugin takes.
+:settings_object
+set SETTINGS=%SETTINGS% "%OUT%\%~1.obj"
 exit /b 0
 
 rem One of the panel's shaders: nr_menu_ui_d3d12.hlsl with its name defined, upper-cased, to

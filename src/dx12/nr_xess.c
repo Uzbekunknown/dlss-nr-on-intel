@@ -78,7 +78,10 @@
 #ifndef NR_PROXY_FFX            /* nr_ffx.c builds this file into a DLL of FidelityFX's exports */
 #include "nr_xess_exports.h"
 #endif
+#ifndef NR_OPTI_PLUGIN          /* nr_opti.c's settings are a tab of OptiScaler's menu, not the panel */
+#define NR_PROXY_PANEL
 #include "nr_xess_panel.h"
+#endif
 #endif
 
 /* ---- The XeSS SDK's types, as far as this file reads them (xess.h, xess_d3d12.h) ---- */
@@ -795,7 +798,13 @@ static void panel_count_carried(void)
 }
 
 #ifndef NR_XESS_TEST
-/* ---- The in-game panel (nr_xess_panel.cpp), INS, as in a Vulkan game ---- */
+/* ---- The in-game panel (nr_xess_panel.cpp), INS, as in a Vulkan game; what it reads and moves here
+ * is the tab's of OptiScaler's menu too (nr_opti.c) ---- */
+#ifdef NR_PROXY_PANEL
+#define PANEL_IS "the panel"
+#else
+#define PANEL_IS "OptiScaler's menu"
+#endif
 
 static void panel_nr_counts(void *user, uint64_t *frames, uint64_t *network_us, uint64_t *reported)
 {
@@ -827,12 +836,7 @@ static void panel_trigger_set(void *user, int on)
 		DeleteFileW(trigger);
 	}
 	if (InterlockedExchange(&trigger_on, on ? 1 : 0) != (on ? 1 : 0))
-		say("NR %s from the panel\n", on ? "turned on" : "turned off");
-}
-
-static void panel_said(const char *line)
-{
-	say("panel: %s\n", line);
+		say("NR %s from " PANEL_IS "\n", on ? "turned on" : "turned off");
 }
 
 /* A path for the C runtime's fopen, which the panel's settings code uses: the ANSI code page, where a
@@ -843,6 +847,12 @@ static void ansi_path(const wchar_t *wide, char *out, size_t size)
 	out[0] = '\0';
 	if (wide && (!WideCharToMultiByte(CP_ACP, 0, wide, -1, out, (int)size, NULL, &lost) || lost))
 		out[0] = '\0';
+}
+
+#ifdef NR_PROXY_PANEL
+static void panel_said(const char *line)
+{
+	say("panel: %s\n", line);
 }
 
 /* The panel, unless NR_MENU=0 in nr-env.txt or in the game's environment: it finds DXGI's Present
@@ -882,6 +892,7 @@ static void start_panel(void)
 	}
 	nr_xess_panel_start(&host);
 }
+#endif
 #endif
 
 /* ---- Pixels on the CPU: the proxy NR is given, and its change ---- */
@@ -5028,7 +5039,7 @@ xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsComm
 	if (!real_execute) return XESS_RESULT_ERROR_CANT_LOAD_LIBRARY;
 	if (passive) return real_execute(context, list, params);
 	upscales++;
-#ifndef NR_XESS_TEST
+#ifdef NR_PROXY_PANEL
 	nr_xess_panel_list(list);
 #endif
 	handed = params ? params->pColorTexture : NULL;

@@ -100,6 +100,13 @@ Dear ImGui — https://github.com/ocornut/imgui
   panel and feeds the backend this layer's keys and pointer, is this project's and is under the
   Apache License 2.0 like the rest.
 
+OptiScaler's plugin SDK — https://github.com/optiscaler/OptiScaler
+  Copyright (c) 2026 OptiScaler contributors, licensed under the MIT License.
+  **Redistributed here** too, as one unmodified header: `third_party/optiscaler/optiscaler_plugin.h`
+  of commit 7e008081, its licence beside it as `third_party/optiscaler/LICENSE`. src/dx12/nr_opti.c,
+  NR as an OptiScaler plugin, is written against it. OptiScaler itself is under the GNU GPL v3 and
+  none of it is here.
+
 
 DLSSNR-RDNA3 — https://github.com/mauri870/DLSSNR-RDNA3
   The optional E4M3 shader path and standalone probe adapt the rounding-constant construction from

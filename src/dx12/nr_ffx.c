@@ -136,6 +136,19 @@ static struct {
 	ffx_dispatch_fn dispatch;
 } ffx;
 
+#ifndef NR_XESS_TEST
+/* The five calls of `module`, the upscaler NR works in front of. */
+static void take_functions(HMODULE module)
+{
+	ffx.create = (ffx_create_fn)(void *)GetProcAddress(module, "ffxCreateContext");
+	ffx.destroy = (ffx_destroy_fn)(void *)GetProcAddress(module, "ffxDestroyContext");
+	ffx.configure = (ffx_configure_fn)(void *)GetProcAddress(module, "ffxConfigure");
+	ffx.query = (ffx_query_fn)(void *)GetProcAddress(module, "ffxQuery");
+	ffx.dispatch = (ffx_dispatch_fn)(void *)GetProcAddress(module, "ffxDispatch");
+}
+#endif
+
+#ifndef NR_OPTI_PLUGIN   /* nr_opti.c is OptiScaler's plugin itself, and in no custom upscaler's folder */
 /* OptiScaler's plugin API (its plugin_sdk/optiscaler_plugin.h, MIT): OptiPluginInit(api, plugin),
  * which a custom upscaler exports when it has a tab of its own in OptiScaler's menu; the
  * original's, or NULL where it has none. */
@@ -163,6 +176,7 @@ static int custom_folder(const wchar_t *path)
 	if (_wcsicmp(part[1], L"ffx") || _wcsicmp(part[3], L"custom") || !part[2][0]) return 0;
 	return WideCharToMultiByte(CP_UTF8, 0, part[2], -1, custom_name, (int)sizeof custom_name, NULL, NULL) > 0;
 }
+#endif
 
 /* FfxApiResourceState into the D3D12 state it names, as AMD's DX12 backend reads it; -1 for one
  * this file does not know, whose resource it then leaves alone. */
@@ -277,6 +291,7 @@ ffxReturnCode_t ffxQuery(ffxContext *context, ffxApiHeader *desc)
 	return ffx.query(context, desc);
 }
 
+#ifndef NR_OPTI_PLUGIN
 /* OptiScaler's plugin API, which OptiScaler hands once to the custom upscaler DLL it loaded, this
  * one: handed on to the original's, which registers its tabs and reads its settings as it would
  * have, had OptiScaler loaded it. With none there is nothing to register, and OptiScaler is told so. */
@@ -291,6 +306,7 @@ bool OptiPluginInit(const void *api, void *plugin)
 	    taken ? "took" : "declined");
 	return taken;
 }
+#endif
 
 /* After FSR's work on the list: the cut, NR's answer into FSR's output. */
 static void cut_after_fsr(ffxContext context, const struct ffx_dispatch_upscale *d, ID3D12GraphicsCommandList *list)
@@ -380,7 +396,7 @@ ffxReturnCode_t ffxDispatch(ffxContext *context, const ffxApiHeader *desc)
 	const struct ffx_dispatch_upscale *d = (const void *)desc;
 	ID3D12GraphicsCommandList *list = d->command_list;
 	upscales++;
-#ifndef NR_XESS_TEST
+#ifdef NR_PROXY_PANEL
 	if (list) nr_xess_panel_list(list);
 #endif
 	handed = d->colour.resource;
@@ -395,7 +411,7 @@ ffxReturnCode_t ffxDispatch(ffxContext *context, const ffxApiHeader *desc)
 	return result;
 }
 
-#ifndef NR_XESS_TEST
+#if !defined(NR_XESS_TEST) && !defined(NR_OPTI_PLUGIN)
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
 	if (reason == DLL_PROCESS_DETACH && !reserved) let_go_of_claim();
@@ -422,11 +438,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		    "own goes beside it under this one" : "");
 		return FALSE;
 	}
-	ffx.create = (ffx_create_fn)(void *)GetProcAddress(module, "ffxCreateContext");
-	ffx.destroy = (ffx_destroy_fn)(void *)GetProcAddress(module, "ffxDestroyContext");
-	ffx.configure = (ffx_configure_fn)(void *)GetProcAddress(module, "ffxConfigure");
-	ffx.query = (ffx_query_fn)(void *)GetProcAddress(module, "ffxQuery");
-	ffx.dispatch = (ffx_dispatch_fn)(void *)GetProcAddress(module, "ffxDispatch");
+	take_functions(module);
 	opti_plugin_init = (opti_plugin_init_fn)(void *)GetProcAddress(module, "OptiPluginInit");
 	if (another_proxy()) {
 		passive = 1;
