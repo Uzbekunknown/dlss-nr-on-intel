@@ -1,29 +1,30 @@
-/* nr_opti.c — NR as a plugin of OptiScaler v10: dlss-nr.asi, which puts an upscaler called "NR + FSR"
- * into OptiScaler's list and a tab, NR, into its menu. Built from nr_ffx.c, and so from nr_xess.c:
- * the same cut, passes and daemon session as the FidelityFX proxy's.
+/* nr_opti.c — NR as a plugin of OptiScaler v10: dlss-nr.asi, which puts two upscalers into
+ * OptiScaler's list, "NR + XeSS" and "NR + FSR", and a tab, NR, into its menu. Built from nr_ffx.c,
+ * and so from nr_xess.c: the same cut, passes and daemon session as the proxies'.
  *
  * What OptiScaler offers. Its plugin SDK (third_party/optiscaler/optiscaler_plugin.h, API version 3)
  * has no place after the upscaler and hands a plugin nothing of a frame, so NR has to be the
  * upscaler: a provider of the kind OptiProvider_Ffx, whose five FidelityFX functions OptiScaler asks
- * for by name and calls as it would a DLL's. They are nr_ffx.c's: each call goes on to a real FSR,
- * and after its dispatch NR's answer goes into its output.
+ * for by name and calls as it would a DLL's. "NR + FSR"'s are nr_ffx.c's: each call goes on to a real
+ * FSR, and after its dispatch NR's answer goes into its output. "NR + XeSS"'s make XeSS's calls of
+ * them (below), there being no kind for XeSS.
  *
- * Which FSR. OptiScaler's own amd_fidelityfx_upscaler_dx12.dll, as a copy of the file under a name of
- * NR's, loaded by this plugin. The module OptiScaler has loaded cannot be called: where the game
- * brings no DLL of that name, OptiScaler detours its own one's exports to take a game's FSR calls, so
- * a dispatch made from here would come back to it as the game's, and it would hand that to its
- * upscaler, this one, without end. Nor can the copy keep the name: OptiScaler's LoadLibrary hooks
- * answer the FidelityFX SDK's names, whatever the folder, with the module it has. What it patches in
- * its own module, the choice of FSR 4's model and preset, is not in the copy.
+ * Which FSR and XeSS. OptiScaler's own amd_fidelityfx_upscaler_dx12.dll and libxess.dll, each as a
+ * copy of the file under a name of NR's, loaded by this plugin. The modules OptiScaler has loaded
+ * cannot be called: where the game brings no DLL of that name, OptiScaler detours its own one's
+ * exports to take a game's calls, so a dispatch made from here would come back to it as the game's,
+ * and it would hand that to its upscaler, this one, without end. Nor can a copy keep the name:
+ * OptiScaler's LoadLibrary hooks answer these names, whatever the folder, with the module it has.
+ * What it patches in its own FSR, the choice of FSR 4's model and preset, is not in the copy.
  *
  * When. OptiScaler loads its plugins and calls OptiPluginInit inside its own DllMain, so nothing there
- * loads a DLL, waits or starts a thread: the settings are read, the upscaler and the tab registered.
- * FSR is copied and loaded, and the process claimed for this proxy (`another_proxy`), when OptiScaler
- * first asks for one of the functions, which it does once "NR + FSR" is picked. Installed and not
- * picked, the plugin leaves the game alone, and any other of NR's proxies in it.
+ * loads a DLL, waits or starts a thread: the settings are read, the upscalers and the tab registered.
+ * A DLL is copied and loaded when OptiScaler first asks for a function of its upscaler, which it does
+ * once that is picked, and the process is claimed for this proxy (`another_proxy`) with the first.
+ * Installed and not picked, the plugin leaves the game alone, and any other of NR's proxies in it.
  *
  * Where. OptiScaler\plugins\dlss-nr.asi, and beside it the folder OptiScaler\plugins\dlss-nr with the
- * rest of NR's: nr-xess.txt and nr-xess.log, as beside the proxies, and the copy of FSR.
+ * rest of NR's: nr-xess.txt and nr-xess.log, as beside the proxies, and the copies.
  *
  * The tab moves the daemon's own settings through the panel's bridge (nr_menu_bridge.c): a change goes
  * to the daemon at once as the bridge's live preview and lasts until the game closes, and Save writes
@@ -37,8 +38,6 @@
 #include "nr_menu.h"
 #include "nr_menu_bridge.h"
 #include "optiscaler_plugin.h"
-
-#define PROVIDER "NR + FSR"
 
 static const OptiPluginApi *opti;
 static OptiPlugin *plugin;
@@ -62,29 +61,51 @@ static const char *path_said(const wchar_t *path, char *out, int size)
 	return WideCharToMultiByte(CP_UTF8, 0, path, -1, out, size, NULL, NULL) > 0 ? out : "(a path that does not fit)";
 }
 
-/* ---- The upscaler: OptiScaler's FSR, and NR after it ---- */
+/* ---- The two upscalers: OptiScaler's own, each from a copy, and NR after it ---- */
 
-#define FSR_DLL L"amd_fidelityfx_upscaler_dx12.dll"
-#define FSR_COPY L"amd_fidelityfx_upscaler_dx12_nr_orig.dll"
+static const char *take_xess(HMODULE module), *take_fsr(HMODULE module);
 
-enum { FSR_UNASKED, FSR_LOADED, FSR_MISSING };
-static struct {
-	SRWLOCK lock;
+enum { NR_XESS, NR_FSR, PROVIDERS };
+enum { UNASKED, LOADED, MISSING };
+static struct provider {
+	const char *name, *upscaler;             /* in OptiScaler's list; what NR comes after */
+	const wchar_t *dll, *copy;               /* OptiScaler's file, and the name its copy goes by */
+	const char *(*take)(HMODULE module);     /* the copy's functions; what is wrong with it, or NULL */
 	volatile LONG state;
-	char why[320];       /* FSR_MISSING's reason, for the tab */
-} fsr = { SRWLOCK_INIT, FSR_UNASKED, "" };
+	char why[320];                           /* MISSING's reason, for the tab */
+} providers[PROVIDERS] = {
+	{ "NR + XeSS", "XeSS", L"libxess.dll", L"libxess_nr_orig.dll", take_xess, UNASKED, "" },
+	{ "NR + FSR", "FSR", L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_upscaler_dx12_nr_orig.dll", take_fsr,
+	  UNASKED, "" },
+};
+static SRWLOCK providers_lock = SRWLOCK_INIT;
+static struct provider *volatile picked;         /* the one OptiScaler asked or called last; NULL for neither */
 
-/* OptiScaler's FSR by its full path, into `path`: the module its LoadLibrary hook answers the SDK's
- * name with, the one it uses itself whatever OptiScaler.ini names; where nothing answers, the file in
- * the folder above the plugins', which is OptiScaler's own. */
-static int find_fsr(wchar_t *path, DWORD size)
+static void now_picked(int which)
 {
-	HMODULE module = LoadLibraryExW(FSR_DLL, NULL, 0);
-	DWORD length = module ? GetModuleFileNameW(module, path, size) : 0;
+	picked = &providers[which];
+	upscaler = providers[which].upscaler;
+}
+
+/* OptiScaler's DLL by its full path, into `path`: the module its LoadLibrary hook answers the name
+ * with, the one it uses itself whatever OptiScaler.ini names; where nothing answers, the file in the
+ * folder above the plugins', which is OptiScaler's own. Where NR's XeSS proxy was set up there before
+ * the plugin, that file is NR's, and the one meant is what it stands in front of, by the same name as
+ * the copy's: a copy of the proxy would load itself. */
+static int find_dll(const struct provider *p, wchar_t path[MAX_PATH])
+{
+	HMODULE module = LoadLibraryExW(p->dll, NULL, 0);
+	DWORD length = module ? GetModuleFileNameW(module, path, MAX_PATH) : 0;
 	if (module) FreeLibrary(module);
-	if (length && length < size) return 1;
-	int written = _snwprintf(path, size, L"%ls..\\%ls", plugins_folder, FSR_DLL);
-	return written > 0 && (DWORD)written < size && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+	if (!length || length >= MAX_PATH) {
+		int written = _snwprintf(path, MAX_PATH, L"%ls..\\%ls", plugins_folder, p->dll);
+		if (written <= 0 || written >= MAX_PATH || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return 0;
+	}
+	wchar_t behind[MAX_PATH];
+	const wchar_t *slash = wcsrchr(path, L'\\');
+	int written = slash ? _snwprintf(behind, MAX_PATH, L"%.*ls%ls", (int)(slash + 1 - path), path, p->copy) : 0;
+	if (written > 0 && written < MAX_PATH && GetFileAttributesW(behind) != INVALID_FILE_ATTRIBUTES) wcscpy(path, behind);
+	return 1;
 }
 
 /* Whether `copy` is `original` as it now is, by its size and its time of writing, which CopyFile keeps. */
@@ -96,66 +117,81 @@ static int same_file(const wchar_t *original, const wchar_t *copy)
 		&& a.nFileSizeHigh == b.nFileSizeHigh && !CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime);
 }
 
-/* 0 with `fsr.why` when FSR cannot be had. */
-static int load_fsr(void)
+/* 0 with `p->why` when the upscaler cannot be had. */
+static int load_copy(struct provider *p)
 {
 	wchar_t original[MAX_PATH], copy[MAX_PATH + 64];
-	if (!find_fsr(original, MAX_PATH)) {
-		snprintf(fsr.why, sizeof fsr.why, "OptiScaler's %ls is not in its folder", FSR_DLL);
+	if (!find_dll(p, original)) {
+		snprintf(p->why, sizeof p->why, "OptiScaler's %ls is not in its folder", p->dll);
 		return 0;
 	}
-	_snwprintf(copy, MAX_PATH + 64, L"%ls%ls", here, FSR_COPY);
+	_snwprintf(copy, MAX_PATH + 64, L"%ls%ls", here, p->copy);
 	if (!same_file(original, copy) && !CopyFileW(original, copy, FALSE)) {
 		DWORD error = GetLastError();
 		if (GetFileAttributesW(copy) == INVALID_FILE_ATTRIBUTES) {
-			snprintf(fsr.why, sizeof fsr.why, "%ls could not be copied into NR's folder (error %lu)", FSR_DLL,
-				 error);
+			snprintf(p->why, sizeof p->why, "%ls could not be copied into NR's folder (error %lu)", p->dll, error);
 			return 0;
 		}
 		/* held by another game that runs from here, or read-only */
 		tell(OptiLog_Warn, "%ls has changed and could not be copied (error %lu); the copy from before it runs",
-		     FSR_DLL, error);
+		     p->dll, error);
 	}
 	HMODULE module = LoadLibraryExW(copy, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-	if (module) take_functions(module);
-	else snprintf(fsr.why, sizeof fsr.why, "%ls could not be loaded (error %lu)", FSR_COPY, GetLastError());
-	if (!module) return 0;
-	if (!ffx.create || !ffx.destroy || !ffx.configure || !ffx.query || !ffx.dispatch) {
-		snprintf(fsr.why, sizeof fsr.why, "%ls has not the FidelityFX API's five functions", FSR_COPY);
+	if (!module) {
+		snprintf(p->why, sizeof p->why, "%ls could not be loaded (error %lu)", p->copy, GetLastError());
+		return 0;
+	}
+	const char *wrong = p->take(module);
+	if (wrong) {
+		snprintf(p->why, sizeof p->why, "%ls %s", p->copy, wrong);
 		return 0;
 	}
 	char from[MAX_PATH * 3], to[MAX_PATH * 3];
-	say("FSR is %s, a copy of %s\n", path_said(copy, to, sizeof to), path_said(original, from, sizeof from));
+	say("%s is %s, a copy of %s\n", p->upscaler, path_said(copy, to, sizeof to), path_said(original, from, sizeof from));
 	return 1;
 }
 
-/* Once, when OptiScaler first asks for a function: FSR, and this proxy's place in the process. */
-static int take_fsr(void)
+/* This DLL's place in the process, once, whichever upscaler is picked first. */
+static void take_process(void)
 {
-	AcquireSRWLockExclusive(&fsr.lock);
-	if (fsr.state == FSR_UNASKED) {
-		upscaler = "FSR";
-		int loaded = load_fsr();
-		if (!loaded) {
-			tell(OptiLog_Error, PROVIDER " cannot be used: %s", fsr.why);
-		} else if (another_proxy()) {
-			passive = 1;
-			tell(OptiLog_Warn, "another of NR's DLLs is in this process already, so " PROVIDER " is FSR alone");
-		} else {
-			build_tables();
-			nr_split_set_log(say_line);
-			if (config.cut != AFTER) say("mode=before, deferred and carry are for XeSS; FSR gets NR after it\n");
-			config.cut = AFTER;
-			tell(OptiLog_Info, PROVIDER " is picked: NR after OptiScaler's FSR, process %lu", GetCurrentProcessId());
-		}
-		InterlockedExchange(&fsr.state, loaded ? FSR_LOADED : FSR_MISSING);
+	static int taken;
+	if (taken++) return;
+	if (another_proxy()) {
+		passive = 1;
+		tell(OptiLog_Warn, "another of NR's DLLs is in this process already, so the upscalers of this one are "
+		     "without NR");
+		return;
 	}
-	int loaded = fsr.state == FSR_LOADED;
-	ReleaseSRWLockExclusive(&fsr.lock);
+	build_tables();
+	nr_split_set_log(say_line);
+	if (config.cut != AFTER) say("mode=before, deferred and carry are the XeSS proxy's; here NR comes after the upscaler\n");
+	config.cut = AFTER;
+}
+
+/* Once for each, when OptiScaler first asks for a function of it. */
+static int take_provider(struct provider *p)
+{
+	AcquireSRWLockExclusive(&providers_lock);
+	if (p->state == UNASKED) {
+		int loaded = load_copy(p);
+		if (loaded) take_process();
+		if (!loaded) tell(OptiLog_Error, "%s cannot be used: %s", p->name, p->why);
+		else if (!passive)
+			tell(OptiLog_Info, "%s is picked: NR after OptiScaler's %s, process %lu", p->name, p->upscaler,
+			     GetCurrentProcessId());
+		InterlockedExchange(&p->state, loaded ? LOADED : MISSING);
+	}
+	int loaded = p->state == LOADED;
+	ReleaseSRWLockExclusive(&providers_lock);
 	return loaded;
 }
 
-/* ffxQueryDescGetVersions, as AMD's ffx_api.h lays it out */
+/* ffxCreateBackendDX12Desc and ffxQueryDescGetVersions, as AMD's ffx_api_dx12.h and ffx_api.h have them */
+#define FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12 2u
+struct ffx_backend_dx12 {
+	ffxApiHeader header;
+	void *device;
+};
 #define FFX_API_QUERY_DESC_TYPE_GET_VERSIONS 4u
 struct ffx_get_versions {
 	ffxApiHeader header;
@@ -165,9 +201,24 @@ struct ffx_get_versions {
 	const char **names;
 };
 
+/* ---- "NR + FSR": nr_ffx.c's five functions ---- */
+
+static const char *take_fsr(HMODULE module)
+{
+	take_functions(module);
+	return ffx.create && ffx.destroy && ffx.configure && ffx.query && ffx.dispatch ? NULL
+		: "has not the FidelityFX API's five functions";
+}
+
+static ffxReturnCode_t fsr_create(ffxContext *context, ffxApiHeader *desc, const ffxAllocationCallbacks *memory)
+{
+	now_picked(NR_FSR);
+	return ffxCreateContext(context, desc, memory);
+}
+
 /* ffxQuery, and once in the log the versions FSR has for this GPU: OptiScaler asks for them before
  * it makes a context, and takes the first unless its FFX upscaler option names another. */
-static ffxReturnCode_t query_said(ffxContext *context, ffxApiHeader *desc)
+static ffxReturnCode_t fsr_query(ffxContext *context, ffxApiHeader *desc)
 {
 	ffxReturnCode_t result = ffxQuery(context, desc);
 	static volatile LONG said;
@@ -184,20 +235,292 @@ static ffxReturnCode_t query_said(ffxContext *context, ffxApiHeader *desc)
 	return result;
 }
 
-/* The provider's functions by the names a FidelityFX DLL exports them under. None when there is no
- * FSR to call, which OptiScaler tells the player and falls back from. */
+static ffxReturnCode_t fsr_dispatch(ffxContext *context, const ffxApiHeader *desc)
+{
+	now_picked(NR_FSR);
+	return ffxDispatch(context, desc);
+}
+
+/* ---- "NR + XeSS": the five functions over XeSS's ----
+ *
+ * OptiScaler hands its FSR and its XeSS the same things (FFXFeature_Dx12.cpp and XeSSFeature_Dx12.cpp
+ * at 7e008081), so the pictures, the vectors with their scale, the jitter and the reset go across as
+ * they are. What does not:
+ *   - the version. OptiScaler sends a FidelityFX upscaler FSR's tuning from version 3.1.1 on, so the
+ *     one version listed here is XeSS's own, 2.0.2.
+ *   - pre-exposure. FSR divides its colour by it and multiplies by the exposure texture. XeSS
+ *     multiplies by the texture and by xessSetExposureMultiplier's number, which is 1 over it. Under
+ *     auto-exposure XeSS finds the light's scale as the light comes: there it gets no multiplier,
+ *     which would go on top of what XeSS found.
+ *   - the reactive mask is XeSS's responsive one. Whether there is one XeSS settles at init: it is
+ *     told there is, and a frame without gets a mask of zeros.
+ *   - the quality preset, which XeSS is told at init and OptiScaler tells no FidelityFX upscaler, nor
+ *     the size of the render before the first frame. Ultra Performance is documented for inputs of
+ *     1.0x to 3.0x, which holds every other preset's range.
+ *   - sharpening, of which XeSS has none. The tab says where OptiScaler has its own.
+ * Measured on 20 frames of a moving picture, XeSS 2.0.2 on the Arc 140V, 2026-12-28: a mask of zeros
+ * and no mask give the same output to the bit (the mask costs XeSS 0.25 ms at 1080p), so do all seven
+ * presets, and so does an exposure whether it comes by the texture, by the multiplier or by both.
+ * tests/dx12/test_nr_opti.c compares the plugin's output with XeSS's own the same way. */
+
+/* More of xess.h, beside what nr_xess.c has of it */
+struct xess_version { uint16_t major, minor, patch, reserved; };
+#define XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK 8u
+#define XESS_INIT_FLAG_LDR_INPUT_COLOR 64u
+#define XESS_QUALITY_SETTING_ULTRA_PERFORMANCE 100
+#define XESS_LOGGING_LEVEL_ERROR 3
+typedef xess_result_t (*version_fn)(struct xess_version *);
+typedef xess_result_t (*multiplier_fn)(xess_context_handle_t, float);
+typedef xess_result_t (*logging_fn)(xess_context_handle_t, int level, void (*said)(const char *message, int level));
+
+static struct {
+	version_fn get_version;
+	multiplier_fn set_exposure_multiplier;
+	logging_fn set_logging_callback;
+	char version[24];
+	int float_mask;      /* a mask of floats is taken from 2.0.1 on; before that, none is given */
+} intel;
+
+/* A FidelityFX context OptiScaler asked for, which is XeSS's. */
+struct xess_upscale {
+	xess_context_handle_t xess;      /* NULL where it could not be made again */
+	ID3D12Device *device;            /* the game's, which outlives it */
+	uint32_t made;                   /* the FidelityFX context's flags */
+	uint32_t flags;                  /* XeSS's, and the output's size, of its init */
+	xess_2d_t output;
+	ID3D12Resource *no_mask;         /* zeros, for a frame with no mask */
+	int dispatches;                  /* the first is said in the log, and one with another result */
+	xess_result_t result;
+};
+static volatile LONG xess_contexts;      /* made and not given back */
+static volatile float unsharpened;       /* the sharpness the newest frame asked for and did not get */
+
+static const char *take_xess(HMODULE module)
+{
+	real_create_context = (create_context_fn)(void *)GetProcAddress(module, "xessD3D12CreateContext");
+	real_destroy_context = (destroy_context_fn)(void *)GetProcAddress(module, "xessDestroyContext");
+	real_init = (init_fn)(void *)GetProcAddress(module, "xessD3D12Init");
+	real_execute = (execute_fn)(void *)GetProcAddress(module, "xessD3D12Execute");
+	real_velocity_scale = (scale_fn)(void *)GetProcAddress(module, "xessSetVelocityScale");
+	intel.get_version = (version_fn)(void *)GetProcAddress(module, "xessGetVersion");
+	intel.set_exposure_multiplier = (multiplier_fn)(void *)GetProcAddress(module, "xessSetExposureMultiplier");
+	intel.set_logging_callback = (logging_fn)(void *)GetProcAddress(module, "xessSetLoggingCallback");
+	struct xess_version v = { 0 };
+	if (!real_create_context || !real_destroy_context || !real_init || !real_execute || !real_velocity_scale
+	    || !intel.get_version || !intel.set_exposure_multiplier || intel.get_version(&v))
+		return "has not the XeSS functions this needs";
+	snprintf(intel.version, sizeof intel.version, "%u.%u.%u", v.major, v.minor, v.patch);
+	say("XeSS's version here: %s\n", intel.version);
+	intel.float_mask = v.major > 2 || (v.major == 2 && (v.minor || v.patch >= 1));
+	return NULL;
+}
+
+/* XeSS's own word on an error, which its return codes do not name. */
+static void xess_said(const char *message, int level)
+{
+	static char last[256];
+	(void)level;
+	if (!message || !strncmp(last, message, sizeof last - 1)) return;
+	snprintf(last, sizeof last, "%s", message);
+	say("XeSS says: %s\n", message);
+}
+
+static uint32_t xess_flags(uint32_t made, int exposure_texture)
+{
+	uint32_t flags = intel.float_mask ? XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK : 0;
+	if (!(made & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)) flags |= XESS_INIT_FLAG_LDR_INPUT_COLOR;
+	if (made & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) flags |= XESS_INIT_FLAG_HIGH_RES_MV;
+	if (made & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) flags |= XESS_INIT_FLAG_JITTERED_MV;
+	if (made & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) flags |= XESS_INIT_FLAG_INVERTED_DEPTH;
+	if (made & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) flags |= XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
+	else if (exposure_texture) flags |= XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE;
+	return flags;
+}
+
+/* XeSS's context for `c`, with its flags and for its output. */
+static xess_result_t make_xess(struct xess_upscale *c)
+{
+	xess_result_t result = real_create_context(c->device, &c->xess);
+	if (result == 0) {
+		if (intel.set_logging_callback) intel.set_logging_callback(c->xess, XESS_LOGGING_LEVEL_ERROR, xess_said);
+		const xess_d3d12_init_params_t init = { .outputResolution = c->output,
+			.qualitySetting = XESS_QUALITY_SETTING_ULTRA_PERFORMANCE, .initFlags = c->flags };
+		result = xessD3D12Init(c->xess, &init);
+		if (result) real_destroy_context(c->xess);
+	}
+	if (!result) return 0;
+	c->xess = NULL;
+	tell(OptiLog_Error, "XeSS %s makes no context for a %ux%u output (%d)", intel.version, c->output.x, c->output.y, result);
+	return result;
+}
+
+static ffxReturnCode_t xess_create(ffxContext *context, ffxApiHeader *desc, const ffxAllocationCallbacks *memory)
+{
+	(void)memory;
+	now_picked(NR_XESS);
+	const struct ffx_create_upscale *upscale = NULL;
+	ID3D12Device *device = NULL;
+	for (const ffxApiHeader *h = desc; h; h = h->pNext) {
+		if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE) upscale = (const void *)h;
+		else if (h->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12) device = ((const struct ffx_backend_dx12 *)h)->device;
+	}
+	if (!context || !upscale || !device) return FFX_API_RETURN_ERROR_PARAMETER;
+	/* XeSS makes no picture smaller. Told so, OptiScaler asks for one of the render's size and
+	 * brings that down itself. */
+	if (upscale->max_render.width > upscale->max_upscale.width || upscale->max_render.height > upscale->max_upscale.height) {
+		say("XeSS does not take a render of up to %ux%u down to %ux%u\n", upscale->max_render.width,
+		    upscale->max_render.height, upscale->max_upscale.width, upscale->max_upscale.height);
+		return FFX_API_RETURN_ERROR_PARAMETER;
+	}
+	struct xess_upscale *c = calloc(1, sizeof *c);
+	if (!c) return FFX_API_RETURN_ERROR_MEMORY;
+	c->device = device;
+	c->made = upscale->flags;
+	c->flags = xess_flags(upscale->flags, 1);
+	c->output.x = upscale->max_upscale.width;
+	c->output.y = upscale->max_upscale.height;
+	if (intel.float_mask) {
+		/* a new resource's memory is zeros */
+		const D3D12_RESOURCE_DESC mask = { .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+			.Width = upscale->max_render.width, .Height = upscale->max_render.height, .DepthOrArraySize = 1,
+			.MipLevels = 1, .Format = DXGI_FORMAT_R8_UNORM, .SampleDesc = { 1, 0 } };
+		c->no_mask = own_make(device, &mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	}
+	if ((intel.float_mask && !c->no_mask) || make_xess(c)) {
+		if (c->no_mask) ID3D12Resource_Release(c->no_mask);
+		free(c);
+		return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+	}
+	InterlockedIncrement(&xess_contexts);
+	*context = c;
+	return FFX_API_RETURN_OK;
+}
+
+/* OptiScaler gives a context back once the GPU is done with it, and so with those of XeSS's that were
+ * let go before it; with the last one they go too. */
+static ffxReturnCode_t xess_destroy(ffxContext *context, const ffxAllocationCallbacks *memory)
+{
+	(void)memory;
+	struct xess_upscale *c = context ? *context : NULL;
+	if (!c) return FFX_API_RETURN_ERROR_PARAMETER;
+	if (c->xess) real_destroy_context(c->xess);
+	if (c->no_mask) ID3D12Resource_Release(c->no_mask);
+	free(c);
+	*context = NULL;
+	if (InterlockedDecrement(&xess_contexts) == 0)
+		for (int i = 0; i < OWN_RETIRED; i++) own_let_go(i);
+	return FFX_API_RETURN_OK;
+}
+
+static ffxReturnCode_t xess_configure(ffxContext *context, const ffxApiHeader *desc)
+{
+	(void)context;
+	(void)desc;
+	return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;   /* FSR's tuning, which XeSS has none of */
+}
+
+/* The one version, XeSS's: the count when the arrays are not given, then its id and name into them. */
+static ffxReturnCode_t xess_query(ffxContext *context, ffxApiHeader *desc)
+{
+	(void)context;
+	const struct ffx_get_versions *q = (const void *)desc;
+	if (!desc || desc->type != FFX_API_QUERY_DESC_TYPE_GET_VERSIONS) return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+	if (!q->count) return FFX_API_RETURN_ERROR_PARAMETER;
+	if (*q->count) {
+		if (q->ids) q->ids[0] = 1;
+		if (q->names) q->names[0] = intel.version;
+	}
+	*q->count = 1;
+	return FFX_API_RETURN_OK;
+}
+
+static ffxReturnCode_t xess_dispatch(ffxContext *context, const ffxApiHeader *desc)
+{
+	struct xess_upscale *c = context ? *context : NULL;
+	const struct ffx_dispatch_upscale *d = (const void *)desc;
+	if (!c || !d) return FFX_API_RETURN_ERROR_PARAMETER;
+	if (desc->type != FFX_API_DISPATCH_DESC_TYPE_UPSCALE) return FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE;
+	ID3D12GraphicsCommandList *list = d->command_list;
+	if (!list || !d->colour.resource || !d->output.resource) return FFX_API_RETURN_ERROR_PARAMETER;
+	now_picked(NR_XESS);
+	upscales++;
+	handed = d->colour.resource;
+	cut_now = 0;
+	look_at_trigger();
+
+	/* What XeSS settles at init can change from one FidelityFX dispatch to the next: the output's
+	 * size, and whether an exposure texture comes. Then it is made again, and the one before it let
+	 * go once the GPU is past its last frame. */
+	own_collect();
+	const uint32_t flags = xess_flags(c->made, d->exposure.resource != NULL);
+	const xess_2d_t output = { d->upscale_size.width ? d->upscale_size.width : c->output.x,
+				   d->upscale_size.height ? d->upscale_size.height : c->output.y };
+	if (!c->xess || flags != c->flags || output.x != c->output.x || output.y != c->output.y) {
+		own_retire(NULL, c->xess);
+		c->flags = flags;
+		c->output = output;
+		if (make_xess(c)) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+	}
+	const float from_pre_exposure = d->pre_exposure > 0 ? 1 / d->pre_exposure : 1;
+	const int texture = (flags & XESS_INIT_FLAG_EXPOSURE_SCALE_TEXTURE) != 0;
+	xess.flags = flags;
+	xess.output = output;
+	xess.jitter[0] = xess.jitter[1] = 1;
+	xess.multiplier = texture ? from_pre_exposure : 1;
+	const xess_d3d12_execute_params_t p = {
+		.pColorTexture = d->colour.resource,
+		.pVelocityTexture = d->motion.resource,
+		.pDepthTexture = d->depth.resource,
+		.pExposureScaleTexture = texture ? d->exposure.resource : NULL,
+		.pResponsivePixelMaskTexture = !intel.float_mask ? NULL : d->reactive.resource ? d->reactive.resource : c->no_mask,
+		.pOutputTexture = d->output.resource,
+		.jitterOffsetX = d->jitter.x, .jitterOffsetY = d->jitter.y,
+		/* read where neither the texture nor XeSS itself gives the exposure: then it is 1, as FSR takes it */
+		.exposureScale = texture || (flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) ? 1 : from_pre_exposure,
+		.resetHistory = d->reset,
+		.inputWidth = d->render_size.width, .inputHeight = d->render_size.height,
+	};
+	xessSetVelocityScale(c->xess, d->motion_scale.x, d->motion_scale.y);
+	intel.set_exposure_multiplier(c->xess, xess.multiplier);
+	const xess_result_t result = real_execute(c->xess, list, &p);
+	unsharpened = d->sharpening ? d->sharpness : 0;
+	const int first = c->dispatches++ == 0;
+	if (first || result != c->result)
+		say("XeSS dispatch on context %p: render %ux%u, output %ux%u, output state 0x%x, vectors state 0x%x and "
+		    "scale (%g, %g), pre-exposure %g, exposure texture %s, mask %s, sharpening %d (%g), flags 0x%x -> %d\n",
+		    (void *)c, p.inputWidth, p.inputHeight, output.x, output.y, d->output.state, d->motion.state, d->motion_scale.x,
+		    d->motion_scale.y, d->pre_exposure, d->exposure.resource ? "given" : "none",
+		    d->reactive.resource ? "given" : "none", d->sharpening, d->sharpness, d->flags, result);
+	c->result = result;
+	if (result) return FFX_API_RETURN_ERROR;
+	if (passive || nr.broken || !config.enabled || !trigger_on) return FFX_API_RETURN_OK;
+
+	/* XeSS's work is in the list, and NR's comes after it, as in nr_xess.c's xessD3D12Execute.
+	 * OptiScaler hands the inputs and the output in the states XeSS wants them in. */
+	const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+	if (colour_taken(c->made, d, first) && exposure_watch(list, &p, read) && light_watch(list, &p, 1))
+		after_upscale(list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read, read,
+			      (flags & XESS_INIT_FLAG_INVERTED_DEPTH) != 0);
+	return FFX_API_RETURN_OK;
+}
+
+/* A provider's functions by the names a FidelityFX DLL exports them under. None when there is no
+ * upscaler to call, which OptiScaler tells the player and falls back from. */
 static void *provider_function(void *user, const char *name)
 {
-	(void)user;
-	static const struct { const char *name; void *function; } functions[] = {
-		{ "ffxCreateContext", (void *)ffxCreateContext },
-		{ "ffxDestroyContext", (void *)ffxDestroyContext },
-		{ "ffxConfigure", (void *)ffxConfigure },
-		{ "ffxQuery", (void *)query_said },
-		{ "ffxDispatch", (void *)ffxDispatch },
+	struct provider *p = user;
+	static const struct { const char *name; void *function[PROVIDERS]; } functions[] = {
+		{ "ffxCreateContext", { (void *)xess_create, (void *)fsr_create } },
+		{ "ffxDestroyContext", { (void *)xess_destroy, (void *)ffxDestroyContext } },
+		{ "ffxConfigure", { (void *)xess_configure, (void *)ffxConfigure } },
+		{ "ffxQuery", { (void *)xess_query, (void *)fsr_query } },
+		{ "ffxDispatch", { (void *)xess_dispatch, (void *)fsr_dispatch } },
 	};
 	for (size_t i = 0; name && i < sizeof functions / sizeof functions[0]; i++)
-		if (!strcmp(name, functions[i].name)) return take_fsr() ? functions[i].function : NULL;
+		if (!strcmp(name, functions[i].name)) {
+			now_picked((int)(p - providers));
+			return take_provider(p) ? functions[i].function[p - providers] : NULL;
+		}
 	return NULL;
 }
 
@@ -227,7 +550,7 @@ static struct {
 static struct {
 	ULONGLONG at;
 	uint64_t upscales, frames, network_us, reported;
-	int used;                    /* FSR's dispatches came since the look before */
+	int used;                    /* dispatches came since the look before */
 	double rate, network_ms;     /* NR's frames a second, and the network's time in each; 0: not known */
 } look;
 
@@ -254,7 +577,7 @@ static void take_look(ULONGLONG now)
 /* Whether OptiScaler upscales with a context of ours: one made and not given back. */
 static int have_context(void)
 {
-	int have = 0;
+	int have = xess_contexts > 0;
 	AcquireSRWLockShared(&contexts_lock);
 	for (int i = 0; i < FFX_CONTEXTS; i++) have |= contexts[i].context != NULL;
 	ReleaseSRWLockShared(&contexts_lock);
@@ -265,16 +588,18 @@ enum { PLAIN, GOOD, WAITING };
 
 static int status_line(char *text, size_t size)
 {
-	if (fsr.state == FSR_MISSING) {
-		snprintf(text, size, PROVIDER " cannot be used: %s.", fsr.why);
+	const struct provider *p = picked;
+	if (p && p->state == MISSING) {
+		snprintf(text, size, "%s cannot be used: %s.", p->name, p->why);
 		return WAITING;
 	}
-	if (passive) {
-		snprintf(text, size, "Another of NR's DLLs works in this game already, so this one is FSR alone.");
+	if (p && passive) {
+		snprintf(text, size, "Another of NR's DLLs works in this game already, so this one is %s alone.", p->upscaler);
 		return WAITING;
 	}
-	if (fsr.state == FSR_UNASKED || !have_context()) {
-		snprintf(text, size, "Not in use. Choose \"" PROVIDER "\" among OptiScaler's upscalers.");
+	if (!p || !have_context()) {
+		snprintf(text, size, "Not in use. Choose \"%s\" or \"%s\" among OptiScaler's upscalers.",
+			 providers[NR_XESS].name, providers[NR_FSR].name);
 		return PLAIN;
 	}
 	if (!look.used) {
@@ -286,7 +611,7 @@ static int status_line(char *text, size_t size)
 		return WAITING;
 	}
 	if (!config.enabled || !trigger_on) {
-		snprintf(text, size, "Off: the game gets FSR's picture as it is.");
+		snprintf(text, size, "Off: the game gets %s's picture as it is.", p->upscaler);
 		return PLAIN;
 	}
 	/* written by the game's thread and the worker's: a copy, ended whatever it caught */
@@ -294,7 +619,7 @@ static int status_line(char *text, size_t size)
 	memcpy(said, cut.said, sizeof said);
 	said[sizeof said - 1] = '\0';
 	if (said[0] || !cut.answered) {
-		snprintf(text, size, "FSR alone for now: %s.", said[0] ? said : "NR is starting");
+		snprintf(text, size, "%s alone for now: %s.", p->upscaler, said[0] ? said : "NR is starting");
 		return WAITING;
 	}
 	int n = snprintf(text, size, "On: %u frames answered, %u declined", cut.answered, cut.declined);
@@ -413,7 +738,12 @@ static void draw_tab(void *user)
 	opti->Disabled(live < 0);
 	if (opti->Checkbox("Enabled", &on)) panel_trigger_set(NULL, on);
 	opti->Disabled(false);
-	tooltip("DLSS 5 Neural Rendering on FSR's picture, before the game's interface is drawn. Off, FSR alone.");
+	const struct provider *p = picked;
+	const char *whose = p && have_context() ? p->upscaler : "the upscaler";
+	char hint[160];
+	snprintf(hint, sizeof hint, "DLSS 5 Neural Rendering on %s's picture, before the game's interface is drawn. "
+		 "Off, %s alone.", whose, whose);
+	tooltip(hint);
 	if (ready) {
 		draw_dial(&tab.render_scale);
 		draw_choice("profile");
@@ -448,6 +778,10 @@ static void draw_tab(void *user)
 	if (tone == GOOD) opti->TextColored(0.35f, 0.80f, 0.40f, 1, text);
 	else if (tone == WAITING) opti->TextColored(1, 0.75f, 0.20f, 1, text);
 	else opti->Text(text);
+	/* OptiScaler sharpens after its own XeSS, and after a FidelityFX upscaler only when told to */
+	if (p == &providers[NR_XESS] && look.used && unsharpened > 0 && have_context())
+		opti->TextDisabled("XeSS does not sharpen. For the sharpening the game asks for, pick RCAS as the Method "
+				   "under Sharpness in OptiScaler's menu.");
 }
 
 /* ---- The plugin ---- */
@@ -471,14 +805,19 @@ __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi *api, OptiPlugin *
 	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
 			   (LPCWSTR)(void *)&opti, &pinned);
 	read_settings(1);
-	if (!opti->RegisterProvider(plugin, PROVIDER, OptiProvider_Ffx, provider_function, NULL)) {
-		tell(OptiLog_Error, "OptiScaler refused the upscaler " PROVIDER);
-		return false;
+	say("OptiScaler's plugin, process %lu, plugin API version %u\n", GetCurrentProcessId(), opti->version);
+	int listed = 0;
+	for (int i = 0; i < PROVIDERS; i++) {
+		if (opti->RegisterProvider(plugin, providers[i].name, OptiProvider_Ffx, provider_function, &providers[i])) {
+			say("%s is in OptiScaler's upscaler list\n", providers[i].name);
+			listed++;
+		} else {
+			tell(OptiLog_Error, "OptiScaler refused the upscaler %s", providers[i].name);
+		}
 	}
+	if (!listed) return false;
 	if (!opti->RegisterTab(plugin, "NR", "DLSS 5 Neural Rendering on Intel Arc", draw_tab, NULL))
 		tell(OptiLog_Warn, "OptiScaler refused the NR tab");
-	say("OptiScaler's plugin, process %lu, plugin API version %u: " PROVIDER " is in its upscaler list\n",
-	    GetCurrentProcessId(), opti->version);
 	return true;
 }
 

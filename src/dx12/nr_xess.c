@@ -156,7 +156,8 @@ static struct {
 	uint32_t flags;      /* xessD3D12Init */
 	xess_2d_t output;
 	int quality;
-} xess = { { 1, 1 }, { 1, 1 }, 0, { 0, 0 }, 0 };
+	float multiplier;    /* xessSetExposureMultiplier, where this file knows of it: nr_opti.c's own */
+} xess = { { 1, 1 }, { 1, 1 }, 0, { 0, 0 }, 0, 1 };
 
 /* The upscaler this file stands in front of, for the log: XeSS, or FSR 3.1 in nr_ffx.c, which hands
  * the cut what FSR's calls say in XeSS's terms. */
@@ -941,9 +942,12 @@ static struct {
 	const uint8_t *mapped;
 	uint64_t copy[EXPOSURE_SLOTS];  /* the copy each slot holds, counted from 1; 0 for none */
 	DXGI_FORMAT format[EXPOSURE_SLOTS];
+	/* The multiplier of each slot's own execute (`xess.multiplier`), 1 over its frame's
+	 * pre-exposure: a game moves the two together, so a frame takes both of one frame's. */
+	float multiplier[EXPOSURE_SLOTS];
 	uint64_t copies, since, newest; /* copies recorded; the last before the init; the newest read */
 	int state;                      /* 0 none read since the init, 1 `value` read, 2 not readable: as 1 */
-	float value, said;              /* the newest texel read; the value last said in the log */
+	float value, said;              /* the newest texel read, multiplied; the value last said in the log */
 	int refused;                    /* a texture format said not readable, plus one */
 	int broken;                     /* no ring could be made: the exposure is taken as 1 */
 } game_exposure;
@@ -4662,16 +4666,21 @@ static void exposure_harvest(void)
 		memcpy(&done, game_exposure.mapped + (size_t)s * EXPOSURE_SLOT + 256, sizeof done);
 		if (done != (uint32_t)n) continue;
 		game_exposure.newest = n;
-		float value = exposure_texel(game_exposure.mapped + (size_t)s * EXPOSURE_SLOT, game_exposure.format[s]);
+		const float texel = exposure_texel(game_exposure.mapped + (size_t)s * EXPOSURE_SLOT, game_exposure.format[s]);
+		const float value = texel * game_exposure.multiplier[s];
 		if (!(value > 0) || value > 1e30f) {
-			if (game_exposure.said != -1) say("the game's exposure texture reads %g, which NR does not take\n", value);
+			if (game_exposure.said != -1) say("the game's exposure texture reads %g, which NR does not take\n", texel);
 			game_exposure.said = -1;
 			continue;
 		}
 		game_exposure.value = value;
 		game_exposure.state = 1;
 		if (!(game_exposure.said > 0) || value > 2 * game_exposure.said || 2 * value < game_exposure.said) {
-			say("the game's exposure texture reads %g: NR is shown the light at that exposure\n", value);
+			if (game_exposure.multiplier[s] == 1)
+				say("the game's exposure texture reads %g: NR is shown the light at that exposure\n", value);
+			else
+				say("the game's exposure texture reads %g and its colour is pre-exposed by %g: NR is shown the "
+				    "light at exposure %g\n", texel, 1 / game_exposure.multiplier[s], value);
 			game_exposure.said = value;
 		}
 	}
@@ -4706,6 +4715,7 @@ static void exposure_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *textu
 	uint64_t n = ++game_exposure.copies;
 	game_exposure.copy[s] = n;
 	game_exposure.format[s] = desc.Format;
+	game_exposure.multiplier[s] = xess.multiplier;
 	const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE;
 	D3D12_RESOURCE_BARRIER b = transition(texture, at, source);
 	if (at != source) ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &b);

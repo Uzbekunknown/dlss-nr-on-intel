@@ -54,7 +54,12 @@
 typedef void *ffxContext;
 typedef uint32_t ffxReturnCode_t;
 #define FFX_API_RETURN_OK 0u
+#define FFX_API_RETURN_ERROR 1u
+#define FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE 2u
+#define FFX_API_RETURN_ERROR_RUNTIME_ERROR 3u
 #define FFX_API_RETURN_NO_PROVIDER 4u
+#define FFX_API_RETURN_ERROR_MEMORY 5u
+#define FFX_API_RETURN_ERROR_PARAMETER 6u
 
 typedef struct ffxApiHeader {
 	uint64_t type;
@@ -308,6 +313,42 @@ bool OptiPluginInit(const void *api, void *plugin)
 }
 #endif
 
+/* Whether NR takes the colour of a dispatch of a context made with `made`; 0 says why. Non-linear
+ * colour is NR's only as a display picture, 8 bits a channel (nr_xess.c `display_kind`), which is
+ * taken as display-encoded whatever FSR was told, as XeSS's is with no flag to say: 8-bit linear
+ * light bands, and a game that upscales after its tone map need not set the flag. It is said at the
+ * context (FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) or at each dispatch
+ * (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB, which OptiScaler sets for FsrNonLinearSRGB); PQ
+ * (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ, OptiScaler's FsrNonLinearPQ) is an HDR signal's encoding,
+ * never a display picture of 8 bits, and NR has no inverse for it. */
+static int colour_taken(uint32_t made, const struct ffx_dispatch_upscale *d, int first)
+{
+	char why[160];
+	D3D12_RESOURCE_DESC output;
+	ID3D12Resource_GetDesc((ID3D12Resource *)d->output.resource, &output);
+	UINT texel;
+	int kind = kind_of(output.Format, &texel), display = kind >= 0 && display_kind(kind);
+	int non_linear = (made & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) != 0;
+	int srgb = (d->flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB) != 0;
+	if (d->flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) {
+		snprintf(why, sizeof why, "%s's colour is PQ-encoded (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ), which NR "
+			 "does not take", upscaler);
+		cut_said(why);
+		return 0;
+	}
+	if ((non_linear || srgb) && !display) {
+		snprintf(why, sizeof why, "%s's colour is non-linear (%s), and NR takes linear colour above 8 bits a "
+			 "channel", upscaler, non_linear ? "FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE"
+			 : "FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB");
+		cut_said(why);
+		return 0;
+	}
+	if (first && display && !non_linear && !srgb)
+		say("%s was told its colour is linear; its output, 8 bits a channel, is taken as display-encoded "
+		    "all the same\n", upscaler);
+	return 1;
+}
+
 /* After FSR's work on the list: the cut, NR's answer into FSR's output. */
 static void cut_after_fsr(ffxContext context, const struct ffx_dispatch_upscale *d, ID3D12GraphicsCommandList *list)
 {
@@ -330,35 +371,7 @@ static void cut_after_fsr(ffxContext context, const struct ffx_dispatch_upscale 
 		    upscaler, context, d->render_size.width, d->render_size.height, d->upscale_size.width,
 		    d->upscale_size.height, d->output.state, d->motion.state, d->motion_scale.x, d->motion_scale.y,
 		    d->pre_exposure, d->exposure.resource ? "given" : "none", d->sharpening, d->sharpness, d->flags);
-	/* Non-linear colour is NR's only as a display picture, 8 bits a channel (nr_xess.c `display_kind`),
-	 * which is taken as display-encoded whatever FSR was told, as XeSS's is with no flag to say: 8-bit
-	 * linear light bands, and a game that upscales after its tone map need not set the flag. It is
-	 * said at the context (FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) or at each dispatch
-	 * (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB, which OptiScaler sets for FsrNonLinearSRGB); PQ
-	 * (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ, OptiScaler's FsrNonLinearPQ) is an HDR signal's
-	 * encoding, never a display picture of 8 bits, and NR has no inverse for it. */
-	D3D12_RESOURCE_DESC output;
-	ID3D12Resource_GetDesc((ID3D12Resource *)d->output.resource, &output);
-	UINT texel;
-	int kind = kind_of(output.Format, &texel), display = kind >= 0 && display_kind(kind);
-	int non_linear = (made.flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE) != 0;
-	int srgb = (d->flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB) != 0;
-	if (d->flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ) {
-		snprintf(why, sizeof why, "%s's colour is PQ-encoded (FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ), which NR "
-			 "does not take", upscaler);
-		cut_said(why);
-		return;
-	}
-	if ((non_linear || srgb) && !display) {
-		snprintf(why, sizeof why, "%s's colour is non-linear (%s), and NR takes linear colour above 8 bits a "
-			 "channel", upscaler, non_linear ? "FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE"
-			 : "FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB");
-		cut_said(why);
-		return;
-	}
-	if (made.dispatches == 1 && display && !non_linear && !srgb)
-		say("%s was told its colour is linear; its output, 8 bits a channel, is taken as display-encoded "
-		    "all the same\n", upscaler);
+	if (!colour_taken(made.flags, d, made.dispatches == 1)) return;
 	if (output_at == (D3D12_RESOURCE_STATES)-1) {
 		snprintf(why, sizeof why, "%s's output is in state 0x%x, which NR does not know", upscaler,
 			 d->output.state);

@@ -80,9 +80,12 @@ rem A stand-in for a custom upscaler of OptiScaler v10's, which test_nr_xess put
 rem amd_fidelityfx_dx12.dll above in a custom upscaler's folder, as OptiScaler would find them.
 cl /nologo /O2 /W4 /std:c11 /TC /I"%TESTS%." /Fo:"%OUT%\test_ffx_original.obj" /Fe:"%OUT%\test_ffx_original.dll" /LD "%TESTS%test_ffx_original.c"
 if errorlevel 1 ( echo ERROR: test_ffx_original.dll failed & exit /b 1 )
+rem ... and one for OptiScaler's libxess.dll, which test_nr_opti hands the plugin.
+cl /nologo /O2 /W4 /std:c11 /TC /I"%TESTS%." /Fo:"%OUT%\test_xess_original.obj" /Fe:"%OUT%\test_xess_original.dll" /LD "%TESTS%test_xess_original.c"
+if errorlevel 1 ( echo ERROR: test_xess_original.dll failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /I"%TESTS%." /Fo:"%OUT%\test_nr_xess.obj" /Fe:"%OUT%\test_nr_xess.exe" "%TESTS%test_nr_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
 if errorlevel 1 ( echo ERROR: test_nr_xess.exe failed & exit /b 1 )
-rem OptiScaler's part, played to dlss-nr.asi, with the same stand-in for the upscaler.
+rem OptiScaler's part, played to dlss-nr.asi, with the two stand-ins for its upscalers.
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OPTI%." /I"%TESTS%." /Fo:"%OUT%\test_nr_opti.obj" /Fe:"%OUT%\test_nr_opti.exe" "%TESTS%test_nr_opti.c" /link d3d12.lib dxguid.lib
 if errorlevel 1 ( echo ERROR: test_nr_opti.exe failed & exit /b 1 )
 cl /nologo /O2 /W4 /std:c11 /TC /I"%OUT%" /I"%DX12%." /I"%IPC%." /I"%OVERLAY%." /I"%LAYER%." /Fo:"%OUT%\replay_nr_xess.obj" /Fe:"%OUT%\replay_nr_xess.exe" "%TESTS%replay_nr_xess.c" /link "%OUT%\nr_xess_split.obj" d3d12.lib dxguid.lib
@@ -93,7 +96,7 @@ if errorlevel 1 ( echo ERROR: proto_deferred_xess.exe failed & exit /b 1 )
 rem The panel over a swap chain of the test's own, through the probe and the hook, read back.
 cl /nologo /O2 /W4 /std:c11 /TC /I"%DX12%." /I"%OVERLAY%." /I"%LAYER%." /Fo:"%OUT%\test_xess_panel.obj" /Fe:"%OUT%\test_xess_panel.exe" "%TESTS%test_xess_panel.c" /link "%OUT%\nr_xess_split.obj" %PANEL% d3d12.lib dxgi.lib dxguid.lib user32.lib gdi32.lib
 if errorlevel 1 ( echo ERROR: test_xess_panel.exe failed & exit /b 1 )
-echo built %OUT%\libxess.dll, amd_fidelityfx_dx12.dll, dlss-nr.asi, nr_present_probe.exe, test_ffx_original.dll, test_nr_xess.exe, test_nr_opti.exe, replay_nr_xess.exe and test_xess_panel.exe
+echo built %OUT%\libxess.dll, amd_fidelityfx_dx12.dll, dlss-nr.asi, nr_present_probe.exe, test_ffx_original.dll, test_xess_original.dll, test_nr_xess.exe, test_nr_opti.exe, replay_nr_xess.exe and test_xess_panel.exe
 exit /b 0
 
 rem One pass: nr_xess.hlsl with the pass's name defined, upper-cased, to nr_xess_<pass>.h.
