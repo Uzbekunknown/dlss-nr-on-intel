@@ -814,6 +814,23 @@ static void run_stand_in_xess(const wchar_t *plugins, const wchar_t *folder, con
 	      "and pre-exposure doubled: XeSS's multiplier is %g, and NR's picture the same in that very frame (%.3f)",
 	      x->multiplier, next);
 
+	/* another scene: the exposure is the new one's two frames before the pre-exposure is */
+	int steady = 1;
+	for (int i = 0; i < 6; i++) {
+		static const float pre[6] = { 0.5f, 0.5f, 0.0005f, 0.0005f, 0.0005f, 0.0005f };
+		*(float *)exposure.mapped = 0.001f;
+		also.pre_exposure = pre[i];
+		answered = daemon.frames;
+		sent = frame(&context, in, 3, output, 1, read, 16);
+		next = red_of(read, output, width / 2, height / 2);
+		steady &= sent && daemon.frames == answered + 1 && fabs(next - middle) < 0.002
+			&& fabs(x->multiplier * pre[i] - 1) < 1e-4;
+	}
+	check(steady, "at a change of scene the two are apart by 1000 for two frames: XeSS is told so, and NR's picture stays "
+	      "(%.3f)", next);
+	*(float *)exposure.mapped = 1;
+	also.pre_exposure = 0.5f;
+
 	/* the tab, with XeSS under NR */
 	Sleep(1050);
 	frame(&context, in, 3, output, 1, read, 16);

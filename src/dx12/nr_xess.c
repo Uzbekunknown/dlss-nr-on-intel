@@ -942,12 +942,11 @@ static struct {
 	const uint8_t *mapped;
 	uint64_t copy[EXPOSURE_SLOTS];  /* the copy each slot holds, counted from 1; 0 for none */
 	DXGI_FORMAT format[EXPOSURE_SLOTS];
-	/* The multiplier of each slot's own execute (`xess.multiplier`), 1 over its frame's
-	 * pre-exposure: a game moves the two together, so a frame takes both of one frame's. */
-	float multiplier[EXPOSURE_SLOTS];
+	float multiplier[EXPOSURE_SLOTS]; /* `xess.multiplier` of the slot's own execute */
+	float read[EXPOSURE_SLOTS];     /* the texel last read from it, times that; 1 where none was since the init */
 	uint64_t copies, since, newest; /* copies recorded; the last before the init; the newest read */
 	int state;                      /* 0 none read since the init, 1 `value` read, 2 not readable: as 1 */
-	float value, said;              /* the newest texel read, multiplied; the value last said in the log */
+	float value, said;              /* the exposure in use (exposure_now); the value last said in the log */
 	int refused;                    /* a texture format said not readable, plus one */
 	int broken;                     /* no ring could be made: the exposure is taken as 1 */
 } game_exposure;
@@ -4656,6 +4655,27 @@ static float exposure_texel(const uint8_t *at, DXGI_FORMAT format)
 	return from_half(half);
 }
 
+/* The exposure NR is shown the light at, when `newest` has just been read. A game that pre-exposes its
+ * colour moves the texture and the pre-exposure together, so their product stays near 1 while a scene
+ * lasts; but the pre-exposure is the texture's of two or three frames before (Unreal Engine's: Hogwarts
+ * Legacy, 2026-12-28), and at a change of scene the two are of different scenes for as many frames: the
+ * product went through 0.003 and 718 in one loading. XeSS needs each frame's own, and is told it. NR
+ * takes one read a frame or two late, and would be shown black or white after every such change: it
+ * takes the middle one of the ring's, where a slot not read yet stands for 1. */
+static float exposure_now(float newest)
+{
+	float sorted[EXPOSURE_SLOTS];
+	int pre_exposed = 0;
+	for (int s = 0; s < EXPOSURE_SLOTS; s++) {
+		const float value = game_exposure.read[s];
+		int i = s;
+		for (; i > 0 && sorted[i - 1] > value; i--) sorted[i] = sorted[i - 1];
+		sorted[i] = value;
+		pre_exposed |= game_exposure.multiplier[s] != 1;
+	}
+	return pre_exposed ? sorted[EXPOSURE_SLOTS / 2] : newest;
+}
+
 /* The newest copy the GPU has finished since the init: its number is in its slot. */
 static void exposure_harvest(void)
 {
@@ -4667,20 +4687,22 @@ static void exposure_harvest(void)
 		if (done != (uint32_t)n) continue;
 		game_exposure.newest = n;
 		const float texel = exposure_texel(game_exposure.mapped + (size_t)s * EXPOSURE_SLOT, game_exposure.format[s]);
-		const float value = texel * game_exposure.multiplier[s];
+		float value = texel * game_exposure.multiplier[s];
 		if (!(value > 0) || value > 1e30f) {
 			if (game_exposure.said != -1) say("the game's exposure texture reads %g, which NR does not take\n", texel);
 			game_exposure.said = -1;
 			continue;
 		}
-		game_exposure.value = value;
+		game_exposure.read[s] = value;
+		value = game_exposure.value = exposure_now(value);
 		game_exposure.state = 1;
 		if (!(game_exposure.said > 0) || value > 2 * game_exposure.said || 2 * value < game_exposure.said) {
-			if (game_exposure.multiplier[s] == 1)
+			if (value == texel)
 				say("the game's exposure texture reads %g: NR is shown the light at that exposure\n", value);
 			else
 				say("the game's exposure texture reads %g and its colour is pre-exposed by %g: NR is shown the "
-				    "light at exposure %g\n", texel, 1 / game_exposure.multiplier[s], value);
+				    "light at exposure %g, the middle of the last frames'\n", texel,
+				    1 / game_exposure.multiplier[s], value);
 			game_exposure.said = value;
 		}
 	}
@@ -5101,6 +5123,7 @@ xess_result_t xessD3D12Init(xess_context_handle_t context, const xess_d3d12_init
 			xess.quality = params->qualitySetting;
 			/* a new context's exposure is read afresh */
 			game_exposure.since = game_exposure.copies;
+			for (int s = 0; s < EXPOSURE_SLOTS; s++) game_exposure.multiplier[s] = game_exposure.read[s] = 1;
 			game_exposure.state = 0;
 			game_exposure.said = 0;
 			/* ... and its light measured afresh, from what is known of the game's */
