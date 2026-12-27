@@ -621,6 +621,8 @@ static int start_daemon(void)
 /* ---- The two runs ---- */
 
 #define HDR 1u
+#define OUTPUT_VECTORS 2u
+#define JITTERED_VECTORS 4u
 #define INVERTED_DEPTH 8u
 #define AUTO_EXPOSURE 32u
 
@@ -899,6 +901,12 @@ static void run_stand_in_xess(const wchar_t *plugins, const wchar_t *folder, con
 	      && x->last.exposure_scale == 1, "auto-exposure is XeSS's own, with no texture and no multiplier");
 	check(measured && whole >= 0 && fabs(middle - brighter) < 0.01, "NR waits for a first look at the light, and takes "
 	      "it as it is: %.3f, %.3f expected", middle, brighter);
+	ffx.destroy(&context, NULL);
+
+	/* the flags no frame here has */
+	context = make_context(size, size, OUTPUT_VECTORS | JITTERED_VECTORS, names, sizeof names);
+	check(context && x->last_init.flags == (1 | 4 | 8 | 64 | 128), "vectors at the output's resolution, jitter in them and a "
+	      "colour of low range are XeSS's flags for them (0x%x)", x->last_init.flags);
 	ffx.destroy(&context, NULL);
 
 	/* what XeSS refuses */
