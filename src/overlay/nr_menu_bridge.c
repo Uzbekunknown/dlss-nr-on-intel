@@ -1521,6 +1521,7 @@ void nr_menu_bridge_revert(nr_menu_bridge *b)
     if (b->menu) { nr_menu_inject_revert(b->menu); return; }
     load_settings(b);
     nr_menu_bridge_refresh(b);
+    b->preset = b->preset_saved;
     b->preview_confirmed = 1;
     write_live_settings(b);
     b->dirty = 1;

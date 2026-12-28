@@ -37,6 +37,7 @@
 #include "nr_file.h"
 #include "nr_menu.h"
 #include "nr_menu_bridge.h"
+#include "nr_menu_strings.h"
 #include "optiscaler_plugin.h"
 
 static const OptiPluginApi *opti;
@@ -538,13 +539,19 @@ struct dial {
 
 static struct {
 	nr_menu_bridge *bridge;      /* NULL until the tab is first drawn, or with no NR_SETTINGS */
-	int opened, unsaved;
+	int opened, unsaved, have_preset_b, backend_changed;
 	char settings[1088], env[1088];
 	long long stamp;             /* the settings file as last read or saved */
 	ULONGLONG looked, drawn;
 	/* The render scale remakes the session and its buffers, so it goes when the slider is let go. */
-	struct dial render_scale, intensity;
-} tab = { .render_scale = { "render_scale", 0, 0, 0 }, .intensity = { "intensity", 1, 0, 0 } };
+	struct dial render_scale, intensity, detail_strength, colour_strength, temporal;
+} tab = {
+	.render_scale = { "render_scale", 0, 0, 0 },
+	.intensity = { "intensity", 1, 0, 0 },
+	.detail_strength = { "detail_strength", 1, 0, 0 },
+	.colour_strength = { "colour_strength", 1, 0, 0 },
+	.temporal = { "temporal", 1, 0, 0 },
+};
 
 /* What the status line tells, taken once a second while the tab is drawn. */
 static struct {
@@ -642,6 +649,14 @@ static int open_settings(void)
 	if (config.env[0] && MultiByteToWideChar(CP_UTF8, 0, config.env, -1, env, 1024))
 		ansi_path(env, tab.env, sizeof tab.env);
 	nr_menu_bridge_use_env_file(tab.env);   /* keeps the pointer */
+	const wchar_t *root = env_value(L"NR_ROOT");
+	if (root && root[0]) {
+		wchar_t weights_b[MAX_PATH * 3];
+		int n = _snwprintf(weights_b, MAX_PATH * 3, L"%ls\\work\\mlxw\\dlssnr-b-logical.safetensors", root);
+		tab.have_preset_b = n > 0 && n < MAX_PATH * 3 && GetFileAttributesW(weights_b) != INVALID_FILE_ATTRIBUTES;
+	} else {
+		tab.have_preset_b = 1;
+	}
 	tab.stamp = nr_file_stamp(tab.settings);
 	tab.bridge = nr_menu_bridge_create_headless(tab.settings, TAB_LANGUAGE);
 	return tab.bridge != NULL;
@@ -726,7 +741,9 @@ static void draw_tab(void *user)
 {
 	(void)user;
 	ULONGLONG now = GetTickCount64();
-	if (now - tab.drawn > 500) tab.render_scale.held = tab.intensity.held = 0;   /* shut in mid-drag */
+	if (now - tab.drawn > 500)   /* shut in mid-drag */
+		tab.render_scale.held = tab.intensity.held = tab.detail_strength.held =
+			tab.colour_strength.held = tab.temporal.held = 0;
 	tab.drawn = now;
 	take_look(now);
 	int ready = open_settings();
@@ -748,6 +765,40 @@ static void draw_tab(void *user)
 		draw_dial(&tab.render_scale);
 		draw_choice("profile");
 		draw_dial(&tab.intensity);
+		draw_dial(&tab.detail_strength);
+		draw_dial(&tab.colour_strength);
+		draw_dial(&tab.temporal);
+		if (nr_menu_bridge_pacing_available(tab.bridge)) {
+			const char *networks[2] = {
+				nr_menu_text(TAB_LANGUAGE, NR_STR_CHOICE_WEIGHTS_HT),
+				nr_menu_text(TAB_LANGUAGE, NR_STR_CHOICE_WEIGHTS_CC_SMALL_FP8),
+			};
+			const bool disabled[2] = { false, !tab.have_preset_b };
+			int32_t preset = nr_menu_bridge_preset(tab.bridge) ? 1 : 0;
+			if (opti->Combo(nr_menu_text(TAB_LANGUAGE, NR_STR_WEIGHTS), &preset, networks, 2, disabled)) {
+				if (nr_menu_bridge_set_pacing(tab.bridge, NR_PACING_PRESET, preset)) tab.unsaved = 1;
+				else tell(OptiLog_Warn, "%s.live could not be written, so the daemon does not hear of the change", tab.settings);
+			}
+			tooltip("Switches between the full network (A) and the smaller, faster one (B) live. Save keeps the choice for the next start.");
+			const char *backends[NR_BACKEND_COUNT] = {
+				nr_menu_text(TAB_LANGUAGE, NR_STR_BACKEND_VULKAN),
+				nr_menu_text(TAB_LANGUAGE, NR_STR_BACKEND_OPENCL),
+				nr_menu_text(TAB_LANGUAGE, NR_STR_BACKEND_OPENCL_FAST),
+			};
+			int32_t backend = nr_menu_bridge_pacing_backend(tab.bridge);
+			if (backend < NR_BACKEND_VULKAN || backend >= NR_BACKEND_COUNT) backend = NR_BACKEND_VULKAN;
+			if (opti->Combo(nr_menu_text(TAB_LANGUAGE, NR_STR_BACKEND), &backend, backends, NR_BACKEND_COUNT, NULL)) {
+				if (nr_menu_bridge_set_pacing(tab.bridge, NR_PACING_BACKEND, backend)) {
+					tab.backend_changed = 1;
+					say("compute backend set to %s from OptiScaler's menu\n", backends[backend]);
+				} else {
+					tell(OptiLog_Warn, "%s could not be written", tab.env);
+				}
+			}
+			tooltip(nr_menu_text(TAB_LANGUAGE, NR_STR_BACKEND_HINT));
+			if (tab.backend_changed)
+				opti->TextDisabled("Compute backend saved; takes effect at the next start of the game.");
+		}
 		if (opti->Button("Save")) {
 			nr_menu_bridge_set_nr_saved(tab.bridge, panel_trigger_get(NULL) > 0);
 			if (nr_menu_bridge_save(tab.bridge)) {
@@ -759,6 +810,19 @@ static void draw_tab(void *user)
 			}
 		}
 		tooltip("Keeps these settings for the next start of the game. OptiScaler's own Save Settings does not.");
+		opti->SameLine();
+		if (opti->Button("Revert")) {
+			nr_menu_bridge_revert(tab.bridge);
+			tab.unsaved = 0;
+			tab.stamp = nr_file_stamp(tab.settings);
+		}
+		tooltip("Restores the last saved settings.");
+		opti->SameLine();
+		if (opti->Button("Reset")) {
+			nr_menu_bridge_reset(tab.bridge);
+			tab.unsaved = 1;
+		}
+		tooltip("Returns the sliders to their defaults until you Save or close the game.");
 		if (tab.unsaved) {
 			opti->SameLine();
 			opti->TextDisabled("Changed, until the game closes");

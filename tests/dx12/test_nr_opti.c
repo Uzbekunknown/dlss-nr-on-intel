@@ -1064,6 +1064,9 @@ static void run_stand_in(void)
 	/* the tab, with frames going on under it */
 	draw(&plugin, NOTHING, NULL, 0);
 	check(strstr(shown, "Render scale = 1.00") && strstr(shown, "Profile = standard") && strstr(shown, "Intensity = 1.00")
+	      && strstr(shown, "Detail strength = 1.00") && strstr(shown, "Colour strength = 1.00")
+	      && strstr(shown, "Temporal history = 1.00") && strstr(shown, "Network = A:")
+	      && strstr(shown, "Compute backend = Vulkan")
 	      && !strstr(shown, "Changed") && widest && widest <= 80, "the tab shows the daemon's settings, nothing of "
 	      "them changed; its tooltips are %zu letters wide", widest);
 	ULONGLONG until = GetTickCount64() + 1100;
@@ -1082,9 +1085,18 @@ static void run_stand_in(void)
 	draw(&plugin, DRAG, "Intensity", 1.31f);
 	check(strstr(text_of(live), "\"intensity\": 1.3") != NULL, "the intensity goes at once: 1.3");
 	draw(&plugin, LET_GO, "Intensity", 0);
+	draw(&plugin, DRAG, "Detail strength", 0.84f);
+	check(strstr(text_of(live), "\"detail_strength\": 0.85") != NULL, "detail strength goes at once: 0.85");
+	draw(&plugin, LET_GO, "Detail strength", 0);
 	draw(&plugin, PICK, "Profile", 1);
 	check(strstr(text_of(live), "\"profile\": \"natural\"") != NULL && strstr(shown, "Changed, until the game closes"),
 	      "and the profile: natural; the tab says they are not saved");
+	draw(&plugin, PICK, "Network", 1);
+	check(strstr(text_of(live), "\"preset\": \"B\"") != NULL, "network B goes to the daemon live");
+	draw(&plugin, PICK, "Compute backend", 1);
+	wchar_t env_path[MAX_PATH];
+	under(folder, L"nr-env.txt", env_path);
+	check(strstr(text_of(env_path), "XMX_OPENCL=1") != NULL, "Compute backend writes XMX_OPENCL=1 to nr-env.txt");
 
 	/* the new scale taken up while the game runs: the proxy makes the daemon's smaller frame */
 	LONG hellos = daemon.hellos;
@@ -1100,11 +1112,22 @@ static void run_stand_in(void)
 	draw(&plugin, CLICK, "Save", 0);
 	const char *saved = text_of(settings);
 	check(strstr(saved, "\"render_scale\": 0.5") && strstr(saved, "\"intensity\": 1.3")
-	      && strstr(saved, "\"profile\": \"natural\"") && strstr(saved, "\"kept\": \"as it was\"")
-	      && strstr(saved, "\"min_extent\": 128"), "Save writes them into the settings file, the rest as it was");
+	      && strstr(saved, "\"detail_strength\": 0.85") && strstr(saved, "\"profile\": \"natural\"")
+	      && strstr(saved, "\"kept\": \"as it was\"") && strstr(saved, "\"min_extent\": 128")
+	      && strstr(text_of(env_path), "NR_PRESET=B"),
+	      "Save writes knobs into settings and NR_PRESET=B into nr-env.txt, the rest as it was");
 	draw(&plugin, NOTHING, NULL, 0);
-	check(!strstr(shown, "Changed") && strstr(shown, "Render scale = 0.50") && strstr(shown, "Profile = natural"),
-	      "and the tab has nothing unsaved");
+	check(!strstr(shown, "Changed") && strstr(shown, "Render scale = 0.50") && strstr(shown, "Profile = natural")
+	      && strstr(shown, "Network = B:"), "and the tab has nothing unsaved");
+	draw(&plugin, CLICK, "Reset", 0);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(strstr(shown, "Render scale = 1.00") && strstr(shown, "Intensity = 1.00") && strstr(shown, "Changed"),
+	      "Reset returns the sliders to defaults as an unsaved preview");
+	draw(&plugin, PICK, "Network", 0);
+	draw(&plugin, CLICK, "Revert", 0);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(!strstr(shown, "Changed") && strstr(shown, "Render scale = 0.50") && strstr(shown, "Network = B:")
+	      && strstr(text_of(live), "\"preset\": \"B\""), "Revert brings back the saved knobs and network");
 	put(settings, "{\"render_scale\": 0.5, \"min_extent\": 128, \"intensity\": 0.7, \"profile\": \"cinematic\"}");
 	Sleep(1050);
 	draw(&plugin, NOTHING, NULL, 0);
