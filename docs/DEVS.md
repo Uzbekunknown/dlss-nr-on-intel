@@ -534,7 +534,7 @@ src/ipc/      wire protocol, Unix socket / Win32 pipe, and cross-process GPU sha
 src/daemon/   native C daemon (nr_daemon), Python fallback daemon, settings/knobs and path defaults
 src/layer/    the Vulkan implicit layer (nr_layer.c), vulkan-1.dll proxy, and manifest generator
 src/overlay/  in-game Dear ImGui settings panel (Windows Vulkan + D3D12)
-src/dx12/     DirectX 12 proxies on Windows: XeSS (nr_xess.c) and FSR 3.1 / OptiScaler (nr_ffx.c)
+src/dx12/     DirectX 12 proxies and plugin on Windows: XeSS (nr_xess.c), FSR 3.1 / OptiScaler custom (nr_ffx.c), and OptiScaler v10 plugin (nr_opti.c)
 src/ref/      the CPU reference model, deterministic math (nr_detmath.h), and C host passes
 src/cli/      control tools (nr-ctl, nr-panel, nr-toggle, nr-photo) and GPU/speed probes
 tests/        test runner (run_tests.py), repo checks (checks/), and per-module test suites
@@ -543,7 +543,7 @@ packaging/    Linux (nr-run, nr-setup), Windows (NR-Setup, wizard, build_win.bat
 tools/        developer microbenchmarks (bench/), hardware probes (probe/), and RE scripts (re/)
 cmake/        CMake build helpers and shader definitions
 docs/         architecture specification and platform guides (archive/ holds historical logs)
-third_party/  vendored Dear ImGui (unmodified)
+third_party/  vendored Dear ImGui (unmodified) and OptiScaler plugin SDK header (optiscaler/)
 licenses/     third-party licence notices
 notes/        research index, MODEL-SPEC.txt, measurements/, reference/, and archive/
 work/         builds, checkouts and your weights. Ignored, and stays that way.

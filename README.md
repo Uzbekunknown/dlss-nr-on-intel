@@ -58,7 +58,7 @@ it says where the network's time goes on your card.
 | --- | --- | --- |
 | Vulkan | yes | yes |
 | DirectX 8 to 11, 64- or 32-bit | yes, through DXVK, which setup installs | yes, through Proton |
-| DirectX 12 | games with **Intel XeSS**: choose XeSS as the upscaler; with **AMD FSR 3.1** and no XeSS: choose FSR; others with [OptiScaler](https://github.com/optiscaler/OptiScaler) set to XeSS ([how](docs/RELEASE-QUICKSTART.md)) | yes, through Proton |
+| DirectX 12 | games with **Intel XeSS**: choose XeSS as the upscaler; with **AMD FSR 3.1** and no XeSS: choose FSR; others with [OptiScaler](https://github.com/optiscaler/OptiScaler) (v10 installs NR as a plugin with **NR + XeSS** / **NR + FSR** and an **NR** tab; 0.9 uses XeSS — [how](docs/RELEASE-QUICKSTART.md)) | yes, through Proton |
 
 On Windows a Vulkan or DirectX 8–11 game run as administrator, or with UAC turned off, does not
 get NR. Anti-cheat may refuse NR's files or count them as tampering: use it in single-player
@@ -157,6 +157,7 @@ date; a later release can do better or worse.
 | Hogwarts Legacy through FSR 3.1 | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1 (FidelityFX 1.0.1), network B | about 16 fps at 1920x1080 and render scale 0.4 in play, and about 19 with setup's "Faster, experimental" (the network on every other frame), the game's frame generation x4 on top; profile `hogwarts` | 2026-11-20 |
 | Hogwarts Legacy through FSR 3.1, with OpenCL | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1, network B | 35 fps of NR's at 1680x1050 and render scale 0.4 with OpenCL's `exact`, 37 with its `fast`, and 30 with Vulkan, on the same save | 2026-12-15 |
 | Cyberpunk 2077 | Arc 140V | Windows, DirectX 12 through XeSS, network B, OpenCL `fast` | about 25 fps at 1920x1080 (XeSS Ultra Performance) and render scale 0.4 in the game's benchmark, against 42-51 with NR off; with XeSS frame generation x2, 45 on screen against 58 | 2026-12-19 |
+| Hogwarts Legacy through OptiScaler v10 plugin (`dlss-nr.asi`) | Arc 140V | Windows, DirectX 12, OptiScaler 10.0.1-pre1 (`NR + XeSS` / `NR + FSR`), network B | `NR + XeSS`: 28.8 fps on Vulkan, 35.6 with OpenCL `exact` (83.5 with NR off); `NR + FSR`: 28.2 on Vulkan, at 1920x1080 (FSR 3 Quality) and render scale 0.4 | 2026-12-28 |
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
 | Dead or Alive 6 Last Round | Arc 140V | Windows, DirectX 12, OptiScaler 0.9.4's XeSS taking the game's DLSS, network B, OpenCL `exact` | about 34 fps at 1920x1080 and render scale 0.3, in fights: the menus have no DLSS, so no NR. The change is subtle there; a higher intensity in the panel shows more of it. OptiScaler goes in as `d3d12.dll`: as `dxgi.dll` it made the game close itself | 2026-12-22 |
 | Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |
@@ -229,6 +230,9 @@ If NR is useful to you, you can support its development on
   game's DirectX 12 command list that NR's XeSS and FSR 3.1 paths are built on.
 - AMD's [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT): its
   API headers lay out the types NR's FSR 3.1 path reads.
+- [OptiScaler](https://github.com/optiscaler/OptiScaler)'s plugin SDK (MIT):
+  `third_party/optiscaler/optiscaler_plugin.h` defines the Plugin API v3 interface that
+  `dlss-nr.asi` implements (OptiScaler itself is GPL-3.0 and is not included).
 - [Dear ImGui](https://github.com/ocornut/imgui) (MIT) draws the panel in the game, which
   Paimonshen contributed ([#20](https://github.com/Uzbekunknown/dlss-nr-on-intel/pull/20)).
 - ksenonbebil contributed the faster softmax and wide matrix kernel in NR's Vulkan network

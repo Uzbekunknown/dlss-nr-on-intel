@@ -54,7 +54,8 @@ sets aside, and any warning, such as an anti-cheat) and writes nothing until you
 
 Choose **Vulkan** for a game with its own Vulkan renderer, **DirectX 8–11** for those, and
 **DirectX 12 (games with XeSS, FSR 3.1 or OptiScaler)** for a DirectX 12 game that offers
-Intel XeSS or AMD FSR 3.1, or one with OptiScaler set to XeSS or to a custom upscaler (below).
+Intel XeSS or AMD FSR 3.1, or one with OptiScaler (v10's plugin, 0.9's XeSS, or a custom
+upscaler; below).
 For Vulkan and DirectX 8–11 installation puts a `vulkan-1.dll` beside the game, and for
 DirectX 8–11 DXVK 3.1.1 as well (in `dxvk\`, with its zlib licence), for the game's
 architecture. A game file of the same name is set aside. **Remove NR** deletes the game's
@@ -86,15 +87,33 @@ the test) on the Arc 140V, 2026-11-12: at 1920×1080 with network B about 18 fra
 second at render scale 0.4 at the title screen and 15-22 in play, with the game's frame
 generation at x4 too. **Check** refuses a FidelityFX DLL with functions NR's does not carry.
 
-**DirectX 12 games without XeSS, through OptiScaler.** [OptiScaler](https://github.com/optiscaler/OptiScaler)
-takes over a game's DLSS, FSR or XeSS and upscales with XeSS, from the `libxess.dll` that comes
-with it, so NR runs after OptiScaler's XeSS. Put OptiScaler's files beside the game's
-executable as its guide says, and in `OptiScaler.ini` keep its upscaler on XeSS
-(`Dx12Upscaler=auto` or `xess`), or on a custom upscaler (below), and move its menu off Insert,
-which opens NR's panel (`ShortcutKey=0x23` puts it on End). Then choose the game's executable and
-**DirectX 12** in setup: **Check** names OptiScaler's `libxess.dll` and says if its settings keep
-NR from the frames. Use **Remove NR** before you remove OptiScaler. Checked so far in Hogwarts
-Legacy with OptiScaler 0.9.4 taking the game's XeSS.
+**DirectX 12 games through OptiScaler v10 (plugin).** With
+[OptiScaler](https://github.com/optiscaler/OptiScaler) v10 (Plugin API v3, nightly builds from
+10.0.1-pre1 on), Setup installs NR as an ASI plugin: `dlss-nr.asi` goes into OptiScaler's
+`plugins\` folder (`OptiScaler\plugins\` by default, or `[Plugins] Path` when that directory
+exists) and NR's settings and log stay beside it in `plugins\dlss-nr\`. No DLL of the game or of
+OptiScaler is renamed, and `OptiScaler.ini` does not need a different menu key (`Insert` opens
+OptiScaler's own menu, which carries NR's controls on an **NR** tab). Keep `LoadAsiPlugins` on
+(`auto` or `true`), then in OptiScaler's menu choose **NR + XeSS** or **NR + FSR** as the
+upscaler. When **NR + XeSS** is picked, XeSS does not sharpen: pick **RCAS** under Sharpness in
+OptiScaler's menu for the sharpening the game asks for. Each provider loads its own copy of
+OptiScaler's upscaler DLL in `plugins\dlss-nr\`, so OptiScaler's FSR 4 patches do not apply to
+**NR + FSR** (an Arc 140V runs FSR 3.1.6). Tested in Hogwarts Legacy (OptiScaler 10.0.1-pre1,
+1920×1080, FSR 3 Quality, network B, render scale 0.4, Arc 140V): **NR + XeSS** ran at 28.8 FPS
+on Vulkan and 35.6 FPS with OpenCL `exact` (83.5 FPS with NR off), and **NR + FSR** at 28.2 FPS
+on Vulkan. **Remove NR** removes `dlss-nr.asi`, `plugins\dlss-nr\` and the copied DLLs without
+touching OptiScaler.
+
+**DirectX 12 games without XeSS, through OptiScaler 0.9.** Older
+[OptiScaler](https://github.com/optiscaler/OptiScaler) 0.9 builds have no plugin API: OptiScaler
+takes over a game's DLSS, FSR or XeSS and upscales with XeSS from the `libxess.dll` beside it,
+so Setup puts NR's `libxess.dll` in front of OptiScaler's. Put OptiScaler's files beside the
+game's executable as its guide says, in `OptiScaler.ini` keep its upscaler on XeSS
+(`Dx12Upscaler=auto` or `xess`), and move its menu off Insert, which opens NR's panel
+(`ShortcutKey=0x23` puts it on End). Then choose the game's executable and **DirectX 12** in
+setup: **Check** names OptiScaler's `libxess.dll` and says if its settings keep NR from the
+frames. Use **Remove NR** before you remove OptiScaler. Checked so far in Hogwarts Legacy and
+Dead or Alive 6 Last Round with OptiScaler 0.9.4.
 
 **After an OptiScaler custom upscaler.** OptiScaler v10 can upscale with a FidelityFX upscaler
 of your own, XMX-SR for one: its DLL goes in `custom\<name>\ffx` in OptiScaler's folder (the
@@ -147,7 +166,10 @@ fresh processed game frames; processed-frame throughput is not a game FPS measur
 
 **In the game**, **Insert** opens NR's panel, where the settings below and the network change as
 you play, and **Home** turns NR on and off. While the panel is open the game does not get your
-keys and clicks, unless it reads the keyboard directly or you use a gamepad.
+keys and clicks, unless it reads the keyboard directly or you use a gamepad. With OptiScaler
+v10's plugin (`dlss-nr.asi`), NR's standalone panel is not loaded: press **Insert** to open
+OptiScaler's menu and use its **NR** tab for on/off, sliders, network, compute backend, and
+Save/Revert/Reset.
 
 The top of the panel counts frames: **Screen** is what the game shows, **NR** the frames NR
 redrew. With a game's frame generation the first is about twice the second, since the generated
