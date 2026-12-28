@@ -51,6 +51,22 @@ for %%F in (nr_layer.dll nr_layer32.dll nr_vulkan_proxy.dll nr_vulkan_proxy32.dl
     set "MISSING=1"
   )
 )
+if exist "%REPO%\work\xess\libxess.dll" (
+  copy /Y "%REPO%\work\xess\libxess.dll" "%REL%\nr_xess.dll" >nul
+  echo   work\xess\libxess.dll -^> nr_xess.dll
+)
+if exist "%REPO%\work\xess\amd_fidelityfx_dx12.dll" (
+  copy /Y "%REPO%\work\xess\amd_fidelityfx_dx12.dll" "%REL%\nr_ffx.dll" >nul
+  echo   work\xess\amd_fidelityfx_dx12.dll -^> nr_ffx.dll
+)
+if exist "%REPO%\work\xess\dlss-nr.asi" (
+  copy /Y "%REPO%\work\xess\dlss-nr.asi" "%REL%\dlss-nr.asi" >nul
+  echo   work\xess\dlss-nr.asi -^> dlss-nr.asi
+)
+if exist "%REPO%\work\xess\nr_present_probe.exe" (
+  copy /Y "%REPO%\work\xess\nr_present_probe.exe" "%REL%\nr_present_probe.exe" >nul
+  echo   work\xess\nr_present_probe.exe -^> nr_present_probe.exe
+)
 
 rem The x64 daemon stays in the release, even for 32-bit games.
 copy /Y "%REPO%\work\nr_daemon.exe" "%REL%\work\nr_daemon.exe" >nul

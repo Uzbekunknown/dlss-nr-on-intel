@@ -608,7 +608,7 @@ $script:Strings=@{
   'Library.failed'='Could not look for games: {0}'
   'Library.python'='The list of games needs Python: choose it below.'
   'Way.d3d12.xess'='NR: DirectX 12, in front of the game''s XeSS'; 'Way.d3d12.fsr31'='NR: DirectX 12, in front of the game''s FSR 3.1'
-  'Way.d3d12.optiscaler'='NR: DirectX 12, in front of OptiScaler''s upscaler'; 'Way.dxvk'='NR: {0} through DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, in front of OptiScaler''s upscaler'; 'Way.d3d12.optiscaler_plugin'='NR: DirectX 12, OptiScaler plugin'; 'Way.dxvk'='NR: {0} through DXVK'; 'Way.vulkan'='NR: Vulkan'
   'Reason.opengl'='NR cannot run here: the game draws with OpenGL.'
   'Reason.dx12_without_upscaler'='DirectX 12 without XeSS or FSR 3.1: NR needs one of them in the game, or OptiScaler.'
   'Reason.unknown'='No graphics API found in the game''s files.'
@@ -618,6 +618,7 @@ $script:Strings=@{
   'ApiNote.d3d12.xess'='NR goes in front of the game''s XeSS: turn XeSS on in the game''s graphics options.'
   'ApiNote.d3d12.fsr31'='NR goes in front of the game''s FSR 3.1: turn FSR on in the game''s graphics options.'
   'ApiNote.d3d12.optiscaler'='NR goes in front of OptiScaler''s upscaler: keep OptiScaler set up in this game.'
+  'ApiNote.d3d12.optiscaler_plugin'='NR installs as an OptiScaler plugin: choose "NR + XeSS" or "NR + FSR" in OptiScaler''s menu (Insert) and adjust NR on its NR tab.'
   'ApiNote.dxvk'='The game must run on {0}: if its options offer another API, choose {0}.'
   'ApiNote.vulkan'='The game must run on Vulkan: if its options offer another API, choose Vulkan.'
   'ApiNote.none'='This API was not found in the game''s files.'
@@ -692,6 +693,7 @@ $script:Strings=@{
   'Warn.window_elevated'='This window runs as administrator, and so does a game started with Launch game: NR cannot reach a game that runs as administrator. Start the game, and Steam or the launcher that starts it, without administrator rights.'
   'Warn.uac_off'='UAC is off, so Windows runs every program as administrator, and NR cannot reach a game that runs so. NR needs UAC on, as Windows has it by default.'
   'Warn.optiscaler_custom'='OptiScaler''s custom upscaler {0} in {1}: NR runs after it while OptiScaler upscales with it.'
+  'Warn.optiscaler_plugin'='OptiScaler plugin in {0}: choose "NR + XeSS" or "NR + FSR" in OptiScaler''s menu (Insert), and adjust NR on its NR tab.'
   SpeedTest='Speed test'; SpeedTestTip='Measures NR alone on this GPU, without a game, at four window sizes, network A and, where this release has it, B: the best it can do here. Save report carries the result.'
   'Loading.speedtest'='Measuring NR on this GPU, without a game…'; 'Done.speedtest'='Speed test saved; Save report carries it.'
   SpeedHead='The network itself on this PC ({0}), per frame:'; SpeedScale='render scale {0}: {1}'
@@ -773,7 +775,7 @@ $script:Strings=@{
   'Library.failed'='Не удалось найти игры: {0}'
   'Library.python'='Для списка игр нужен Python: выберите его ниже.'
   'Way.d3d12.xess'='NR: DirectX 12, перед XeSS игры'; 'Way.d3d12.fsr31'='NR: DirectX 12, перед FSR 3.1 игры'
-  'Way.d3d12.optiscaler'='NR: DirectX 12, перед апскейлером OptiScaler'; 'Way.dxvk'='NR: {0} через DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, перед апскейлером OptiScaler'; 'Way.d3d12.optiscaler_plugin'='NR: DirectX 12, плагин OptiScaler'; 'Way.dxvk'='NR: {0} через DXVK'; 'Way.vulkan'='NR: Vulkan'
   'Reason.opengl'='NR здесь не работает: игра рисует через OpenGL.'
   'Reason.dx12_without_upscaler'='DirectX 12 без XeSS и FSR 3.1: NR нужен один из них в игре или OptiScaler.'
   'Reason.unknown'='В файлах игры не найден графический API.'
@@ -783,6 +785,7 @@ $script:Strings=@{
   'ApiNote.d3d12.xess'='NR встаёт перед XeSS игры: включите XeSS в графических настройках игры.'
   'ApiNote.d3d12.fsr31'='NR встаёт перед FSR 3.1 игры: включите FSR в графических настройках игры.'
   'ApiNote.d3d12.optiscaler'='NR встаёт перед апскейлером OptiScaler: оставьте OptiScaler в этой игре.'
+  'ApiNote.d3d12.optiscaler_plugin'='NR ставится как плагин OptiScaler: выберите «NR + XeSS» или «NR + FSR» в меню OptiScaler (Insert) и настраивайте NR на его вкладке NR.'
   'ApiNote.dxvk'='Игра должна работать на {0}: если в её настройках есть другой API, выберите {0}.'
   'ApiNote.vulkan'='Игра должна работать на Vulkan: если в её настройках есть другой API, выберите Vulkan.'
   'ApiNote.none'='Этот API не найден в файлах игры.'
@@ -857,6 +860,7 @@ $script:Strings=@{
   'Warn.window_elevated'='Это окно запущено с правами администратора, и игра, запущенная кнопкой «Запустить игру», тоже: до игры с такими правами NR не доходит. Запускайте игру, а также Steam или лаунчер, который её запускает, без прав администратора.'
   'Warn.uac_off'='UAC выключен, поэтому Windows запускает все программы с правами администратора, и до игры с такими правами NR не доходит. NR нужен включённый UAC, как в Windows по умолчанию.'
   'Warn.optiscaler_custom'='Кастомный апскейлер OptiScaler {0} в {1}: NR работает после него, пока OptiScaler использует именно его.'
+  'Warn.optiscaler_plugin'='Плагин OptiScaler в {0}: выберите «NR + XeSS» или «NR + FSR» в меню OptiScaler (Insert) и настраивайте NR на вкладке NR.'
   SpeedTest='Тест скорости'; SpeedTestTip='Измеряет NR на этой видеокарте без игры, при четырёх размерах окна, сеть A и, если она есть в этой сборке, B: лучшее, на что он здесь способен. Результат попадает в отчёт.'
   'Loading.speedtest'='Измеряем NR на этой видеокарте, без игры…'; 'Done.speedtest'='Тест скорости сохранён и попадёт в отчёт.'
   SpeedHead='Сама нейросеть на этом ПК ({0}) тратит на кадр:'; SpeedScale='масштаб рендера {0}: {1}'
@@ -938,7 +942,7 @@ $script:Strings=@{
   'Library.failed'='No se pudieron buscar juegos: {0}'
   'Library.python'='La lista de juegos necesita Python: elíjalo abajo.'
   'Way.d3d12.xess'='NR: DirectX 12, delante del XeSS del juego'; 'Way.d3d12.fsr31'='NR: DirectX 12, delante del FSR 3.1 del juego'
-  'Way.d3d12.optiscaler'='NR: DirectX 12, delante del escalador de OptiScaler'; 'Way.dxvk'='NR: {0} mediante DXVK'; 'Way.vulkan'='NR: Vulkan'
+  'Way.d3d12.optiscaler'='NR: DirectX 12, delante del escalador de OptiScaler'; 'Way.d3d12.optiscaler_plugin'='NR: DirectX 12, complemento de OptiScaler'; 'Way.dxvk'='NR: {0} mediante DXVK'; 'Way.vulkan'='NR: Vulkan'
   'Reason.opengl'='NR no funciona aquí: el juego dibuja con OpenGL.'
   'Reason.dx12_without_upscaler'='DirectX 12 sin XeSS ni FSR 3.1: NR necesita uno de ellos en el juego, u OptiScaler.'
   'Reason.unknown'='No se encontró ninguna API gráfica en los archivos del juego.'
@@ -948,6 +952,7 @@ $script:Strings=@{
   'ApiNote.d3d12.xess'='NR se coloca delante del XeSS del juego: active XeSS en las opciones gráficas del juego.'
   'ApiNote.d3d12.fsr31'='NR se coloca delante del FSR 3.1 del juego: active FSR en las opciones gráficas del juego.'
   'ApiNote.d3d12.optiscaler'='NR se coloca delante del escalador de OptiScaler: mantenga OptiScaler en este juego.'
+  'ApiNote.d3d12.optiscaler_plugin'='NR se instala como complemento de OptiScaler: elija «NR + XeSS» o «NR + FSR» en el menú de OptiScaler (Insert) y ajuste NR en su pestaña NR.'
   'ApiNote.dxvk'='El juego debe funcionar con {0}: si sus opciones ofrecen otra API, elija {0}.'
   'ApiNote.vulkan'='El juego debe funcionar con Vulkan: si sus opciones ofrecen otra API, elija Vulkan.'
   'ApiNote.none'='Esta API no se encontró en los archivos del juego.'
@@ -1022,6 +1027,7 @@ $script:Strings=@{
   'Warn.window_elevated'='Esta ventana se ejecuta como administrador, y también un juego iniciado con Iniciar el juego: NR no llega a un juego que se ejecuta como administrador. Inicie el juego, y Steam o el lanzador que lo inicia, sin derechos de administrador.'
   'Warn.uac_off'='El UAC está desactivado, así que Windows ejecuta todos los programas como administrador, y NR no llega a un juego que se ejecuta así. NR necesita el UAC activado, como viene en Windows.'
   'Warn.optiscaler_custom'='Escalador personalizado de OptiScaler {0}, en {1}: NR se ejecuta después de él mientras OptiScaler escale con él.'
+  'Warn.optiscaler_plugin'='Complemento de OptiScaler en {0}: elija «NR + XeSS» o «NR + FSR» en el menú de OptiScaler (Insert) y ajuste NR en su pestaña NR.'
   SpeedTest='Prueba de velocidad'; SpeedTestTip='Mide NR solo en esta GPU, sin juego, con cuatro tamaños de ventana, la red A y, si esta versión la trae, la B: lo mejor que puede hacer aquí. El informe incluye el resultado.'
   'Loading.speedtest'='Midiendo NR en esta GPU, sin juego…'; 'Done.speedtest'='Prueba de velocidad guardada; el informe la incluye.'
   SpeedHead='La red neuronal por sí sola en este PC ({0}), por fotograma:'; SpeedScale='escala de renderizado {0}: {1}'
@@ -1103,7 +1109,7 @@ $script:Strings=@{
    'Library.failed'='无法查找游戏：{0}'
    'Library.python'='游戏列表需要 Python：请在下方选择。'
    'Way.d3d12.xess'='NR：DirectX 12，位于游戏的 XeSS 之前'; 'Way.d3d12.fsr31'='NR：DirectX 12，位于游戏的 FSR 3.1 之前'
-   'Way.d3d12.optiscaler'='NR：DirectX 12，位于 OptiScaler 的超分之前'; 'Way.dxvk'='NR：通过 DXVK 使用 {0}'; 'Way.vulkan'='NR：Vulkan'
+   'Way.d3d12.optiscaler'='NR：DirectX 12，位于 OptiScaler 的超分之前'; 'Way.d3d12.optiscaler_plugin'='NR：DirectX 12，OptiScaler 插件'; 'Way.dxvk'='NR：通过 DXVK 使用 {0}'; 'Way.vulkan'='NR：Vulkan'
    'Reason.opengl'='NR 无法在此运行：游戏使用 OpenGL 绘制。'
    'Reason.dx12_without_upscaler'='DirectX 12 但没有 XeSS 或 FSR 3.1：NR 需要游戏带有其中之一，或使用 OptiScaler。'
    'Reason.unknown'='在游戏文件中没有找到图形 API。'
@@ -1113,6 +1119,7 @@ $script:Strings=@{
    'ApiNote.d3d12.xess'='NR 位于游戏的 XeSS 之前：请在游戏的图形选项中开启 XeSS。'
    'ApiNote.d3d12.fsr31'='NR 位于游戏的 FSR 3.1 之前：请在游戏的图形选项中开启 FSR。'
    'ApiNote.d3d12.optiscaler'='NR 位于 OptiScaler 的超分之前：请在此游戏中保留 OptiScaler 的设置。'
+   'ApiNote.d3d12.optiscaler_plugin'='NR 会作为 OptiScaler 插件安装：请在 OptiScaler 菜单（Insert）中选择“NR + XeSS”或“NR + FSR”，并在其 NR 标签页中调整设置。'
    'ApiNote.dxvk'='游戏必须以 {0} 运行：如果游戏选项提供其他 API，请选择 {0}。'
    'ApiNote.vulkan'='游戏必须以 Vulkan 运行：如果游戏选项提供其他 API，请选择 Vulkan。'
    'ApiNote.none'='在游戏文件中没有找到这个 API。'
@@ -1187,6 +1194,7 @@ $script:Strings=@{
    'Warn.window_elevated'='本窗口以管理员身份运行，用“启动游戏”启动的游戏也会如此：NR 无法接入以管理员身份运行的游戏。请以非管理员身份启动游戏，以及启动它的 Steam 或启动器。'
    'Warn.uac_off'='UAC 已关闭，Windows 会以管理员身份运行每个程序，NR 无法接入这样运行的游戏。NR 需要 UAC 开启，即 Windows 的默认状态。'
    'Warn.optiscaler_custom'='OptiScaler 的自定义超分辨率技术 {0}（位于 {1}）：只要 OptiScaler 用它进行超分辨率，NR 就在它之后运行。'
+   'Warn.optiscaler_plugin'='OptiScaler 插件位于 {0}：请在 OptiScaler 菜单（Insert）中选择“NR + XeSS”或“NR + FSR”，并在其 NR 标签页中调整设置。'
    SpeedTest='速度测试'; SpeedTestTip='在有游戏之前，单独在这块 GPU 上测量 NR，覆盖四种窗口尺寸，网络 A 以及此版本带有的网络 B：这里能达到的最好水平。保存报告会带上该结果。'
    'Loading.speedtest'='正在这块 GPU 上无游戏地测量 NR…'; 'Done.speedtest'='速度测试已保存；保存报告会带上它。'
    SpeedHead='本机（{0}）上网络本身的每帧耗时：'; SpeedScale='渲染比例 {0}：{1}'
@@ -1925,7 +1933,7 @@ function Get-ApiChoice { switch($script:Ui.Api.SelectedIndex) { 1 {'dxvk'} 2 {'d
 function Get-WayApi($Way) { switch([string]$Way.api) { 'd3d12' {'dx12'} 'vulkan' {'vk'} default {[string]$Way.via} } }
 function Format-Way($Game,$Way) {
     $text=switch([string]$Way.api) {
-        'd3d12' { T ('Way.d3d12.'+$(if([string]$Way.via -in @('xess','fsr31','optiscaler')){[string]$Way.via}else{'xess'})) }
+        'd3d12' { T ('Way.d3d12.'+$(if([string]$Way.via -in @('xess','fsr31','optiscaler','optiscaler_plugin')){[string]$Way.via}else{'xess'})) }
         'dxvk' { [string]::Format((T 'Way.dxvk'),$script:ApiNames[[string]$Way.via]) }
         default { T 'Way.vulkan' }
     }
@@ -2086,7 +2094,7 @@ function Update-ApiNote {
         $way=@($game.ways | Where-Object { $_ -and [string]$_.api -eq $api }) | Select-Object -First 1
         $several=@($game.apis | Where-Object { $_ -and [string]$_ -ne 'cl' }).Count -gt 1
         if(-not $way) { $note=T 'ApiNote.none' }
-        elseif($api -eq 'd3d12') { $note=T ('ApiNote.d3d12.'+$(if([string]$way.via -in @('xess','fsr31','optiscaler')){[string]$way.via}else{'xess'})) }
+        elseif($api -eq 'd3d12') { $note=T ('ApiNote.d3d12.'+$(if([string]$way.via -in @('xess','fsr31','optiscaler','optiscaler_plugin')){[string]$way.via}else{'xess'})) }
         elseif($several -and $api -eq 'dxvk') { $note=[string]::Format((T 'ApiNote.dxvk'),$script:ApiNames[[string]$way.via]) }
         elseif($several) { $note=T 'ApiNote.vulkan' }
         if($game.protected) { $note=($note+' '+(T 'ApiNote.protected')).Trim() }
@@ -2561,6 +2569,16 @@ if($SelfTest) {
     }
     Select-LibraryGame $script:GameItems[0]
     if($script:Ui.Install.Content -ne (T 'Install')) { throw 'Install NR did not come back for a game without older NR' }
+    $optiGame=[pscustomobject]@{name='OptiScaler Game'; source='steam'; folder='C:\G\Opti'; exe='C:\G\Opti\Game.exe'; icon=''; arch='x64'
+        engine=''; apis=@('dx12'); upscalers=@(); optiscaler=$true; anticheat=@(); installed=$false; protected=$false; reason=''
+        ways=@(,(& $way 'd3d12' 'C:\G\Opti\Game.exe' 'optiscaler_plugin'))}
+    $optiItem=New-GameItem $optiGame
+    if($optiItem.Note -ne (T 'Way.d3d12.optiscaler_plugin')) { throw "OptiScaler plugin way not formatted: $($optiItem.Note)" }
+    Select-LibraryGame $optiItem
+    if($script:Ui.Api.SelectedIndex -ne 2 -or $script:Ui.ApiNote.Text -ne (T 'ApiNote.d3d12.optiscaler_plugin')) { throw 'Choosing an OptiScaler v10 plugin game did not explain the plugin' }
+    $optiWarn=@(Format-Warnings ([pscustomobject]@{warnings=@([pscustomobject]@{name='optiscaler_plugin'; detail=''; values=@('C:\G\Opti\OptiScaler\plugins')})}))
+    if($optiWarn.Count -ne 1 -or -not $optiWarn[0].Contains('C:\G\Opti\OptiScaler\plugins')) { throw 'OptiScaler plugin warning did not format' }
+    Select-LibraryGame $script:GameItems[0]
     # Install NR runs the check first and installs only on the player's word, after saying what it
     # will do; a failed check offers nothing, and a Python without its packages is Install NR's to
     # prepare. The check's result is handed in as a finished job's.

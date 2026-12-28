@@ -42,6 +42,9 @@ XESS_PROXY = ("work/xess/libxess.dll", "nr_xess.dll")
 # ... and through FSR 3.1 where a game has no XeSS: the same proxy with FidelityFX's exports
 # (src/xess/nr_ffx.c), which setup puts in front of the game's amd_fidelityfx_dx12.dll.
 FFX_PROXY = ("work/xess/amd_fidelityfx_dx12.dll", "nr_ffx.dll")
+# ... and as an OptiScaler v10 ASI plugin (src/dx12/nr_opti.c): registers "NR + XeSS" and
+# "NR + FSR" and a tab in OptiScaler's menu, without renaming any DLL of the game or OptiScaler.
+OPTI_PLUGIN = ("work/xess/dlss-nr.asi", "dlss-nr.asi")
 # The panel in a DirectX 12 game finds DXGI's Present with this, in a process of its own; the proxy
 # runs it from the release's root (NR_ROOT), beside nr_xess.dll (src/xess/nr_present_probe.c).
 XESS_PROBE = ("work/xess/nr_present_probe.exe", "nr_present_probe.exe")
@@ -68,6 +71,7 @@ PYTHON_FILES = ("python.exe", "NR-PYTHON.json", "LICENSE.txt",
 # nr_ffx.dll the FidelityFX API's types after AMD's headers, the notices NOTICE names for them.
 LICENCES = (("licenses/rdna3-e4m3-MIT.txt", "licenses/rdna3-e4m3-MIT.txt"),
             ("third_party/imgui/LICENSE.txt", "licenses/imgui-MIT.txt"),
+            ("third_party/optiscaler/LICENSE", "licenses/optiscaler-plugin-MIT.txt"),
             ("licenses/dlssnr-amd-MIT.txt", "licenses/dlssnr-amd-MIT.txt"),
             ("licenses/fidelityfx-sdk-MIT.txt", "licenses/fidelityfx-sdk-MIT.txt"))
 # A stub left where a fetch should have put a real file. `work/dxvk` and `work/mlx-dlss/LICENSE`
@@ -225,6 +229,7 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
         files += [root / "work" / name for name in PROXIES]
         files.append(root / XESS_PROXY[0])
         files.append(root / FFX_PROXY[0])
+        files.append(root / OPTI_PLUGIN[0])
         files.append(root / XESS_PROBE[0])
         files.append(root / GPU_PROBE[0])
         files += [root / name for name in (*DXVK, *DXVK_INFO)]
@@ -293,6 +298,7 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
                 shutil.copy2(root / "work" / name, stage / name)
             shutil.copy2(root / XESS_PROXY[0], stage / XESS_PROXY[1])
             shutil.copy2(root / FFX_PROXY[0], stage / FFX_PROXY[1])
+            shutil.copy2(root / OPTI_PLUGIN[0], stage / OPTI_PLUGIN[1])
             shutil.copy2(root / XESS_PROBE[0], stage / XESS_PROBE[1])
             shutil.copy2(root / GPU_PROBE[0], stage / GPU_PROBE[1])
             for name in (*DXVK, *DXVK_INFO):

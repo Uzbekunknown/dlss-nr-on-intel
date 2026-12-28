@@ -119,6 +119,16 @@ OPTISCALER_CUSTOM = ("custom", "ffx")
 FFX_CUSTOM_NAME = "amd_fidelityfx_upscaler_dx12.dll"
 OPTISCALER_UPSCALERS = ("auto", "xess", "xess_12", "fsr21", "fsr21_12", "fsr22", "fsr22_12", "ffx", "ffx_12",
                         "fsr31", "fsr31_12", "dlss", "dlss_12", "dlssd")
+# OptiScaler v10's ASI plugin (src/dx12/nr_opti.c, Plugin API v3): dlss-nr.asi goes into
+# OptiScaler's plugins folder (default OptiScaler\plugins\) and keeps NR's settings, log and
+# upscaler DLL copies in a folder of its stem beside it (dlss-nr\). Registers "NR + XeSS" and
+# "NR + FSR" and an NR tab in OptiScaler's menu without renaming any DLL of the game or OptiScaler.
+OPTI_PLUGIN = "dlss-nr.asi"
+OPTI_PLUGIN_DIR = "dlss-nr"
+OPTI_PLUGIN_UPSCALERS = ("nr + xess", "nr + fsr")
+OPTI_PLUGIN_COPIES = ("libxess_nr_orig.dll", "amd_fidelityfx_upscaler_dx12_nr_orig.dll")
+OPTI_DLL_NAMES = ("dxgi.dll", "winmm.dll", "d3d12.dll", "dbghelp.dll", "version.dll",
+                  "wininet.dll", "winhttp.dll", "nvngx.dll", "optiscaler.dll")
 RUNTIME_MODULES = (
     "src/daemon/nr_daemon.py", "src/daemon/nr_alloc.py", "src/ipc/nr_pipe.py",
     "src/daemon/nr_paths.py", "src/daemon/nr_knobs.py", "src/ref/nr_frame.py",
@@ -974,16 +984,33 @@ def _ini_values(path):
     return values
 
 
+def _optiscaler_plugin_api(folder, own):
+    """Whether an OptiScaler DLL beside the game supports Plugin API v3 (`RegisterProvider`).
+
+    OptiScaler 0.9.x lacks the plugin SDK; early v10 builds lack `RegisterProvider`. Inspecting the
+    DLL's bytes works identically on Windows and Linux without loading any third-party code."""
+    candidates = [_listed(folder, name) for name in OPTI_DLL_NAMES]
+    if _canonical(own) != _canonical(folder):
+        candidates.append(_listed(own, "OptiScaler.dll"))
+    for path in candidates:
+        if path.is_file() and _mentions(path, (b"OptiPluginInit",)) \
+                and _mentions(path, (b"RegisterProvider", b"Registering provider")):
+            return True
+    return False
+
+
 def optiscaler(game_exe):
     """OptiScaler beside the game's executable, as its OptiScaler.ini sets it up: None when there is
-    none, else {"ini", "folder": its own, "xess": the libxess.dll it loads or None, "upscaler",
-    "custom": the custom upscaler it is set to (`_optiscaler_custom`) or None, "menu_key"}.
+    none, else {"ini", "folder": its own, "xess": the libxess.dll it loads or None, "ffx": its
+    amd_fidelityfx_upscaler_dx12.dll or None, "upscaler", "custom": the custom upscaler it is set
+    to (`_optiscaler_custom`) or None, "menu_key", "plugin_api": True for OptiScaler v10 API v3,
+    "plugins_dir": where ASI plugins go, "load_asi": whether LoadAsiPlugins is enabled}.
 
     OptiScaler 0.9 looks for XeSS (`XeSSProxy::InitXeSS`, `Util::LoadProxyLibrary`) in the file or
     folder its [Libraries] XeSSPath names; then in its own folder, which is OptiDllPath when set,
     else an `OptiScaler` folder beside the executable when there is one, else the executable's;
-    then by name alone, which finds the executable's first. v10 keeps its custom upscalers under
-    that folder of its own too (OPTISCALER_CUSTOM)."""
+    then by name alone, which finds the executable's first. v10 keeps its custom upscalers and
+    ASI plugins under that folder of its own too (OPTISCALER_CUSTOM, [Plugins] Path)."""
     folder = Path(game_exe).parent
     ini = next((path for path in (folder / OPTISCALER_INI, folder / OPTISCALER_FOLDER / OPTISCALER_INI)
                 if path.is_file()), None)
@@ -992,8 +1019,8 @@ def optiscaler(game_exe):
         return None
     libraries = values.get("libraries", {})
 
-    def named(key):
-        value = libraries.get(key, "auto")
+    def named(key, section=libraries):
+        value = section.get(key, "auto")
         if not value or value.lower() == "auto":
             return None
         path = Path(value)
@@ -1006,11 +1033,24 @@ def optiscaler(game_exe):
     own = named("optidllpath") or folder / OPTISCALER_FOLDER
     own = own if own.is_dir() else folder
     candidates += [own / XESS_NAME, folder / XESS_NAME]
+    ffx_candidates = []
+    chosen_ffx = named("ffxdx12srpath")
+    if chosen_ffx is not None:
+        ffx_candidates.append(chosen_ffx / FFX_CUSTOM_NAME if chosen_ffx.is_dir() else chosen_ffx)
+    ffx_candidates += [own / FFX_CUSTOM_NAME, folder / FFX_CUSTOM_NAME]
+    plugins_section = values.get("plugins", {})
+    chosen_plugins = named("path", plugins_section)
+    plugins_dir = chosen_plugins if chosen_plugins is not None and chosen_plugins.is_dir() else _listed(own, "plugins")
+    load_asi = plugins_section.get("loadasiplugins", "auto").lower() not in ("false", "0")
     upscaler = values.get("upscalers", {}).get("dx12upscaler", "auto") or "auto"
+    known_upscalers = (*OPTISCALER_UPSCALERS, *OPTI_PLUGIN_UPSCALERS)
     return {"ini": ini, "folder": own, "xess": next((path for path in candidates if path.is_file()), None),
+            "ffx": next((path for path in ffx_candidates if path.is_file()), None),
             "upscaler": upscaler.lower(),
-            "custom": None if upscaler.lower() in OPTISCALER_UPSCALERS else _optiscaler_custom(own, upscaler),
-            "menu_key": values.get("menu", {}).get("shortcutkey", "auto").lower()}
+            "custom": None if upscaler.lower() in known_upscalers else _optiscaler_custom(own, upscaler),
+            "menu_key": values.get("menu", {}).get("shortcutkey", "auto").lower(),
+            "plugin_api": _optiscaler_plugin_api(folder, own),
+            "plugins_dir": plugins_dir, "load_asi": load_asi}
 
 
 def _listed(folder, name):
@@ -1109,10 +1149,65 @@ def _upscaler_names(names):
             or (name.lower().endswith(".dll") and ffx_original(name) in names)}
 
 
+def _opti_plugin_placed(record, profile):
+    """The plugins folder NR's dlss-nr.asi went into, by an installation's record, or None."""
+    entry = record["files"].get(OPTI_PLUGIN, {})
+    if not entry.get("placed"):
+        return None
+    return Path(entry["folder"]) if entry.get("folder") else Path(profile.game_exe).parent
+
+
 def _upscaler_placed(record, profile):
     """(The folder, the name) of the game's upscaler DLL an installation put NR's in place of, or None."""
     folder = _xess_placed(record, profile)
     return (folder, XESS_NAME) if folder is not None else _ffx_placed(record, profile)
+
+
+def _opti_plugin_check(profile, record=None):
+    """Whether NR can install as an OptiScaler v10 ASI plugin (`dlss-nr.asi`): (plugins folder,
+    what it is), or (None, why not)."""
+    if game_architecture(profile.game_exe) != "x64":
+        return None, "DirectX 12 through OptiScaler's plugin is for 64-bit games"
+    try:
+        record = record or _game_record(installed_path(profile))
+    except (OSError, ValueError) as error:
+        return None, str(error)
+    placed = _opti_plugin_placed(record, profile)
+    opti = optiscaler(profile.game_exe)
+    if opti is None:
+        return None, (f"NR is installed as an OptiScaler plugin in {placed}, and {OPTISCALER_INI} is missing: "
+                      "Remove NR, or restore OptiScaler")
+    if not placed and not opti["plugin_api"]:
+        return None, "OptiScaler beside this game does not support Plugin API v3"
+    if not opti["load_asi"]:
+        return None, (f"OptiScaler has ASI plugins disabled (LoadAsiPlugins=false in {opti['ini']}): "
+                      "set LoadAsiPlugins=auto or true there, then Check again")
+    if opti["custom"] is not None:
+        return None, (f"NR is installed as an OptiScaler plugin, and OptiScaler upscales this game with its "
+                      f"custom upscaler {opti['custom']['name']} (Dx12Upscaler in {opti['ini']}): choose "
+                      "\"NR + XeSS\" or \"NR + FSR\" in OptiScaler's menu, or Remove NR, then Install NR again "
+                      f"to run NR after {opti['custom']['name']}")
+    folder = placed or opti["plugins_dir"]
+    ours = profile.root / OPTI_PLUGIN
+    if not ours.is_file():
+        return None, f"This release has no {OPTI_PLUGIN}, NR's OptiScaler plugin"
+    if pe_architecture(ours) != "x64":
+        return None, f"{ours} is not a 64-bit OptiScaler plugin"
+    available = []
+    if opti["xess"] is not None:
+        available.append("\"NR + XeSS\"")
+    if opti["ffx"] is not None:
+        available.append("\"NR + FSR\"")
+    if not available:
+        return None, (f"OptiScaler has neither {XESS_NAME} nor {FFX_CUSTOM_NAME} in {opti['folder']}: "
+                      "keep OptiScaler's upscaler DLLs beside it, then Check again")
+    detail = (f"OptiScaler v10 plugin ({OPTI_PLUGIN}) in {folder}: registers {' and '.join(available)} "
+              "and an NR tab in OptiScaler's menu; no DLL is renamed")
+    if opti["upscaler"] in OPTI_PLUGIN_UPSCALERS:
+        detail += f"; OptiScaler is set to {opti['upscaler']}"
+    else:
+        detail += "; choose one of them in OptiScaler's menu (Insert)"
+    return folder, detail
 
 
 def _xess_check(profile, record=None):
@@ -1256,21 +1351,28 @@ def _ffx_check(profile, record=None):
 
 
 def _d3d12_target(profile, record=None):
-    """Which of a DirectX 12 game's upscalers NR stands in front of: ({"upscaler": "xess" or "fsr",
-    "folder", "name": the game's DLL NR's takes the place of, "original": the name the game's keeps
-    beside NR's, "proxy": NR's in the release, "custom": the name of OptiScaler's custom upscaler
-    when the DLL is its, else None}, what it is), or (None, why not).
+    """Which of a DirectX 12 game's upscalers NR stands in front of: ({"upscaler": "opti-plugin",
+    "xess" or "fsr", "folder", "name": the file NR places, "original": the name the game's keeps
+    beside NR's (None for the plugin), "proxy": NR's file in the release, "custom": the name of
+    OptiScaler's custom upscaler when the DLL is its, else None}, what it is), or (None, why not).
 
     By the profile's `upscaler`. "auto" keeps the one an installation placed; else, where OptiScaler
-    is set to a custom upscaler, that one, a FidelityFX DLL and so "fsr" here; else XeSS where the
-    game has it or OptiScaler is beside it, else FSR 3.1; and a game whose XeSS NR cannot stand in
-    front of gets FSR 3.1 where it can, XeSS's reason said."""
+    is set to a custom upscaler, that one, a FidelityFX DLL and so "fsr" here; else OptiScaler v10's
+    ASI plugin where OptiScaler supports Plugin API v3; else XeSS where the game has it or OptiScaler
+    0.9 is beside it, else FSR 3.1; and a game whose XeSS NR cannot stand in front of gets FSR 3.1
+    where it can, XeSS's reason said."""
     if game_architecture(profile.game_exe) != "x64":
         return None, "DirectX 12 through XeSS or FSR 3.1 is for 64-bit games"
     try:
         record = record or _game_record(installed_path(profile))
     except (OSError, ValueError) as error:
         return None, str(error)
+
+    def plugin():
+        folder, detail = _opti_plugin_check(profile, record)
+        target = {"upscaler": "opti-plugin", "folder": folder, "name": OPTI_PLUGIN, "original": None,
+                  "proxy": OPTI_PLUGIN, "custom": None}
+        return (target if folder is not None else None), detail
 
     def xess():
         folder, detail = _xess_check(profile, record)
@@ -1295,10 +1397,14 @@ def _d3d12_target(profile, record=None):
             return None, ("OptiScaler is beside the game, and NR runs after the XeSS it upscales with: "
                           "leave the upscaler to setup")
         return fsr()
+    if _opti_plugin_placed(record, profile) is not None:
+        return plugin()
     if _xess_placed(record, profile) is not None:
         return xess()
     if _ffx_placed(record, profile) is not None or custom is not None:
         return fsr()
+    if opti is not None and opti["plugin_api"]:
+        return plugin()
     target, why = xess()
     if target is not None or opti is not None:
         return target, why
@@ -1554,6 +1660,8 @@ def _placed_release_file(root, arch, name, names):
         return Path(root) / PROXIES[arch]
     if lower in DXVK_FILES:
         return Path(root) / "dxvk" / DXVK_DIRS[arch] / lower
+    if lower == OPTI_PLUGIN:
+        return Path(root) / OPTI_PLUGIN
     if name in _upscaler_names(names):
         return Path(root) / (XESS_PROXY if lower == XESS_NAME else FFX_PROXY)
     return None
@@ -1562,7 +1670,7 @@ def _placed_release_file(root, arch, name, names):
 def _installed_api(names):
     """The API an installation was made for, from the files it placed."""
     placed = {name.lower() for name in names}
-    if _upscaler_names(names):
+    if OPTI_PLUGIN in placed or _upscaler_names(names):
         return "d3d12"
     if placed & set(DXVK_FILES):
         return "dxvk"
@@ -1857,20 +1965,32 @@ def validate(profile):
               f"DXVK for this {arch} game, from {folder}" if arch in LAYERS and not wrong
               else "The release's DXVK is missing or of another architecture: " + ", ".join(wrong))
     if profile.api == "d3d12":
-        # Named for XeSS, the first upscaler NR went in front of; FSR 3.1's choice is said here too.
+        # Named for XeSS, the first upscaler NR went in front of; FSR 3.1 and OptiScaler's plugin are said here too.
         check("xess_library", target is not None, target_detail)
         if target is not None and target["custom"]:
             # Said in the window, not only in the details: setup renames that upscaler's DLL, and
             # NR gets frames only while OptiScaler upscales with it.
             warn("optiscaler_custom", f"OptiScaler's custom upscaler {target['custom']} in {target['folder']}: "
                  "NR runs after it while OptiScaler upscales with it", target["custom"], target["folder"])
+        elif target is not None and target["upscaler"] == "opti-plugin":
+            opti = optiscaler(profile.game_exe)
+            if opti is None or opti["upscaler"] not in OPTI_PLUGIN_UPSCALERS:
+                warn("optiscaler_plugin",
+                     f"OptiScaler plugin in {target['folder']}: choose \"NR + XeSS\" or \"NR + FSR\" in "
+                     "OptiScaler's menu (Insert), and adjust NR on its NR tab", target["folder"])
     files_ok, files_detail, aside = _game_files_plan(profile, arch)
     check("game_files", files_ok, files_detail)
     # Where Install NR writes, before it writes: the game's folder, and for DirectX 12 the folder of
-    # the upscaler NR takes the place of. A game the Xbox app installed may not let it.
+    # the upscaler or OptiScaler plugins folder (or its nearest existing parent if not created yet).
     game_folder = profile.game_exe.parent
     if game_folder.is_dir():
-        folders = [game_folder] + ([Path(target["folder"])] if target is not None else [])
+        def existing_dir(path):
+            for candidate in (Path(path), *Path(path).parents):
+                if candidate.is_dir():
+                    return candidate
+            return Path(path)
+
+        folders = [game_folder] + ([existing_dir(target["folder"])] if target is not None else [])
         refused = [str(folder) for folder in dict.fromkeys(folders) if folder.is_dir() and not _writable(folder)]
         check("game_folder_writable", not refused, "Windows does not let setup write into " + ", ".join(refused)
               if refused else "Setup can write beside the game")
@@ -2052,15 +2172,20 @@ def _log_part(path):
 
 
 def _xess_log_report(profile):
-    """NR's DirectX 12 log, for Save report: the `nr-xess.log` NR's libxess.dll or FidelityFX DLL
-    writes beside itself, in the folder of the game's upscaler it stands in front of. Whether the
-    game's upscaler reached NR at all, and why a frame was turned down, is there and nowhere else
-    (issue #58). Whole, or its start and end as a DXVK log's; None without an installation."""
+    """NR's DirectX 12 log, for Save report: the `nr-xess.log` NR's libxess.dll, FidelityFX DLL or
+    OptiScaler plugin writes beside itself. Whether the game's upscaler reached NR at all, and why
+    a frame was turned down, is there and nowhere else (issue #58). Whole, or its start and end as
+    a DXVK log's; None without an installation."""
     if profile.api != "d3d12":
         return None
     try:
-        placed = _upscaler_placed(_game_record(installed_path(profile)), profile)
-        path = placed[0] / XESS_LOG if placed else None
+        record = _game_record(installed_path(profile))
+        plugin_dir = _opti_plugin_placed(record, profile)
+        if plugin_dir is not None:
+            path = plugin_dir / OPTI_PLUGIN_DIR / XESS_LOG
+        else:
+            placed = _upscaler_placed(record, profile)
+            path = placed[0] / XESS_LOG if placed else None
         if path is None or path.is_symlink() or not path.is_file():
             return None
         return _log_part(path)
@@ -2093,6 +2218,10 @@ def _game_sources(profile, arch, stage=None):
         if target is None:
             raise ValueError(detail)
         folder, name = target["folder"], target["name"]
+        if target["upscaler"] == "opti-plugin":
+            return {OPTI_PLUGIN: (profile.root / OPTI_PLUGIN, folder),
+                    XESS_SETTINGS: (Path(stage or installed_path(profile)) / XESS_SETTINGS,
+                                    folder / OPTI_PLUGIN_DIR)}
         # The copy first, while the game's own is still where it was.
         return {target["original"]: (_upscaler_original(profile, folder, name, record, stage), folder),
                 name: (profile.root / target["proxy"], folder),
@@ -2171,6 +2300,7 @@ def _place_game_files(profile, arch, folder):
     done = []
     try:
         for name, (source, place) in _game_sources(profile, arch, folder).items():
+            place.mkdir(parents=True, exist_ok=True)
             target = place / name
             ours = _sha256(source)
             entry = files.get(name, {})
@@ -2218,8 +2348,8 @@ def _write_proxy_environment(profile, stage, destination):
     it is for, where to record a launch, and the game's own loader if one was set aside."""
     lines = ["# Read by vulkan-1.dll beside the game (nr_vulkan_proxy.c) in the game's own process."
              if profile.api != "d3d12" else
-             "# Read by NR's libxess.dll or FidelityFX DLL beside the game's upscaler "
-             "(src/xess/nr_xess.c, nr_ffx.c), in the game's process.",
+             "# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin "
+             "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c), in the game's process.",
              "NR_GAME_EXE=" + str(profile.game_exe),
              "NR_LAUNCH_STATE=" + str(profile.root / "work/windows-wizard/launch-state.json")]
     if _game_record(stage)["files"].get(PROXY_NAME, {}).get("backup"):
@@ -2239,11 +2369,11 @@ def _cache_lines(profile):
 
 
 def _write_xess_settings(profile, stage, destination):
-    """XESS_SETTINGS, which NR's libxess.dll or amd_fidelityfx_dx12.dll reads beside it: NR after the
-    upscaler, on its output, the daemon's pipe, the ENV_FILE to start the daemon from, whose
-    trigger turns NR on and off, and the experimental speed-up (`_cache_lines`)."""
-    lines = ["# Read by NR's libxess.dll or FidelityFX DLL beside it (src/xess/nr_xess.c, "
-             "nr_ffx.c); Install NR writes it.",
+    """XESS_SETTINGS, which NR's libxess.dll, amd_fidelityfx_dx12.dll or OptiScaler plugin reads
+    beside it: NR after the upscaler, on its output, the daemon's pipe, the ENV_FILE to start the
+    daemon from, whose trigger turns NR on and off, and the experimental speed-up (`_cache_lines`)."""
+    lines = ["# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin beside it "
+             "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c); Install NR writes it.",
              "mode=after", "pipe=" + layer_environment(profile)["NR_LAYER_SOCKET"],
              "env=" + str(destination / ENV_FILE)] + _cache_lines(profile)
     (stage / XESS_SETTINGS).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -2287,6 +2417,11 @@ def _undo_game_files(profile, folder, done):
     folder = Path(folder)
     for name, kind, entry, target in reversed(done):
         target.unlink(missing_ok=True)
+        if kind == "added" and target.parent.name.lower() == OPTI_PLUGIN_DIR:
+            try:
+                target.parent.rmdir()
+            except OSError:
+                pass
         if kind == "set-aside" and (folder / GAME_BACKUP / name).is_file():
             os.replace(folder / GAME_BACKUP / name, target)
         elif kind == "replaced" and (folder / ".undo" / name).is_file():
@@ -2328,6 +2463,7 @@ def uninstall(profile, emit=None):
     try:
         record = _game_record(destination)
         placed_any = any(entry.get("placed") for entry in record["files"].values())
+        opti_plugin = _opti_plugin_placed(record, profile)
         upscaler = _upscaler_placed(record, profile)
         upscalers = _upscaler_names(record["files"])
         for name in sorted(record["files"]):
@@ -2358,6 +2494,14 @@ def uninstall(profile, emit=None):
             _remove_dxvk_logs(profile, destination, record)
         if upscaler and not kept:
             (upscaler[0] / XESS_LOG).unlink(missing_ok=True)
+        if opti_plugin and not kept:
+            nr_dir = opti_plugin / OPTI_PLUGIN_DIR
+            for leftover in (XESS_LOG, *OPTI_PLUGIN_COPIES):
+                (nr_dir / leftover).unlink(missing_ok=True)
+            try:
+                nr_dir.rmdir()
+            except OSError:
+                pass
         if kept:
             return {"ok": False, "error": "Changed since NR put them there, so left as they are: "
                     + ", ".join(kept) + ". The dlss-nr folder keeps the game's originals.", "kept": kept}

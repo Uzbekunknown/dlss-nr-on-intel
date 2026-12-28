@@ -59,7 +59,7 @@ INPUT_IMPORTS = ("xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll", "xinput1_2
 # renderer load them.
 API_NAMES = {
     "vk": ((b"vulkan-1", "vulkan-1".encode("utf-16-le")), (b"vkGetInstanceProcAddr", b"vkCreateInstance")),
-    "dx12": ((b"d3d12.dll", b"D3D12.dll", "d3d12.dll".encode("utf-16-le"), "D3D12.dll".encode("utf-16-le")),
+    "dx12": ((b"d3d12", b"D3D12", "d3d12".encode("utf-16-le"), "D3D12".encode("utf-16-le")),
              (b"D3D12CreateDevice",)),
 }
 # The largest executable searched for those names: a mapping costs nothing, a search reads it all.
@@ -749,11 +749,19 @@ def inspect_game(found):
 
 def _ways(apis, upscalers, opti, chosen, alternates):
     """NR's ways into the game, the one setup offers first, and why there is none when there is
-    none: DirectX 12 in front of the game's XeSS or FSR 3.1 (or OptiScaler's), DirectX 8-11
-    through DXVK, Vulkan as it is."""
+    none: DirectX 12 through OptiScaler's v10 plugin or in front of the game's XeSS or FSR 3.1
+    (or OptiScaler 0.9 / custom upscaler), DirectX 8-11 through DXVK, Vulkan as it is."""
     ways = []
-    upscaler = "xess" if "xess" in upscalers else "fsr31" if "fsr31" in upscalers else \
-        "optiscaler" if opti and (opti.get("xess") or opti.get("custom")) else ""
+    if opti and opti.get("plugin_api") and not opti.get("custom") and (opti.get("xess") or opti.get("ffx")):
+        upscaler = "optiscaler_plugin"
+    elif opti and (opti.get("custom") or opti.get("xess")):
+        upscaler = "optiscaler"
+    elif "xess" in upscalers:
+        upscaler = "xess"
+    elif "fsr31" in upscalers:
+        upscaler = "fsr31"
+    else:
+        upscaler = ""
     if "dx12" in apis and upscaler:
         ways.append({"api": "d3d12", "exe": str(alternates.get("dx12", chosen)), "via": upscaler})
     older = next((api for api in ("dx11", "dx10", "dx9", "dx8") if api in apis), None)

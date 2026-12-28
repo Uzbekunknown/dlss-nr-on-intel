@@ -228,6 +228,38 @@ class SteamTests(LibraryFixture):
         # Without a release to compare with, nothing is said to need updating.
         self.assertEqual([game["nr_update"] for game in self.find()["games"]], [False, False])
 
+    def test_optiscaler_v10_plugin_and_optiscaler_09(self):
+        folder = steam_manifest(self.steam, 99, "OptiGame", "OptiGame")
+        write_pe_importing(folder / "OptiGame.exe", ["d3d12.dll", "dxgi.dll", "xinput1_4.dll"], text=bytes(4096))
+        (folder / "OptiScaler.ini").write_text("[Upscalers]\nDx12Upscaler=auto\n", encoding="utf-8")
+        write_pe(folder / "dxgi.dll", suffix=b"OptiScaler 0.9.4\0")
+        write_pe(folder / "libxess.dll")
+        game = self.game(self.find(), "OptiGame")
+        self.assertTrue(game["optiscaler"])
+        self.assertEqual(self.ways(game), [("d3d12", "optiscaler", "OptiGame.exe")])
+        # OptiScaler v10 (Plugin API v3) prefers the ASI plugin even when the game also ships XeSS.
+        write_pe(folder / "dxgi.dll", suffix=b"OptiPluginInit\0Api_RegisterProvider Registering provider\0")
+        own = folder / "OptiScaler"
+        write_pe(own / "amd_fidelityfx_upscaler_dx12.dll")
+        game = self.game(self.find(), "OptiGame")
+        self.assertTrue(game["optiscaler"])
+        self.assertEqual(self.ways(game), [("d3d12", "optiscaler_plugin", "OptiGame.exe")])
+        # A custom folder upscaler still routes through OptiScaler's custom upscaler path.
+        (folder / "OptiScaler.ini").write_text("[Upscalers]\nDx12Upscaler=xmxsr\n", encoding="utf-8")
+        write_pe(own / "custom" / "xmxsr" / "ffx" / "amd_fidelityfx_upscaler_dx12.dll")
+        game = self.game(self.find(), "OptiGame")
+        self.assertEqual(self.ways(game), [("d3d12", "optiscaler", "OptiGame.exe")])
+        # A DX12 game that loads D3D12 without ".dll" (like DOA6LR: D3D12 + D3D12CreateDevice) with OptiScaler v10 as d3d12.dll.
+        doa = steam_manifest(self.steam, 100, "DOA6Like", "DOA6Like")
+        write_pe_importing(doa / "DOA6Like.exe", ["dxgi.dll", "xinput1_4.dll"],
+                           text=b"D3D12\0D3D12CreateDevice\0" + bytes(4096))
+        (doa / "OptiScaler.ini").write_text("[Upscalers]\nDx12Upscaler=auto\n", encoding="utf-8")
+        write_pe(doa / "d3d12.dll", suffix=b"OptiPluginInit\0Api_RegisterProvider Registering provider\0")
+        write_pe(doa / "OptiScaler" / "libxess.dll")
+        game = self.game(self.find(), "DOA6Like")
+        self.assertEqual((game["apis"], game["optiscaler"]), (["dx12"], True))
+        self.assertEqual(self.ways(game), [("d3d12", "optiscaler_plugin", "DOA6Like.exe")])
+
     def test_a_folder_without_an_executable_is_listed_with_why(self):
         steam_manifest(self.steam, 30, "Empty", "Empty")
         game = self.game(self.find(), "Empty")

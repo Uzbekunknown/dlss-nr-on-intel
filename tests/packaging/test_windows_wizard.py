@@ -975,6 +975,193 @@ class WizardFixture(unittest.TestCase):
         self.assertEqual(target["folder"], elsewhere / "custom" / "xmxsr" / "FFX")
         self.assertIn("ShortcutKey", detail)
 
+    def opti_plugin_game(self, *, upscaler="auto", load_asi="auto", with_xess=True, with_ffx=True,
+                         plugins_path=None, api_v3=True, flat=False, dll_name="dxgi.dll"):
+        """A DirectX 12 game with OptiScaler v10 beside it (Plugin API v3 by default)."""
+        top = self.base / "OptiScaler v10 game (test)"
+        exe = write_pe(top / "Game.exe")
+        own = top if flat else top / core.OPTISCALER_FOLDER
+        own.mkdir(parents=True, exist_ok=True)
+        markers = b"OptiPluginInit\0Api_RegisterProvider Registering provider\0" if api_v3 else b"OptiScaler 0.9.4\0"
+        write_pe(top / dll_name, suffix=markers)
+        lines = ["[Upscalers]", f"Dx12Upscaler={upscaler}", "[Plugins]", f"LoadAsiPlugins={load_asi}"]
+        if plugins_path is not None:
+            lines.append(f"Path={plugins_path}")
+        lines += ["[Menu]", "ShortcutKey=auto"]
+        (top / core.OPTISCALER_INI).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if with_xess:
+            write_pe_exporting(own / core.XESS_NAME, XESS_EXPORTS[:-1], suffix=b"OptiScaler's XeSS")
+        if with_ffx:
+            write_pe_exporting(own / core.FFX_CUSTOM_NAME, FFX_EXPORTS, suffix=b"OptiScaler's FSR")
+        write_pe_exporting(self.root / core.OPTI_PLUGIN, ("OptiPluginInit",), suffix=b"NR OptiScaler plugin v1")
+        write_pe_exporting(self.root / core.XESS_PROXY, XESS_EXPORTS, suffix=b"NR's XeSS proxy")
+        write_pe_exporting(self.root / core.FFX_PROXY, FFX_EXPORTS, suffix=b"NR's FSR proxy")
+        return replace(self.profile, api="d3d12", game_exe=exe), own
+
+    def test_d3d12_installs_optiscaler_v10_plugin_and_remove_cleans_up(self):
+        profile, own = self.opti_plugin_game()
+        plugins = own / "plugins"
+        nr_dir = plugins / core.OPTI_PLUGIN_DIR
+        xess_bytes = (own / core.XESS_NAME).read_bytes()
+        ffx_bytes = (own / core.FFX_CUSTOM_NAME).read_bytes()
+        self.assertFalse(plugins.exists())
+
+        target, detail = core._d3d12_target(profile)
+        self.assertEqual(target, {"upscaler": "opti-plugin", "folder": plugins, "name": core.OPTI_PLUGIN,
+                                  "original": None, "proxy": core.OPTI_PLUGIN, "custom": None})
+        self.assertIn('"NR + XeSS" and "NR + FSR"', detail)
+        self.assertIn("no DLL is renamed", detail)
+        self.assertNotIn("ShortcutKey", detail)
+
+        checked = core.validate(profile)
+        self.assertTrue(checked["ok"], checked)
+        self.assertEqual(checked["plan"]["aside"], [])
+        self.assertEqual([(w["name"], w["values"]) for w in checked["warnings"]],
+                         [("optiscaler_plugin", [str(plugins)])])
+        window = (Path(core.__file__).resolve().parent / "windows-wizard.ps1").read_text(encoding="utf-8")
+        self.assertEqual(window.count("'Warn.optiscaler_plugin'="), 4)
+
+        # Once the user picks NR + XeSS or NR + FSR in OptiScaler.ini, the reminder disappears and
+        # neither name is mistaken for a custom\ folder upscaler.
+        ini = profile.game_exe.parent / core.OPTISCALER_INI
+        for picked in ("NR + XeSS", "NR + FSR"):
+            ini.write_text(f"[Upscalers]\nDx12Upscaler={picked}\n[Plugins]\nLoadAsiPlugins=auto\n", encoding="utf-8")
+            self.assertIsNone(core.optiscaler(profile.game_exe)["custom"])
+            self.assertEqual(core.validate(profile)["warnings"], [])
+        ini.write_text("[Upscalers]\nDx12Upscaler=auto\n[Plugins]\nLoadAsiPlugins=auto\n", encoding="utf-8")
+
+        result = core.install(profile)
+        self.assertTrue(result["ok"], result)
+        installed = core.installed_path(profile)
+        self.assertEqual((plugins / core.OPTI_PLUGIN).read_bytes(), (self.root / core.OPTI_PLUGIN).read_bytes())
+        self.assertEqual((own / core.XESS_NAME).read_bytes(), xess_bytes)
+        self.assertEqual((own / core.FFX_CUSTOM_NAME).read_bytes(), ffx_bytes)
+        self.assertFalse((installed / core.GAME_BACKUP).exists())
+        self.assertFalse((profile.game_exe.parent / core.PROXY_NAME).exists())
+        settings = (nr_dir / core.XESS_SETTINGS).read_text(encoding="utf-8").splitlines()
+        self.assertIn("mode=after", settings)
+        self.assertIn("pipe=" + core.layer_environment(profile)["NR_LAYER_SOCKET"], settings)
+        self.assertIn("env=" + str(installed / core.ENV_FILE), settings)
+
+        # Installation state detects d3d12 API and notices when dlss-nr.asi is updated in the release.
+        state = core.installation_state(self.root, installed)
+        self.assertEqual((state["api"], state["current"]), ("d3d12", True))
+        write_pe_exporting(self.root / core.OPTI_PLUGIN, ("OptiPluginInit",), suffix=b"NR OptiScaler plugin v2")
+        state = core.installation_state(self.root, installed)
+        self.assertEqual((state["current"], state["changed"]), (False, [core.OPTI_PLUGIN]))
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertEqual((plugins / core.OPTI_PLUGIN).read_bytes(), (self.root / core.OPTI_PLUGIN).read_bytes())
+        self.assertFalse((installed / ".undo").exists())
+
+        # set_pacing rewrites cache lines in plugins\dlss-nr\nr-xess.txt and updates its recorded hash.
+        paced = replace(profile, nr_cache=True, nr_cache_fade=True)
+        self.assertTrue(core.set_pacing(paced)["applied"])
+        updated_settings = (nr_dir / core.XESS_SETTINGS).read_text(encoding="utf-8").splitlines()
+        self.assertIn("cache=2", updated_settings)
+        self.assertIn("cache_fade=1", updated_settings)
+
+        # Save report includes plugins\dlss-nr\nr-xess.log.
+        (nr_dir / core.XESS_LOG).write_text("OptiScaler's plugin\nNR + FSR is picked\n", encoding="utf-8")
+        report = self.base / "opti-plugin-report.json"
+        with patch.object(core, "_system_metadata", return_value={}):
+            self.assertTrue(core.export_report(profile, report)["ok"])
+        carried = core._read_json(report)["nr_xess_log"]
+        self.assertEqual(Path(carried["path"]), nr_dir / core.XESS_LOG)
+        self.assertIn("NR + FSR is picked", carried["text"])
+
+        # Remove NR removes dlss-nr.asi, nr-xess.txt, runtime leftovers (log + copied DLLs) and empty dlss-nr\.
+        for leftover in core.OPTI_PLUGIN_COPIES:
+            (nr_dir / leftover).write_bytes(b"copied by nr_opti.c")
+        removed = core.uninstall(profile)
+        self.assertTrue(removed["ok"], removed)
+        self.assertFalse((plugins / core.OPTI_PLUGIN).exists())
+        self.assertFalse(nr_dir.exists())
+        self.assertFalse(installed.exists())
+        self.assertEqual((own / core.XESS_NAME).read_bytes(), xess_bytes)
+        self.assertEqual((own / core.FFX_CUSTOM_NAME).read_bytes(), ffx_bytes)
+
+        # A late commit failure rolls back dlss-nr.asi, nr-xess.txt and empty dlss-nr\.
+        with patch.object(core, "save_profile", side_effect=ValueError("fixture commit failure")):
+            failed = core.install(profile)
+        self.assertFalse(failed["ok"])
+        self.assertFalse((plugins / core.OPTI_PLUGIN).exists())
+        self.assertFalse(nr_dir.exists())
+
+    def test_d3d12_optiscaler_v10_plugin_checks_and_fallbacks(self):
+        # OptiScaler 0.9.x (no plugin SDK): falls back to libxess.dll proxy.
+        profile, own = self.opti_plugin_game(api_v3=False, flat=True)
+        self.assertFalse(core.optiscaler(profile.game_exe)["plugin_api"])
+        target, _ = core._d3d12_target(profile)
+        self.assertEqual(target["upscaler"], "xess")
+
+        # Early v10 with OptiPluginInit but no RegisterProvider: still falls back to xess.
+        write_pe(profile.game_exe.parent / "dxgi.dll", suffix=b"OptiPluginInit\0v1\0")
+        self.assertFalse(core.optiscaler(profile.game_exe)["plugin_api"])
+        self.assertEqual(core._d3d12_target(profile)[0]["upscaler"], "xess")
+
+        # Upgrade to API v3 with LoadAsiPlugins=false: refused with clear guidance.
+        shutil.rmtree(profile.game_exe.parent)
+        profile, own = self.opti_plugin_game(load_asi="false")
+        check = self.checks(profile)["xess_library"]
+        self.assertFalse(check["ok"])
+        self.assertIn("LoadAsiPlugins=false", check["detail"])
+
+        # Missing both upscaler DLLs in OptiScaler's folder: refused.
+        ini = profile.game_exe.parent / core.OPTISCALER_INI
+        ini.write_text("[Upscalers]\nDx12Upscaler=auto\n[Plugins]\nLoadAsiPlugins=true\n", encoding="utf-8")
+        (own / core.XESS_NAME).unlink()
+        # With FSR alone, still succeeds and advertises "NR + FSR" alone.
+        check = self.checks(profile)["xess_library"]
+        self.assertTrue(check["ok"], check)
+        self.assertIn('"NR + FSR"', check["detail"])
+        self.assertNotIn('"NR + XeSS"', check["detail"])
+        (own / core.FFX_CUSTOM_NAME).unlink()
+        check = self.checks(profile)["xess_library"]
+        self.assertFalse(check["ok"])
+        self.assertIn(core.XESS_NAME, check["detail"])
+        self.assertIn(core.FFX_CUSTOM_NAME, check["detail"])
+
+        # Restore FSR; missing or 32-bit dlss-nr.asi in release is caught cleanly.
+        write_pe_exporting(own / core.FFX_CUSTOM_NAME, FFX_EXPORTS, suffix=b"OptiScaler's FSR")
+        write_pe(self.root / core.OPTI_PLUGIN, x64=False)
+        self.assertFalse(self.checks(profile)["xess_library"]["ok"])
+        (self.root / core.OPTI_PLUGIN).unlink()
+        check = self.checks(profile)["xess_library"]
+        self.assertFalse(check["ok"])
+        self.assertIn(core.OPTI_PLUGIN, check["detail"])
+        write_pe_exporting(self.root / core.OPTI_PLUGIN, ("OptiPluginInit",), suffix=b"NR OptiScaler plugin")
+
+        # [Plugins] Path=...: used when it exists, falls back to OptiScaler\plugins when absent.
+        custom_plugins = profile.game_exe.parent / "my_plugins"
+        ini.write_text("[Upscalers]\nDx12Upscaler=auto\n[Plugins]\nPath=my_plugins\n", encoding="utf-8")
+        self.assertEqual(core.optiscaler(profile.game_exe)["plugins_dir"], own / "plugins")
+        custom_plugins.mkdir()
+        self.assertEqual(core.optiscaler(profile.game_exe)["plugins_dir"], custom_plugins)
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertTrue((custom_plugins / core.OPTI_PLUGIN).is_file())
+        self.assertTrue((custom_plugins / core.OPTI_PLUGIN_DIR / core.XESS_SETTINGS).is_file())
+
+        # Switching Dx12Upscaler to a custom folder upscaler after plugin install is flagged, and
+        # removing NR lets the custom upscaler take over.
+        custom_dir = own / "custom" / "xmxsr" / "ffx"
+        write_pe_exporting(custom_dir / core.FFX_CUSTOM_NAME, FFX_EXPORTS, suffix=b"XMX-SR")
+        ini.write_text("[Upscalers]\nDx12Upscaler=xmxsr\n[Plugins]\nPath=my_plugins\n", encoding="utf-8")
+        check = self.checks(profile)["xess_library"]
+        self.assertFalse(check["ok"])
+        self.assertIn("custom upscaler xmxsr", check["detail"])
+
+        # Missing OptiScaler.ini after plugin install is also reported cleanly, and Remove NR still works.
+        ini.unlink()
+        check = self.checks(profile)["xess_library"]
+        self.assertFalse(check["ok"])
+        self.assertIn(core.OPTISCALER_INI, check["detail"])
+        self.assertTrue(core.uninstall(profile)["ok"])
+        self.assertFalse((custom_plugins / core.OPTI_PLUGIN).exists())
+        # Restore ini with custom upscaler: setup now targets xmxsr via nr_ffx.dll.
+        ini.write_text("[Upscalers]\nDx12Upscaler=xmxsr\n[Plugins]\nPath=my_plugins\n", encoding="utf-8")
+        target, _ = core._d3d12_target(profile)
+        self.assertEqual((target["upscaler"], target["custom"]), ("fsr", "xmxsr"))
+
     def test_d3d12_in_front_of_the_games_fsr_says_when_optiscaler_takes_a_custom_upscaler(self):
         # NR in front of the game's own FSR 3.1, then OptiScaler set beside it to a custom upscaler,
         # which takes the game's FidelityFX calls: NR would get none.
