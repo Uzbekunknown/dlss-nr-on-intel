@@ -4,3 +4,10 @@
 * text=auto eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# GitHub Linguist: exclude test suites and offline bench/RE tools from the language bar,
+# and label Vulkan compute shaders and OpenCL kernels explicitly.
+tests/** linguist-detectable=false
+tools/** linguist-detectable=false
+*.comp linguist-language=GLSL
+*.cl linguist-language=OpenCL
