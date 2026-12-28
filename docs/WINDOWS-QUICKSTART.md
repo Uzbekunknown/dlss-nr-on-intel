@@ -209,7 +209,7 @@ import. If the GPU or OpenCL runtime does not support these extensions, `libxmx.
 falls back to Vulkan compute automatically.
 
 - From Command Prompt: set `set "XMX_OPENCL=1"` (bit-exact E4M3) or
-  `set "XMX_OPENCL=fast"` (skips E4M3 quantization) before starting the game/daemon.
+  `set "XMX_OPENCL=fast"` (cheaper arithmetic, close to it) before starting the game/daemon.
 - From the Windows Setup window (`NR-Setup.exe`) or the in-game panel: choose **OpenCL Xe2 —
   exact** (`XMX_OPENCL=1`) or **OpenCL Xe2 — fast, lower precision** (`XMX_OPENCL=fast`) under
   **Compute backend** on the **NR controls** tab (writes `XMX_OPENCL` into `nr-env.txt` for the

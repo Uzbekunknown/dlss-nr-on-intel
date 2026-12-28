@@ -223,18 +223,19 @@ frames until the next: it pulses less, and costs most of the gain (16.7).
   them, NR runs on Vulkan. The picture is Vulkan's: of 36 captured game frames at render scale
   0.4, 35 came out the same bytes. At full scale with network A about half did, and the others
   differed slightly (48 dB or closer).
-- **OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)** (`XMX_OPENCL=fast`): leaves
-  out the network's rounding to 8-bit floats between layers. It is a little faster still, and
-  its picture differs from the exact one (about 38 dB), so try **exact** first.
+- **OpenCL Xe2 — fast, lower precision (Arc B-series & Core Ultra)** (`XMX_OPENCL=fast`): the same
+  network in cheaper arithmetic, half precision and partly 8-bit integers. It takes about a third
+  less time than exact at render scale 0.4 and half at 1.0. Its picture differs a little from the
+  exact one: 44–51 dB on average over saved frames of three games, 38 dB on the worst.
 
 NR's own time for a frame in the speed test, on the Arc 140V with network B and render scale 0.4
-(driver 32.0.101.9261, 2026-12-22):
+(driver 32.0.101.9261, 2026-12-27):
 
 | | 1280×720 | 1920×1080 |
 | --- | ---: | ---: |
 | Vulkan | 11 ms | 21 ms |
-| OpenCL, exact | 8 ms | 13 ms |
-| OpenCL, fast | 7 ms | 11 ms |
+| OpenCL, exact | 7 ms | 12 ms |
+| OpenCL, fast | 5 ms | 8 ms |
 
 In Hogwarts Legacy (FSR 3.1, 1680×1050) NR went from 30 frames a second on Vulkan to 35 with
 exact and 37 with fast (2026-12-15). OpenCL has also run in Mortal Kombat 11 (DXVK) and

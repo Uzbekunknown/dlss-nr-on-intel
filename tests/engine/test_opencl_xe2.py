@@ -5,8 +5,11 @@ Exercises the opt-in Intel Xe2 OpenCL 3.0 backend (`nr_opencl_xe2.{h,c}` +
 `opencl/xe2_kernels.cl`) integrated into `libxmx`:
   - skips cleanly (exit 77) when the OpenCL runtime or required Intel extensions are absent;
   - checks kernel creation and a complete inference in both exact and fast modes;
+  - checks that fast mode draws the exact mode's picture, with the vector-engine kernels
+    and with the older ones that stand in where a driver refuses inline vISA;
   - verifies exact bit-for-bit head parity (`max_err == 0.0`) between default Vulkan
-    and `XMX_OPENCL=1` on Preset B (`320x320` and `512x288`) via `work/test_net_c`;
+    and `XMX_OPENCL=1` on Preset B via `work/test_net_c`, including the 1080p
+    fields at render scales 0.4 and 0.55;
   - on Linux, verifies end-to-end zero-copy Vulkan DMA-BUF <-> OpenCL execution inside live
     `work/nr_daemon` + `work/libnr_layer.so` under `NR_LAYER_GPU_ASYNC=1` +
     `XMX_OPENCL=1` + `XMX_QUEUE_FAMILY=compute` with Khronos Validation + Sync
@@ -92,17 +95,32 @@ def has_xe2_opencl():
     return False, "no OpenCL GPU with Xe2 2D-Block-IO + DPAS"
 
 
-def run_net_c(height, width, seed, opencl: str | None, no_extmem=False):
+def smooth_picture(height, width):
+    """Soft colour blobs, a 6 x 12 random grid stretched over the field."""
+    grid = np.random.default_rng(1).random((6, 12, 3)).astype(np.float32)
+    y, x = np.linspace(0, 4.999, height), np.linspace(0, 10.999, width)
+    j, i = y.astype(int), x.astype(int)
+    v, u = (y - j)[:, None, None], (x - i)[None, :, None]
+    top = grid[j][:, i] * (1 - u) + grid[j][:, i + 1] * u
+    low = grid[j + 1][:, i] * (1 - u) + grid[j + 1][:, i + 1] * u
+    return (top * (1 - v) + low * v).astype(np.float32)
+
+
+def run_net_c(height, width, seed, opencl: str | None, no_extmem=False, *, compact=True, fused=True,
+              color=None, xve=True):
     sys.path.insert(0, str(ROOT / "src" / "ref"))
     import nr_frame  # noqa: E402
-    rng = np.random.default_rng(seed)
-    color = rng.random((height, width, 3), dtype=np.float32)
+    if color is None:
+        color = np.random.default_rng(seed).random((height, width, 3), dtype=np.float32)
     features = nr_frame.make_features(color, **nr_frame.PROFILES["standard"]).astype(np.float16)
     with tempfile.TemporaryDirectory() as td:
         in_path = pathlib.Path(td) / "in.bin"
         out_path = pathlib.Path(td) / "head.f32"
         features.tofile(in_path)
         env = dict(os.environ)
+        env["NR_COMPACT_HEAD"] = "1" if compact else "0"
+        env["XMX_CL_NO_MEGA"] = "0" if fused else "1"
+        env["XMX_CL_FAST_XVE"] = "1" if xve else "0"
         if opencl:
             env["XMX_OPENCL"] = opencl
         else:
@@ -151,7 +169,9 @@ def main():
 
     print("test_opencl_xe2: OpenCL Xe2 backend bit-exactness & live daemon checks")
     vk_ref = {}
-    for h, w in ((320, 320), (288, 512)):
+    # 768x448 exercises the 96-row split-K dispatch. 1088x640 reaches
+    # 256 rows, where the long projection switches to 32x32 tiles.
+    for h, w in ((320, 320), (288, 512), (448, 768), (640, 1088)):
         vk_arr, _ = run_net_c(h, w, 101, opencl=None)
         vk_ref[(h, w)] = vk_arr
         cl_arr, cl_err = run_net_c(h, w, 101, opencl="1")
@@ -164,6 +184,19 @@ def main():
               vk_arr.shape == cl_arr.shape and max_err == 0.0,
               f"max_err={max_err:.6f} exact={exact:.3f}%")
 
+    # The shifted last window clips four pixels at either side of the field.
+    # Check both widths of the block store and the separate window kernels
+    # used when fusion is unavailable, including every border pixel.
+    ref = vk_ref[(288, 512)].reshape(288, 512, 4)
+    for fused in (True, False):
+        full, log = run_net_c(288, 512, 101, opencl="1", compact=False, fused=fused)
+        full = full.reshape(288, 512, 16)
+        name = "fused" if fused else "unfused"
+        check(f"Preset B {name} C32 head matches compact Vulkan and zero-fills columns 4..15",
+              "OpenCL Xe2 backend active" in log and
+              np.array_equal(full[..., :4].view(np.uint32), ref.view(np.uint32)) and
+              not np.any(full[..., 4:]))
+
     # Fast mode builds a separate pair of programs. Each must supply all kernels
     # selected for its register mode, even when an individual frame uses only some.
     fast, log = run_net_c(320, 320, 101, opencl="fast")
@@ -171,6 +204,20 @@ def main():
           "OpenCL Xe2 backend active" in log and "fast/no-e4m3" in log)
     check("Preset B fast mode returns a complete finite head",
           fast.shape == vk_ref[(320, 320)].shape and np.isfinite(fast).all() and np.any(fast))
+
+    # The rounding to E4M3 between the layers decides which picture the network draws. Fast mode
+    # left it out until 2026-12-27, and on this field its red, green and blue then followed the
+    # exact ones at 0.50, 0.72 and -0.18, as on many game frames; noise and hard edges hid it.
+    # The C engine also hands the kernels' buffers around, so this goes through test_net_c.
+    for h, w in ((448, 768), (640, 1088)):
+        soft = smooth_picture(h, w)
+        want, _ = run_net_c(h, w, 0, opencl="1", color=soft)
+        for xve in (True, False):
+            got, log = run_net_c(h, w, 0, opencl="fast", color=soft, xve=xve)
+            follows = [float(np.corrcoef(want[c::4], got[c::4])[0, 1]) for c in range(3)]
+            kernels = "vector-engine" if xve and "xve=on" in log else "older"
+            check(f"Preset B {w}x{h} fast mode draws the exact picture ({kernels} kernels)",
+                  min(follows) > 0.95, "correlation " + " ".join(f"{f:.3f}" for f in follows))
 
     # Verify Tier 2 shadow-sync fallback (used on drivers without external memory import)
     sh_arr, sh_err = run_net_c(288, 512, 101, opencl="1", no_extmem=True)

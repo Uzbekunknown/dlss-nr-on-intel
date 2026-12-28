@@ -1,6 +1,6 @@
 /*
  * nr_opencl_xe2.h — Optional Intel Xe2 OpenCL 3.0 backend (2D-Block-IO + SG16 DPAS)
- * for libxmx. Opt-in via XMX_OPENCL=1 (bit-exact E4M3) or XMX_OPENCL=fast (no-e4m3).
+ * for libxmx. Opt-in via XMX_OPENCL=1 (bit-exact E4M3) or XMX_OPENCL=fast (close to it and faster).
  *
  * Loads libOpenCL.so.1 (Linux) or OpenCL.dll (Windows) dynamically at runtime with no
  * build-time OpenCL SDK dependency. Uses zero-copy Vulkan external memory import
