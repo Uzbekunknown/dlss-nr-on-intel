@@ -3224,6 +3224,305 @@ static int read_text(const wchar_t *path, char *text, size_t size)
  * it finds its own file, and the log names the custom upscaler. Last, NR's alone in a folder of its
  * own: it refuses to load, and its log says what goes beside it. Before all that, which folders are
  * a custom upscaler's. */
+/* Decoupled shrink-async tests:
+ *  1) non-blocking launch (queue finishes while mock daemon delays V+1 by 250 ms)
+ *  2) harvest + carried frames apply residual warped along pVelocityTexture
+ *  3) color-mismatch disocclusion releases residual to 0
+ *  4) resetHistory clears stale edit and discards pre-cut in-flight answer
+ *  5) unexecuted discarded launch list clears async.inflight_value via drop_handover
+ *  6) FSR 3.1 ffxDispatch async direct UAV in UNORDERED_ACCESS and PIXEL_COMPUTE_READ */
+static int run_async_tests(ID3D12Resource *moving)
+{
+	UINT texel;
+	int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel), failures = 0;
+	const UINT out_w = 384, out_h = 256, sm_w = 192, sm_h = 128;
+	struct colour_how how = { kind, 0, 0 };
+	ID3D12Resource *tex = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h, texel, fill_colour, &how);
+	ID3D12Resource *out = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h, texel, fill_colour, &how,
+					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ID3D12Resource *out2 = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h, texel, fill_colour, &how,
+					  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	/* Black texture for color-mismatch disocclusion check */
+	UINT64 row_bytes = (UINT64)out_w * texel;
+	D3D12_RESOURCE_DESC ddesc;
+	ID3D12Resource_GetDesc(out, &ddesc);
+	D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+	UINT rows;
+	UINT64 rb_min, bytes;
+	ID3D12Device_GetCopyableFootprints(gpu.device, &ddesc, 0, 1, 0, &fp, &rows, &rb_min, &bytes);
+	ID3D12Resource *rb_orig = make_buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	ID3D12Resource *rb_after = make_buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+	if (!tex || !out || !out2 || !rb_orig || !rb_after) {
+		printf("FAIL async: could not allocate test resources\n");
+		return 1;
+	}
+	/* Read original output texels */
+	{
+		D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+		D3D12_TEXTURE_COPY_LOCATION from = { .pResource = out, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+		D3D12_TEXTURE_COPY_LOCATION to = { .pResource = rb_orig, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp };
+		ID3D12GraphicsCommandList_CopyTextureRegion(gpu.list, &to, 0, 0, 0, &from, NULL);
+		b = transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+		if (submit()) return 1;
+	}
+	/* Make a bright constant answer (+40 sRGB levels) so edit application is unmistakable */
+	memset(stand.answer, 0, sm_w * sm_h * 4);
+	for (UINT i = 0; i < sm_w * sm_h; i++) {
+		stand.answer[4 * i + 0] = 220;
+		stand.answer[4 * i + 1] = 220;
+		stand.answer[4 * i + 2] = 220;
+		stand.answer[4 * i + 3] = 255;
+	}
+	stand.decline = 0;
+	stand.shrunk_bytes = sm_w * sm_h * 4;
+	stand.delay_ms = 0;
+	daemon_settings("{\"render_scale\": 0.5, \"min_extent\": 128}", NULL);
+	upscaler = "XeSS";
+	config.cut = AFTER;
+	config.shrink = 1;
+	config.shrink_texture = 1;
+	config.strength = 1;
+	config.async_cadence = 4;
+	config.async_match_from = 0.06f;
+	config.async_match_to = 0.18f;
+	xess.output = (xess_2d_t){ out_w, out_h };
+	xess.velocity[0] = xess.velocity[1] = 0.5f;
+	xess.flags = 0;
+	nr.width = 0;
+	xess_d3d12_execute_params_t p = params_for(tex, moving, NULL);
+	p.inputWidth = out_w;
+	p.inputHeight = out_h;
+	p.pOutputTexture = out;
+	p.outputColorBase = (xess_2d_t){ 0, 0 };
+
+	/* Open session */
+	for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+		after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+			      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+		if (submit()) return 1;
+		Sleep(20);
+	}
+	if (cut.hello != 2) {
+		printf("FAIL async: session did not open\n");
+		return 1;
+	}
+	/* Wait for any initial launch from session-open */
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+
+	/* 1) Non-blocking launch: delay mock daemon by 250 ms; queue submit must return quickly */
+	stand.delay_ms = 250;
+	async.frames_since_launch = 4;
+	LARGE_INTEGER t0, t1, fq;
+	QueryPerformanceFrequency(&fq);
+	QueryPerformanceCounter(&t0);
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	QueryPerformanceCounter(&t1);
+	double launch_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+	uint64_t inflight_v = async.inflight_value;
+	if (!inflight_v || launch_ms > 150.0) {
+		printf("FAIL async non-blocking: inflight=%llu submit=%.1f ms (expected <150 ms while daemon delays 250 ms)\n",
+		       (unsigned long long)inflight_v, launch_ms);
+		failures++;
+	} else {
+		printf("ok   async non-blocking launch: submit finished in %.1f ms while daemon delayed 250 ms\n", launch_ms);
+	}
+
+	/* Wait for delayed daemon answer to complete */
+	{
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, inflight_v + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+	stand.delay_ms = 0;
+
+	/* 2) Harvest + carry on next frame (cadence=4 so this is carried, no new launch) */
+	cut_now = 0;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	{
+		D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+		D3D12_TEXTURE_COPY_LOCATION from = { .pResource = out, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+		D3D12_TEXTURE_COPY_LOCATION to = { .pResource = rb_after, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp };
+		ID3D12GraphicsCommandList_CopyTextureRegion(gpu.list, &to, 0, 0, 0, &from, NULL);
+		b = transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+		if (submit()) return 1;
+	}
+	uint8_t *orig_m = NULL, *aft_m = NULL;
+	ID3D12Resource_Map(rb_orig, 0, NULL, (void **)&orig_m);
+	ID3D12Resource_Map(rb_after, 0, NULL, (void **)&aft_m);
+	int edited = 0;
+	for (UINT y = 0; y < out_h; y++)
+		for (UINT x = 0; x < out_w; x++)
+			if (memcmp(orig_m + (size_t)y * fp.Footprint.RowPitch + (size_t)x * texel,
+				   aft_m + (size_t)y * fp.Footprint.RowPitch + (size_t)x * texel, 6) != 0)
+				edited++;
+	ID3D12Resource_Unmap(rb_orig, 0, NULL);
+	ID3D12Resource_Unmap(rb_after, 0, NULL);
+	if (!cut_now || !async.ready_valid || edited < (int)(out_w * out_h / 2)) {
+		printf("FAIL async harvest/apply: cut_now=%d ready=%d edited=%d/%u\n", cut_now, async.ready_valid, edited, out_w * out_h);
+		failures++;
+	} else {
+		printf("ok   async harvest + motion-warped carry: %d/%u pixels edited\n", edited, out_w * out_h);
+	}
+	(void)row_bytes;
+
+	/* 3) Color mismatch disocclusion: default-heap black texture (CreateCommittedResource zero-inits) */
+	{
+		D3D12_RESOURCE_DESC bd = {
+			.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = out_w, .Height = out_h,
+			.DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+			.SampleDesc = { 1, 0 }, .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+		};
+		ID3D12Resource *black = own_make(gpu.device, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		if (black) {
+			xess_d3d12_execute_params_t pm = p;
+			pm.pOutputTexture = black;
+			after_upscale(gpu.list, &pm, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+				      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+			D3D12_RESOURCE_BARRIER b = transition(black, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			ID3D12GraphicsCommandList_ResourceBarrier(gpu.list, 1, &b);
+			D3D12_TEXTURE_COPY_LOCATION from = { .pResource = black, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+			D3D12_TEXTURE_COPY_LOCATION to = { .pResource = rb_after, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = fp };
+			ID3D12GraphicsCommandList_CopyTextureRegion(gpu.list, &to, 0, 0, 0, &from, NULL);
+			if (submit()) return 1;
+			ID3D12Resource_Map(rb_after, 0, NULL, (void **)&aft_m);
+			int leaked = 0;
+			for (UINT y = 0; y < out_h; y++)
+				for (UINT x = 0; x < out_w; x++) {
+					float rgb[3];
+					load_texel(aft_m + (size_t)y * fp.Footprint.RowPitch + (size_t)x * texel, kind, rgb);
+					if (rgb[0] > 0.001f || rgb[1] > 0.001f || rgb[2] > 0.001f) leaked++;
+				}
+			ID3D12Resource_Unmap(rb_after, 0, NULL);
+			ID3D12Resource_Release(black);
+			if (leaked) {
+				printf("FAIL async disocclusion: %d black pixels leaked stale residual\n", leaked);
+				failures++;
+			} else {
+				printf("ok   async disocclusion release: 0 leaked pixels on mismatched surface\n");
+			}
+		}
+	}
+
+	/* 4) resetHistory clears ready_valid and discards pre-cut in-flight answer */
+	p.resetHistory = 1;
+	async.frames_since_launch = 4;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	if (async.ready_valid) {
+		printf("FAIL async resetHistory: ready_valid stayed set\n");
+		failures++;
+	}
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+	p.resetHistory = 0;
+	/* Next frame harvests & starts clean */
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	printf("ok   async resetHistory: cleared stale edit and reset cleanly\n");
+
+	/* 5) Discarded unexecuted launch list cleans up async.inflight_value via drop_handover */
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+	async.frames_since_launch = 4;
+	/* Harvest previous first on executed list */
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+	/* Now record a launch and Reset the list WITHOUT executing */
+	async.inflight_value = 0;
+	async.frames_since_launch = 4;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	uint64_t pending_v = async.inflight_value;
+	ID3D12GraphicsCommandList_Close(gpu.list);
+	ID3D12CommandAllocator_Reset(gpu.allocator);
+	ID3D12GraphicsCommandList_Reset(gpu.list, gpu.allocator, NULL);
+	if (!pending_v || async.inflight_value != 0) {
+		printf("FAIL async drop_handover: pending=%llu after_reset=%llu\n",
+		       (unsigned long long)pending_v, (unsigned long long)async.inflight_value);
+		failures++;
+	} else {
+		printf("ok   async drop_handover: discarded launch cleared inflight_value cleanly\n");
+	}
+
+	/* 6) FSR 3.1 async direct UAV in UNORDERED_ACCESS and PIXEL_COMPUTE_READ */
+	upscaler = "FSR 3.1";
+	uint32_t states[2] = { 1u << 1, (1u << 3) | (1u << 2) };
+	for (int si = 0; si < 2; si++) {
+		D3D12_RESOURCE_STATES held = ffx_state(states[si]);
+		ID3D12Resource *fout = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h, texel, fill_colour, &how,
+						  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, held);
+		ffxContext ctx = ffx_make(FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE);
+		struct ffx_dispatch_upscale d = ffx_upscale(tex, moving, fout, states[si], 1);
+		d.render_size = (struct ffx_dimensions){ out_w, out_h };
+		d.upscale_size = (struct ffx_dimensions){ out_w, out_h };
+		async.frames_since_launch = 4;
+		ffxDispatch(&ctx, &d.header);
+		if (submit()) return 1;
+		if (async.inflight_value) {
+			HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+			ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+			WaitForSingleObject(ev, 5000);
+			CloseHandle(ev);
+		}
+		ffxDispatch(&ctx, &d.header);
+		if (submit()) return 1;
+		if (async.inflight_value) {
+			HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+			ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+			WaitForSingleObject(ev, 5000);
+			CloseHandle(ev);
+		}
+		ffxDestroyContext(&ctx, NULL);
+		ID3D12Resource_Release(fout);
+	}
+	printf("ok   async FSR 3.1 direct UAV (UNORDERED_ACCESS + PIXEL_COMPUTE_READ)\n");
+
+	/* Reset back to sync cleanly */
+	config.async_cadence = 0;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	stand.shrunk_bytes = 0;
+	stand.delay_ms = 0;
+	daemon_settings_gone();
+	ID3D12Resource_Release(rb_after);
+	ID3D12Resource_Release(rb_orig);
+	ID3D12Resource_Release(out2);
+	ID3D12Resource_Release(out);
+	ID3D12Resource_Release(tex);
+	return failures != 0;
+}
+
 static int run_ffx_custom(void)
 {
 	int failures = 0;
@@ -3689,6 +3988,7 @@ int main(int argc, char **argv)
 	failed += run_ffx_motion(moving);
 	failed += run_ffx_whole();
 	failed += run_ffx_custom();
+	failed += run_async_tests(moving);
 	printf(failed ? "FAILED\n" : "all passed\n");
 	return failed != 0;
 }

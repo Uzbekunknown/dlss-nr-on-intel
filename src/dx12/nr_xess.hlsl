@@ -57,11 +57,20 @@
 #elif defined(SPREAD_TEXTURE)
 #define SPREAD
 #define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(UAV(u2)), SRV(t1), SRV(t2)"
+#elif defined(HARVEST_ASYNC)
+#define RS "RootConstants(num32BitConstants=40, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#elif defined(TRACK_ASYNC)
+#define RS "RootConstants(num32BitConstants=40, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0), UAV(u1), UAV(u2)"
+#elif defined(SPREAD_ASYNC_TEXTURE)
+#define SPREAD_ASYNC
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(UAV(u2)), SRV(t1), SRV(t2), SRV(t3), SRV(t4)"
+#elif defined(SPREAD_ASYNC)
+#define RS "RootConstants(num32BitConstants=40, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0)"
 #else
 #define RS "RootConstants(num32BitConstants=40, b0), SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), " \
            "SRV(t5), SRV(t6), UAV(u0), UAV(u1)"
 #endif
-#if defined(SHRINK_TEXTURE) || defined(SPREAD_TEXTURE)
+#if defined(SHRINK_TEXTURE) || defined(SPREAD_TEXTURE) || defined(SPREAD_ASYNC_TEXTURE)
 RWTexture2D<float4> scene_output : register(u2);
 #endif
 
@@ -73,6 +82,12 @@ RWTexture2D<float4> scene_output : register(u2);
 /* `options`, for the cut's passes. */
 #define OPTION_TRACKED 1u  /* MOTION: the offsets are the tracker's, to the last refresh */
 #define OPTION_DEPTH   2u  /* CAPTURE: t5 holds the frame's depth */
+#define OPTION_ASYNC_DISCARD       4u   /* HARVEST_ASYNC: ignore completed answer (resetHistory intervened) */
+#define OPTION_ASYNC_RESET_READY   8u   /* TRACK_ASYNC: clear ready_meta[0] = 0 */
+#define OPTION_ASYNC_STEP_READY    16u  /* TRACK_ASYNC: step src_ready -> dst_ready */
+#define OPTION_ASYNC_STEP_INFLIGHT 32u  /* TRACK_ASYNC: step src_inflight -> dst_inflight */
+#define OPTION_ASYNC_ZERO_INFLIGHT 64u  /* TRACK_ASYNC: write (0, 0) to dst_inflight */
+#define OPTION_ASYNC_ZERO_READY    128u /* TRACK_ASYNC: write (0, 0) to dst_ready */
 /* The ratio's floor, in the proxy's linear light, so black has a ratio too (DESIGN.md). */
 #define RATIO_EPS (1.0 / 512)
 /* mode=deferred: the stops either way the carrier holds, 0 and 1 its ends and 0.5 no change. NR's
@@ -80,7 +95,7 @@ RWTexture2D<float4> scene_output : register(u2);
 #define CARRIER_RANGE 4.0
 
 #if defined(ENCODE) || defined(COMPOSE) || defined(MOTION) || defined(CAPTURE) || defined(CARRIER) || defined(LAY) \
-    || defined(SHRINK) || defined(SPREAD)
+    || defined(SHRINK) || defined(SPREAD) || defined(HARVEST_ASYNC) || defined(TRACK_ASYNC) || defined(SPREAD_ASYNC)
 
 /* nr_xess.c `struct cut_constants`, field for field. */
 cbuffer Constants : register(b0)
@@ -109,6 +124,8 @@ cbuffer Constants : register(b0)
     float2 other_scale;    /* ... over this pass's extent, divided on the CPU: the GPU's division is
                               not exact, and 1:1 must read each pixel's own change */
     uint2 output_base;     /* XeSS can write a subregion of a larger texture */
+    float async_match_from;
+    float async_match_to;
 };
 
 #else
@@ -162,7 +179,8 @@ cbuffer Constants : register(b0)
  * change for it and the daemon is told nothing of where it was. */
 #define UNKNOWN 1e30
 
-#if defined(CLAIM) || defined(TRACK) || defined(REDUCE) || defined(APPLY) || defined(MOTION) || defined(DEPTH)
+#if defined(CLAIM) || defined(TRACK) || defined(REDUCE) || defined(APPLY) || defined(MOTION) || defined(DEPTH) \
+    || defined(TRACK_ASYNC)
 
 /* The vector at an unjittered colour position, to where its surface was the frame before, in
  * colour pixels: the nearest texel, because high-resolution vectors are dilated to the
@@ -188,7 +206,7 @@ float spread(float2 m)
 #endif
 
 #if defined(MATCH) || defined(APPLY) || defined(ENCODE) || defined(COMPOSE) || defined(LAY) || defined(SHRINK) \
-    || defined(SPREAD)
+    || defined(SPREAD) || defined(SPREAD_ASYNC)
 
 ByteAddressBuffer colour : register(t0);       /* the colour, in its own format */
 
@@ -240,7 +258,7 @@ float3 likeness(float3 c)
 
 #endif
 
-#if defined(APPLY) || defined(COMPOSE) || defined(LAY) || defined(SPREAD)
+#if defined(APPLY) || defined(COMPOSE) || defined(LAY) || defined(SPREAD) || defined(SPREAD_ASYNC)
 
 RWByteAddressBuffer result : register(u0);     /* the colour XeSS gets */
 
@@ -687,7 +705,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
 #endif
 
-#if defined(COMPOSE) || defined(CAPTURE) || defined(CARRIER) || defined(SPREAD)
+#if defined(COMPOSE) || defined(CAPTURE) || defined(CARRIER) || defined(SPREAD) || defined(HARVEST_ASYNC)
 
 ByteAddressBuffer given : register(t1);        /* the frame NR was given, R8G8B8A8 */
 ByteAddressBuffer answer : register(t2);       /* its answer, R8G8B8A8, and the daemon's stamp after it */
@@ -1198,6 +1216,209 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
     if (changed || any(c.rgb < 0))
         scene_output[output_base + id.xy] = f16tof32(f32tof16(c));
 #else
+    store_texel(at, c);
+#endif
+}
+
+#endif
+
+#ifdef HARVEST_ASYNC
+
+ByteAddressBuffer in_given : register(t0);
+ByteAddressBuffer in_answer : register(t1);
+ByteAddressBuffer in_tracker : register(t2);
+RWByteAddressBuffer ready_given : register(u0);
+RWByteAddressBuffer ready_answer : register(u1);
+RWByteAddressBuffer ready_meta : register(u2);
+RWByteAddressBuffer tracker_ready : register(u3);
+
+/* Promote a completed daemon frame from the shared buffers into the persistent async
+ * anchor buffers. Left untouched if the daemon declined the frame or a cut intervened. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    uint pixels = width * height;
+    uint4 stamp = in_answer.Load4(pixels * 4u);
+    bool valid = !(options & OPTION_ASYNC_DISCARD)
+                 && stamp.x == STAMP_MAGIC && stamp.y == frame.x && stamp.z == frame.y;
+    if (!valid)
+        return;
+    uint p = (id.y * width + id.x) * 4u;
+    ready_given.Store(p, in_given.Load(p));
+    ready_answer.Store(p, in_answer.Load(p));
+    float2 off = 0;
+    [branch]
+    if (options & OPTION_TRACKED)
+        off = asfloat(in_tracker.Load2(p * 2u));
+    tracker_ready.Store2(p * 2u, asuint(off));
+    if (id.x == 0 && id.y == 0)
+        ready_meta.Store(0, 1u);
+}
+
+#endif
+
+#ifdef TRACK_ASYNC
+
+ByteAddressBuffer motion : register(t0);
+ByteAddressBuffer src_ready : register(t1);
+ByteAddressBuffer src_inflight : register(t2);
+RWByteAddressBuffer dst_ready : register(u0);
+RWByteAddressBuffer dst_inflight : register(u1);
+RWByteAddressBuffer ready_meta : register(u2);
+
+float2 step_async_tracker(ByteAddressBuffer src, uint2 xy, float2 m)
+{
+    float2 result = float2(UNKNOWN, UNKNOWN);
+    float2 prev = float2(xy) + m;
+    if (prev.x >= -0.5 && prev.y >= -0.5 && prev.x <= float(width) - 0.5 && prev.y <= float(height) - 0.5) {
+        int2 pq = clamp(int2(round(prev)), 0, int2(int(width) - 1, int(height) - 1));
+        float2 off = asfloat(src.Load2((uint(pq.y) * width + uint(pq.x)) * 8u));
+        if (abs(off.x) <= 1e20 && abs(off.y) <= 1e20)
+            result = m + off;
+    }
+    return result;
+}
+
+/* Advance persistent async motion trackers in shrink-pixel units, zero the inflight
+ * tracker when starting a new launch, and/or invalidate ready_meta on a scene cut. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    if ((options & OPTION_ASYNC_RESET_READY) && id.x == 0 && id.y == 0)
+        ready_meta.Store(0, 0u);
+    uint at = (id.y * width + id.x) * 8u;
+    float2 m = 0;
+    [branch]
+    if (options & (OPTION_ASYNC_STEP_READY | OPTION_ASYNC_STEP_INFLIGHT))
+        m = vector_in(motion, float2(id.xy));
+    [branch]
+    if (options & OPTION_ASYNC_STEP_READY)
+        dst_ready.Store2(at, asuint(step_async_tracker(src_ready, id.xy, m)));
+    else if (options & OPTION_ASYNC_ZERO_READY)
+        dst_ready.Store2(at, uint2(0u, 0u));
+    [branch]
+    if (options & OPTION_ASYNC_STEP_INFLIGHT)
+        dst_inflight.Store2(at, asuint(step_async_tracker(src_inflight, id.xy, m)));
+    else if (options & OPTION_ASYNC_ZERO_INFLIGHT)
+        dst_inflight.Store2(at, uint2(0u, 0u));
+}
+
+#endif
+
+#ifdef SPREAD_ASYNC
+
+ByteAddressBuffer ready_given : register(t1);
+ByteAddressBuffer ready_answer : register(t2);
+ByteAddressBuffer ready_meta : register(t3);
+ByteAddressBuffer tracker_ready : register(t4);
+
+float3 unpack_rgb8(uint v)
+{
+    return float3(v & 0xFFu, (v >> 8) & 0xFFu, (v >> 16) & 0xFFu) * (1.0 / 255.0);
+}
+
+float3 srgb_of_async(float3 v)
+{
+    return v < 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055;
+}
+
+float3 linear_from_async(float3 s)
+{
+    float3 tail = ((((0.064936041f * s - 0.255962829f) * s + 0.626668284f) * s
+                    + 0.532061019f) * s + 0.031345923f) * s + 0.000959813f;
+    return s < 0.04045 ? s * (1.0 / 12.92) : tail;
+}
+
+/* Non-blocking async residual application: warps the latest completed shrink-res
+ * answer along `tracker_ready` and releases smoothly on color mismatch / disocclusion. */
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    bool active = id.x < width && id.y < height;
+    if (!active)
+        return;
+#ifdef SPREAD_ASYNC_TEXTURE
+    if (ready_meta.Load(0) == 0u || strength <= 0)
+        return;
+    float4 c = scene_output[output_base + id.xy];
+#else
+    uint at = id.y * pitch + id.x * (kind == 0 ? 8u : 4u);
+    float4 c = load_texel(at);
+    if (ready_meta.Load(0) == 0u || strength <= 0) {
+        store_texel(at, c);
+        return;
+    }
+#endif
+    float2 u = clamp((float2(id.xy) + 0.5) * other_scale - 0.5, 0, float2(other_size - 1));
+    bool valid = true;
+    [branch]
+    if (options & OPTION_TRACKED) {
+        uint2 near_q = uint2(clamp(round(u), 0, float2(other_size - 1)));
+        float2 off = asfloat(tracker_ready.Load2((near_q.y * other_size.x + near_q.x) * 8u));
+        if (abs(off.x) > 1e20 || abs(off.y) > 1e20) {
+            valid = false;
+        } else {
+            u += off;
+            if (u.x < -0.5 || u.y < -0.5 || u.x > float(other_size.x) - 0.5 || u.y > float(other_size.y) - 0.5)
+                valid = false;
+            else
+                u = clamp(u, 0, float2(other_size - 1));
+        }
+    }
+    bool wrote = false;
+    if (valid) {
+        uint2 q = uint2(u);
+        uint2 r = min(q + 1, other_size - 1);
+        float2 t = u - float2(q);
+        uint o00 = (q.y * other_size.x + q.x) * 4u;
+        uint o10 = (q.y * other_size.x + r.x) * 4u;
+        uint o01 = (r.y * other_size.x + q.x) * 4u;
+        uint o11 = (r.y * other_size.x + r.x) * 4u;
+        uint gw00 = ready_given.Load(o00), gw10 = ready_given.Load(o10);
+        uint gw01 = ready_given.Load(o01), gw11 = ready_given.Load(o11);
+        uint aw00 = ready_answer.Load(o00), aw10 = ready_answer.Load(o10);
+        uint aw01 = ready_answer.Load(o01), aw11 = ready_answer.Load(o11);
+        bool changed = (((gw00 ^ aw00) | (gw10 ^ aw10) | (gw01 ^ aw01) | (gw11 ^ aw11)) & 0x00FFFFFFu) != 0u;
+        if (changed) {
+            float3 g_rgb = lerp(lerp(unpack_rgb8(gw00), unpack_rgb8(gw10), t.x),
+                                lerp(unpack_rgb8(gw01), unpack_rgb8(gw11), t.x), t.y);
+            float3 a_rgb = lerp(lerp(unpack_rgb8(aw00), unpack_rgb8(aw10), t.x),
+                                lerp(unpack_rgb8(aw01), unpack_rgb8(aw11), t.x), t.y);
+            float3 residual = a_rgb - g_rgb;
+            float3 p = max(c.rgb, 0) * rcp(white);
+            float lit = dot(p, float3(0.2126, 0.7152, 0.0722));
+            float gain = 1;
+            if (lit > 0.75) {
+                float rolled = 0.75 + 0.25 * (1 - exp(-(lit - 0.75) * 4));
+                p *= rolled * rcp(lit);
+                gain = lit * rcp(rolled);
+            }
+            p = saturate(p);
+            float3 cur_srgb = srgb_of_async(p);
+            float diff = max(abs(cur_srgb.r - g_rgb.r),
+                             max(abs(cur_srgb.g - g_rgb.g), abs(cur_srgb.b - g_rgb.b)));
+            float trust = 1.0 - smoothstep(async_match_from, async_match_to, diff);
+            if (trust > 0) {
+                float3 delta = linear_from_async(saturate(cur_srgb + residual * trust)) - p;
+                c.rgb = max(c.rgb + (white * strength * gain) * delta, 0);
+                wrote = true;
+            }
+        }
+    }
+#ifdef SPREAD_ASYNC_TEXTURE
+    if (wrote || any(c.rgb < 0)) {
+        c.rgb = max(c.rgb, 0);
+        scene_output[output_base + id.xy] = f16tof32(f32tof16(c));
+    }
+#else
+    c.rgb = max(c.rgb, 0);
     store_texel(at, c);
 #endif
 }

@@ -37,7 +37,7 @@ if not defined VULKAN_SDK (
 )
 rem cs_5_1 carries the root signature written in the shader, so the C side needs no
 rem serialiser; fxc is on PATH once vcvars has run.
-for %%P in (clear claim track match reduce apply encode motion compose capture depth carrier lay shrink spread shrink_texture spread_texture) do (
+for %%P in (clear claim track match reduce apply encode motion compose capture depth carrier lay shrink spread shrink_texture spread_texture harvest_async track_async spread_async spread_async_texture) do (
   call :pass %%P
   if errorlevel 1 exit /b 1
 )
@@ -103,7 +103,7 @@ rem One pass: nr_xess.hlsl with the pass's name defined, upper-cased, to nr_xess
 :pass
 set "NAME=%~1"
 set "UPPER="
-for %%U in (CLEAR CLAIM TRACK MATCH REDUCE APPLY ENCODE MOTION COMPOSE CAPTURE DEPTH CARRIER LAY SHRINK SPREAD SHRINK_TEXTURE SPREAD_TEXTURE) do if /i "%%U"=="%NAME%" set "UPPER=%%U"
+for %%U in (CLEAR CLAIM TRACK MATCH REDUCE APPLY ENCODE MOTION COMPOSE CAPTURE DEPTH CARRIER LAY SHRINK SPREAD SHRINK_TEXTURE SPREAD_TEXTURE HARVEST_ASYNC TRACK_ASYNC SPREAD_ASYNC SPREAD_ASYNC_TEXTURE) do if /i "%%U"=="%NAME%" set "UPPER=%%U"
 if not defined UPPER ( echo ERROR: no define for the pass %NAME% & exit /b 1 )
 fxc /nologo /T cs_5_1 /E main /O3 /D %UPPER% /Fh "%OUT%\nr_xess_%NAME%.h" /Vn nr_xess_%NAME% "%DX12%nr_xess.hlsl" >nul
 if errorlevel 1 ( echo ERROR: nr_xess.hlsl's %UPPER% pass failed & exit /b 1 )

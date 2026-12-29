@@ -629,7 +629,8 @@ static int status_line(char *text, size_t size)
 		snprintf(text, size, "%s alone for now: %s.", p->upscaler, said[0] ? said : "NR is starting");
 		return WAITING;
 	}
-	int n = snprintf(text, size, "On: %u frames answered, %u declined", cut.answered, cut.declined);
+	int n = snprintf(text, size, "On%s: %u frames answered, %u declined",
+			 config.async_cadence > 0 ? " (async)" : "", cut.answered, cut.declined);
 	if (look.rate > 0 && n > 0 && (size_t)n < size)
 		n += snprintf(text + n, size - (size_t)n, "; %.0f a second", look.rate);
 	if (look.rate > 0 && look.network_ms > 0 && n > 0 && (size_t)n < size)
@@ -737,6 +738,51 @@ static void draw_choice(const char *knob)
 	tooltip(nr_menu_bridge_row_hint(tab.bridge, row, TAB_LANGUAGE));
 }
 
+static int write_xess_setting(const char *key, const char *value)
+{
+	wchar_t path[MAX_PATH + 16], tmp[MAX_PATH + 24];
+	_snwprintf(path, MAX_PATH + 16, L"%lsnr-xess.txt", here);
+	_snwprintf(tmp, MAX_PATH + 24, L"%lsnr-xess.txt.tmp", here);
+	char content[4096];
+	size_t out = 0;
+	int found = 0;
+	size_t klen = strlen(key);
+	FILE *in = _wfopen(path, L"r");
+	if (in) {
+		char line[512];
+		while (fgets(line, sizeof line, in)) {
+			if (!strncmp(line, key, klen) && line[klen] == '=') {
+				if (!found) {
+					int w = snprintf(content + out, sizeof content - out, "%s=%s\n", key, value);
+					if (w > 0 && (size_t)w < sizeof content - out) out += (size_t)w;
+					found = 1;
+				}
+				continue;
+			}
+			size_t len = strlen(line);
+			if (len < sizeof content - out) {
+				memcpy(content + out, line, len);
+				out += len;
+			}
+		}
+		fclose(in);
+	}
+	if (!found) {
+		if (out && content[out - 1] != '\n' && out + 1 < sizeof content) content[out++] = '\n';
+		int w = snprintf(content + out, sizeof content - out, "%s=%s\n", key, value);
+		if (w > 0 && (size_t)w < sizeof content - out) out += (size_t)w;
+	}
+	FILE *f = _wfopen(tmp, L"wb");
+	if (!f) return 0;
+	size_t wrote = fwrite(content, 1, out, f);
+	int closed = fclose(f);
+	if (wrote != out || closed != 0) {
+		DeleteFileW(tmp);
+		return 0;
+	}
+	return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
 static void draw_tab(void *user)
 {
 	(void)user;
@@ -761,6 +807,15 @@ static void draw_tab(void *user)
 	snprintf(hint, sizeof hint, "DLSS 5 Neural Rendering on %s's picture, before the game's interface is drawn. "
 		 "Off, %s alone.", whose, whose);
 	tooltip(hint);
+	bool async_on = config.async_cadence > 0;
+	if (opti->Checkbox("Async (low latency)", &async_on)) {
+		config.async_cadence = async_on ? 1 : 0;
+		if (!write_xess_setting("async", async_on ? "1" : "0"))
+			tell(OptiLog_Warn, "nr-xess.txt could not be updated for async=%d", config.async_cadence);
+		say("async mode %s from OptiScaler's menu\n", async_on ? "enabled" : "disabled");
+	}
+	tooltip("Runs NR without stalling the game's GPU queue, motion-warping the latest completed answer with "
+		"disocclusion release. Lower latency and higher FPS when the GPU is not saturated.");
 	if (ready) {
 		draw_dial(&tab.render_scale);
 		draw_choice("profile");

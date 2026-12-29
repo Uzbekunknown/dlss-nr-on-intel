@@ -74,6 +74,10 @@
 #include "nr_xess_spread.h"
 #include "nr_xess_shrink_texture.h"
 #include "nr_xess_spread_texture.h"
+#include "nr_xess_harvest_async.h"
+#include "nr_xess_track_async.h"
+#include "nr_xess_spread_async.h"
+#include "nr_xess_spread_async_texture.h"
 #ifndef NR_XESS_TEST
 #ifndef NR_PROXY_FFX            /* nr_ffx.c builds this file into a DLL of FidelityFX's exports */
 #include "nr_xess_exports.h"
@@ -258,8 +262,14 @@ static struct {
 	 * whole until the daemon is done with it: NR starts that much later instead of the game
 	 * stopping for it. With mode=after or mode=before, not with the edit cache or mode=deferred. */
 	int prime;
+	/* `async=0|1|N`, mode=after: decoupled non-blocking NR. 0 = sync (wait for V+1 on queue),
+	 * 1 = launch whenever daemon is idle, N >= 2 = launch when idle and >= N frames elapsed.
+	 * Motion-warps the latest completed shrink-res answer onto the current frame. */
+	int async_cadence;
+	float async_match_from;
+	float async_match_to;
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1, 1, 1 };
+	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 0.06f, 0.18f };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -334,6 +344,12 @@ static void read_settings(int first)
 			config.shrink_texture = atoi(value) != 0;
 		else if (!strcmp(line, "prime") && first)
 			config.prime = atoi(value) != 0;
+		else if (!strcmp(line, "async"))
+			config.async_cadence = atoi(value);
+		else if (!strcmp(line, "async_match_from"))
+			config.async_match_from = (float)atof(value);
+		else if (!strcmp(line, "async_match_to"))
+			config.async_match_to = (float)atof(value);
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
@@ -348,6 +364,10 @@ static void read_settings(int first)
 	if (!(config.cache_fast > 0)) config.cache_fast = 60;
 	if (!(config.cache_slow >= 0) || config.cache_slow > config.cache_fast) config.cache_slow = config.cache_fast;
 	if (!(config.deferred_neutral > -0.25f && config.deferred_neutral < 0.25f)) config.deferred_neutral = 0;
+	if (config.async_cadence < 0) config.async_cadence = 0;
+	if (config.async_cadence > 16) config.async_cadence = 16;
+	if (!(config.async_match_from >= 0)) config.async_match_from = 0;
+	if (!(config.async_match_to > config.async_match_from)) config.async_match_to = config.async_match_from + 0.01f;
 	say("settings: mode %s, enabled %d, white %g, strength %g, warp %d, motion history %d, "
 	    "match %g-%g, sync %d, pipe %s, cache %d (fast %g, slow %g, fade %d), shrink %d\n",
 	    config.cut == AFTER ? "after" : config.cut == BEFORE ? "before" : config.cut == DEFERRED ? "deferred"
@@ -1255,6 +1275,12 @@ _Static_assert(sizeof(struct constants) == 40 * 4, "the root signature takes 40 
 #define NR_FLAG_REVERSED 8u
 #define NR_OPTION_TRACKED 1u
 #define NR_OPTION_DEPTH 2u
+#define NR_OPTION_ASYNC_DISCARD       4u
+#define NR_OPTION_ASYNC_RESET_READY   8u
+#define NR_OPTION_ASYNC_STEP_READY    16u
+#define NR_OPTION_ASYNC_STEP_INFLIGHT 32u
+#define NR_OPTION_ASYNC_ZERO_INFLIGHT 64u
+#define NR_OPTION_ASYNC_ZERO_READY    128u
 
 static struct {
 	SRWLOCK lock;
@@ -1672,8 +1698,23 @@ static struct {
 	int tried, ready, announced;
 } texture_pair;
 
+/* Decoupled non-blocking async compute passes (mode=after, async>=1). */
+static struct {
+	ID3D12RootSignature *root[4];
+	ID3D12PipelineState *pipeline[4];
+	int tried, ready;
+} async_pair;
+
+static void async_release(void);
+
 static int build_device(ID3D12Device *device)
 {
+	async_release();
+	for (int i = 0; i < 4; i++) {
+		if (async_pair.pipeline[i]) ID3D12PipelineState_Release(async_pair.pipeline[i]);
+		if (async_pair.root[i]) ID3D12RootSignature_Release(async_pair.root[i]);
+	}
+	memset(&async_pair, 0, sizeof async_pair);
 	for (int i = 0; i < 2; i++) {
 		if (texture_pair.pipeline[i]) ID3D12PipelineState_Release(texture_pair.pipeline[i]);
 		if (texture_pair.root[i]) ID3D12RootSignature_Release(texture_pair.root[i]);
@@ -2621,12 +2662,15 @@ struct cut_constants {
 	uint32_t other_size[2];          /* SHRINK: the output's extent; SPREAD: the smaller frame's */
 	float other_scale[2];            /* ... over this pass's extent, divided on the CPU: exact where it is */
 	uint32_t output_base[2];          /* the output region in the game's texture */
-	uint32_t unused[10];
+	float async_match_from;           /* async color disocclusion fade start (sRGB 0..1) */
+	float async_match_to;             /* async color disocclusion fade end (sRGB 0..1) */
+	uint32_t unused[8];
 };
 
 _Static_assert(sizeof(struct cut_constants) == 40 * 4, "the root signature takes 40 constants");
 _Static_assert(offsetof(struct cut_constants, other_size) == 24 * 4, "nr_xess.hlsl starts other_size at 96 bytes");
 _Static_assert(offsetof(struct cut_constants, output_base) == 28 * 4, "nr_xess.hlsl starts output_base at 112 bytes");
+_Static_assert(offsetof(struct cut_constants, async_match_from) == 30 * 4, "nr_xess.hlsl starts async_match_from at 120 bytes");
 
 /* What one frame's cut hands the daemon: its fence, held, since the session may close before
  * the worker gets to it, the frame's value V, the session it belongs to, the V of the frame
@@ -2638,6 +2682,7 @@ struct handover {
 	int reset;
 	int shrunk;                    /* `shrink` made the frame: the daemon takes it at scale 1 */
 	int prime;                     /* the session's first frame: the game's queue does not wait for it */
+	int async_launch;              /* decoupled async launch: no Wait(V+1), clear inflight on discard */
 	LARGE_INTEGER queued;
 };
 
@@ -2875,10 +2920,119 @@ static void run_between(void *user, ID3D12CommandQueue *queue)
 	free(h);
 }
 
+/* Decoupled async state (shrink-extent anchor buffers + motion trackers).
+ * Zero-race invariant: cut.gpu.input and cut.gpu.output are NEVER touched while
+ * inflight_value != 0 and GetCompletedValue(cut.gpu.fence) < inflight_value + 1. */
+static struct {
+	int ready;                          /* buffers built for width x height on device */
+	ID3D12Device *device;
+	UINT width, height;
+	ID3D12Resource *ready_given;        /* W_s * H_s * 4 */
+	ID3D12Resource *ready_answer;       /* W_s * H_s * 4 */
+	ID3D12Resource *ready_meta;         /* 256 bytes: word 0 = 1 when valid answer stored */
+	ID3D12Resource *tracker_ready[2];   /* W_s * H_s * 8, ping-pong */
+	ID3D12Resource *tracker_inflight[2];/* W_s * H_s * 8, ping-pong */
+	int cur_ready, cur_inflight;
+	uint64_t inflight_value;            /* guarded by cut.lock */
+	uint64_t inflight_session;          /* guarded by cut.lock */
+	int inflight_cut;                   /* resetHistory occurred while job was in flight */
+	int inflight_has_motion;            /* tracker_inflight valid since last launch */
+	int inflight_shrunk;                /* whether in-flight launch was shrunk */
+	int ready_valid;                    /* CPU hint matching ready_meta */
+	int has_motion;                     /* tracker_ready valid */
+	int launched_once;
+	uint64_t frames_since_launch;
+	uint64_t launches, carried, harvested;
+	ULONGLONG said;
+} async;
+
+static void async_release(void)
+{
+	if (async.ready && nr.marker && !wait_for(nr.sequence, 1000))
+		say("async: GPU had not finished with async buffers after 1 s; going on\n");
+	drop(&async.ready_given);
+	drop(&async.ready_answer);
+	drop(&async.ready_meta);
+	for (int i = 0; i < 2; i++) {
+		drop(&async.tracker_ready[i]);
+		drop(&async.tracker_inflight[i]);
+	}
+	async.ready = 0;
+	async.device = NULL;
+	async.width = async.height = 0;
+	async.cur_ready = async.cur_inflight = 0;
+	async.ready_valid = 0;
+	async.has_motion = 0;
+	async.inflight_has_motion = 0;
+	async.inflight_cut = 0;
+	async.launched_once = 0;
+	async.frames_since_launch = 0;
+}
+
+static int async_pipelines(void)
+{
+	if (async_pair.tried) return async_pair.ready;
+	async_pair.tried = 1;
+	const void *code[4] = { nr_xess_harvest_async, nr_xess_track_async,
+				nr_xess_spread_async, nr_xess_spread_async_texture };
+	SIZE_T sizes[4] = { sizeof nr_xess_harvest_async, sizeof nr_xess_track_async,
+			    sizeof nr_xess_spread_async, sizeof nr_xess_spread_async_texture };
+	for (int i = 0; i < 4; i++) {
+		if (FAILED(ID3D12Device_CreateRootSignature(nr.device, 0, code[i], sizes[i],
+			    &IID_ID3D12RootSignature, (void **)&async_pair.root[i]))) return 0;
+		D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {
+			.pRootSignature = async_pair.root[i], .CS = { code[i], sizes[i] },
+		};
+		if (FAILED(ID3D12Device_CreateComputePipelineState(nr.device, &desc,
+			    &IID_ID3D12PipelineState, (void **)&async_pair.pipeline[i]))) return 0;
+	}
+	async_pair.ready = 1;
+	return 1;
+}
+
+static int async_ensure_buffers(ID3D12Device *device, UINT width, UINT height)
+{
+	if (async.ready && async.device == device && async.width == width && async.height == height)
+		return async_pipelines();
+	async_release();
+	if (!async_pipelines()) return 0;
+	UINT64 pixels = (UINT64)width * height;
+	const D3D12_RESOURCE_FLAGS uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON;
+	async.ready_given = make_buffer(D3D12_HEAP_TYPE_DEFAULT, pixels * 4, uav, common);
+	async.ready_answer = make_buffer(D3D12_HEAP_TYPE_DEFAULT, pixels * 4, uav, common);
+	async.ready_meta = make_buffer(D3D12_HEAP_TYPE_DEFAULT, 256, uav, common);
+	int ok = async.ready_given && async.ready_answer && async.ready_meta;
+	for (int i = 0; i < 2; i++) {
+		async.tracker_ready[i] = make_buffer(D3D12_HEAP_TYPE_DEFAULT, pixels * 8, uav, common);
+		async.tracker_inflight[i] = make_buffer(D3D12_HEAP_TYPE_DEFAULT, pixels * 8, uav, common);
+		ok &= async.tracker_ready[i] && async.tracker_inflight[i];
+	}
+	if (!ok) {
+		async_release();
+		return 0;
+	}
+	async.ready = 1;
+	async.device = device;
+	async.width = width;
+	async.height = height;
+	say("async: buffers ready for %ux%u (%.1f MB)\n", width, height, (double)pixels * (2 * 4 + 4 * 8) / 1e6);
+	return 1;
+}
+
 /* The list was reset or released unexecuted: the frame never reached the queue. */
 static void drop_handover(void *user)
 {
 	struct handover *h = user;
+	if (h->async_launch) {
+		AcquireSRWLockExclusive(&cut.lock);
+		if (h->session == async.inflight_session && h->value == async.inflight_value) {
+			async.inflight_value = 0;
+			async.inflight_session = 0;
+			async.inflight_cut = 0;
+		}
+		ReleaseSRWLockExclusive(&cut.lock);
+	}
 	ID3D12Fence_Release(h->fence);
 	free(h);
 }
@@ -2903,6 +3057,10 @@ static void cut_close(void)
 	nr_gpu_d3d12_close(&cut.gpu);
 	cut.session = 0;
 	cut.last = 0;
+	async.inflight_value = 0;
+	async.inflight_session = 0;
+	async.inflight_cut = 0;
+	async.ready_valid = 0;
 	InterlockedExchange(&cut.hello, 0);
 	InterlockedExchange(&cut.broken, 0);
 	cut.retry = 0;
@@ -2937,6 +3095,13 @@ static int cut_reopen(void)
 	HRESULT hr = nr_gpu_d3d12_renew_fence(&cut.gpu);
 	cut.gpu.session = cut.session = session;
 	cut.last = cut.last_call = 0;
+	async.inflight_value = 0;
+	async.inflight_session = 0;
+	async.inflight_cut = 0;
+	async.ready_valid = 0;
+	async.has_motion = 0;
+	async.inflight_has_motion = 0;
+	async.launched_once = 0;
 	cut.primed = cut.prime_gap = 0;
 	InterlockedExchange(&cut.hello, 0);
 	InterlockedExchange(&cut.broken, 0);
@@ -2958,6 +3123,7 @@ static int cut_rebuild(ID3D12Device *device, UINT width, UINT height, DXGI_FORMA
 {
 	cut_close();
 	cache_release();
+	async_release();
 	release_sized();
 	if (device != nr.device && build_device(device) != 0) return -1;
 	if (build_colour(width, height, format, kind, texel) != 0) {
@@ -5002,10 +5168,528 @@ static int light_watch(ID3D12GraphicsCommandList *list, const xess_d3d12_execute
 	return 0;
 }
 
+/* Decoupled non-blocking async execution (mode=after, async=1|N):
+ * - Carried frame (!do_launch): optional HARVEST_ASYNC -> TRACK_ASYNC -> SPREAD_ASYNC[_TEXTURE].
+ *   No command-list split, zero queue wait.
+ * - Launch frame (do_launch): optional HARVEST_ASYNC -> TRACK_ASYNC -> SHRINK[_TEXTURE] -> MOTION
+ *   (from tracker_inflight) -> zero tracker_inflight -> nr_split_cut with Signal(V) and NO Wait(V+1)
+ *   -> continuation applies SPREAD_ASYNC[_TEXTURE] onto frame immediately. */
+static void async_dispatch_harvest(ID3D12GraphicsCommandList *l, const struct cut_constants *k,
+				   int discard, int has_motion)
+{
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
+		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	struct batch b = { .count = 0 };
+	add(&b, cut.gpu.input, common, read);
+	add(&b, cut.gpu.output, common, read);
+	if (has_motion) add(&b, async.tracker_inflight[async.cur_inflight], common, read);
+	add(&b, async.ready_given, common, write);
+	add(&b, async.ready_answer, common, write);
+	add(&b, async.ready_meta, common, write);
+	add(&b, async.tracker_ready[async.cur_ready], common, write);
+	flush(l, &b);
+	struct cut_constants kh = *k;
+	kh.options = (discard ? NR_OPTION_ASYNC_DISCARD : 0u) | (has_motion ? NR_OPTION_TRACKED : 0u);
+	ID3D12GraphicsCommandList_SetComputeRootSignature(l, async_pair.root[0]);
+	ID3D12GraphicsCommandList_SetPipelineState(l, async_pair.pipeline[0]);
+	ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof kh / 4, &kh, 0);
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 1, ID3D12Resource_GetGPUVirtualAddress(cut.gpu.input));
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 2, ID3D12Resource_GetGPUVirtualAddress(cut.gpu.output));
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 3,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_inflight[async.cur_inflight]));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 4, ID3D12Resource_GetGPUVirtualAddress(async.ready_given));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 5, ID3D12Resource_GetGPUVirtualAddress(async.ready_answer));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 6, ID3D12Resource_GetGPUVirtualAddress(async.ready_meta));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 7,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_ready[async.cur_ready]));
+	ID3D12GraphicsCommandList_Dispatch(l, (kh.width + 7) / 8, (kh.height + 7) / 8, 1);
+	add(&b, cut.gpu.input, read, common);
+	add(&b, cut.gpu.output, read, common);
+	if (has_motion) add(&b, async.tracker_inflight[async.cur_inflight], read, common);
+	add(&b, async.ready_given, write, common);
+	add(&b, async.ready_answer, write, common);
+	add(&b, async.ready_meta, write, common);
+	add(&b, async.tracker_ready[async.cur_ready], write, common);
+	flush(l, &b);
+}
+
+static void async_dispatch_track(ID3D12GraphicsCommandList *l, const struct cut_constants *k,
+				 UINT opts, int motion_in_read)
+{
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
+		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	int step_r = (opts & NR_OPTION_ASYNC_STEP_READY) != 0;
+	int zero_r = (opts & NR_OPTION_ASYNC_ZERO_READY) != 0;
+	int step_i = (opts & NR_OPTION_ASYNC_STEP_INFLIGHT) != 0;
+	int zero_i = (opts & NR_OPTION_ASYNC_ZERO_INFLIGHT) != 0;
+	int reset_m = (opts & NR_OPTION_ASYNC_RESET_READY) != 0;
+	int write_r = step_r || zero_r;
+	int write_i = step_i || zero_i;
+	if (!write_r && !write_i && !reset_m) return;
+	struct batch b = { .count = 0 };
+	if (step_r) add(&b, async.tracker_ready[async.cur_ready], common, read);
+	if (step_i) add(&b, async.tracker_inflight[async.cur_inflight], common, read);
+	if (write_r) add(&b, async.tracker_ready[1 - async.cur_ready], common, write);
+	if (write_i) add(&b, async.tracker_inflight[1 - async.cur_inflight], common, write);
+	if (reset_m) add(&b, async.ready_meta, common, write);
+	flush(l, &b);
+	struct cut_constants kt = *k;
+	kt.options = opts;
+	ID3D12Resource *mot = motion_in_read ? nr.motion[0] : async.ready_meta;
+	ID3D12GraphicsCommandList_SetComputeRootSignature(l, async_pair.root[1]);
+	ID3D12GraphicsCommandList_SetPipelineState(l, async_pair.pipeline[1]);
+	ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof kt / 4, &kt, 0);
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 1, ID3D12Resource_GetGPUVirtualAddress(mot));
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 2,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_ready[async.cur_ready]));
+	ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 3,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_inflight[async.cur_inflight]));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 4,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_ready[1 - async.cur_ready]));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 5,
+		ID3D12Resource_GetGPUVirtualAddress(async.tracker_inflight[1 - async.cur_inflight]));
+	ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 6, ID3D12Resource_GetGPUVirtualAddress(async.ready_meta));
+	ID3D12GraphicsCommandList_Dispatch(l, (kt.width + 7) / 8, (kt.height + 7) / 8, 1);
+	if (step_r) add(&b, async.tracker_ready[async.cur_ready], read, common);
+	if (step_i) add(&b, async.tracker_inflight[async.cur_inflight], read, common);
+	if (write_r) add(&b, async.tracker_ready[1 - async.cur_ready], write, common);
+	if (write_i) add(&b, async.tracker_inflight[1 - async.cur_inflight], write, common);
+	if (reset_m) add(&b, async.ready_meta, write, common);
+	flush(l, &b);
+	if (write_r) async.cur_ready ^= 1;
+	if (write_i) async.cur_inflight ^= 1;
+}
+
+static void async_dispatch_spread(ID3D12GraphicsCommandList *l, const xess_d3d12_execute_params_t *p,
+				  const struct cut_constants *k, ID3D12Resource *frame,
+				  D3D12_RESOURCE_STATES at, ID3D12DescriptorHeap *texture, int tracked)
+{
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
+		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		source = D3D12_RESOURCE_STATE_COPY_SOURCE, dest = D3D12_RESOURCE_STATE_COPY_DEST,
+		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	struct batch b = { .count = 0 };
+	struct cut_constants ks = *k;
+	ks.width = shrunk.width;
+	ks.height = shrunk.height;
+	ks.pitch = shrunk.footprint.Footprint.RowPitch;
+	ks.kind = (uint32_t)shrunk.kind;
+	ks.other_size[0] = k->width;
+	ks.other_size[1] = k->height;
+	ks.other_scale[0] = (float)((double)k->width / shrunk.width);
+	ks.other_scale[1] = (float)((double)k->height / shrunk.height);
+	ks.options = tracked ? NR_OPTION_TRACKED : 0u;
+	ks.async_match_from = config.async_match_from;
+	ks.async_match_to = config.async_match_to;
+	add(&b, async.ready_given, common, read);
+	add(&b, async.ready_answer, common, read);
+	add(&b, async.ready_meta, common, read);
+	if (tracked) add(&b, async.tracker_ready[async.cur_ready], common, read);
+	if (texture) {
+		if (at != write) add(&b, frame, at, write);
+		else b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+			.UAV = { .pResource = frame } };
+		flush(l, &b);
+		D3D12_GPU_DESCRIPTOR_HANDLE handle;
+		ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(texture, &handle);
+		ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &texture);
+		ID3D12GraphicsCommandList_SetComputeRootSignature(l, async_pair.root[3]);
+		ID3D12GraphicsCommandList_SetPipelineState(l, async_pair.pipeline[3]);
+		ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof ks / 4, &ks, 0);
+		ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 1, handle);
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 2, ID3D12Resource_GetGPUVirtualAddress(async.ready_given));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 3, ID3D12Resource_GetGPUVirtualAddress(async.ready_answer));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 4, ID3D12Resource_GetGPUVirtualAddress(async.ready_meta));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 5,
+			ID3D12Resource_GetGPUVirtualAddress(async.tracker_ready[async.cur_ready]));
+		ID3D12GraphicsCommandList_Dispatch(l, (ks.width + 7) / 8, (ks.height + 7) / 8, 1);
+		if (at != write) add(&b, frame, write, at);
+		else b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+			.UAV = { .pResource = frame } };
+	} else {
+		add(&b, frame, at, source);
+		add(&b, shrunk.copy, common, dest);
+		flush(l, &b);
+		D3D12_BOX box = { p->outputColorBase.x, p->outputColorBase.y, 0,
+				  p->outputColorBase.x + ks.width, p->outputColorBase.y + ks.height, 1 };
+		D3D12_TEXTURE_COPY_LOCATION from_tex = { .pResource = frame,
+			.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+		D3D12_TEXTURE_COPY_LOCATION to_buf = { .pResource = shrunk.copy,
+			.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = shrunk.footprint };
+		ID3D12GraphicsCommandList_CopyTextureRegion(l, &to_buf, 0, 0, 0, &from_tex, &box);
+		add(&b, shrunk.copy, dest, read);
+		add(&b, shrunk.result, common, write);
+		add(&b, frame, source, dest);
+		flush(l, &b);
+		ID3D12GraphicsCommandList_SetComputeRootSignature(l, async_pair.root[2]);
+		ID3D12GraphicsCommandList_SetPipelineState(l, async_pair.pipeline[2]);
+		ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof ks / 4, &ks, 0);
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 1, ID3D12Resource_GetGPUVirtualAddress(shrunk.copy));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 2, ID3D12Resource_GetGPUVirtualAddress(async.ready_given));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 3, ID3D12Resource_GetGPUVirtualAddress(async.ready_answer));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 4, ID3D12Resource_GetGPUVirtualAddress(async.ready_meta));
+		ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(l, 5,
+			ID3D12Resource_GetGPUVirtualAddress(async.tracker_ready[async.cur_ready]));
+		ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 6, ID3D12Resource_GetGPUVirtualAddress(shrunk.result));
+		ID3D12GraphicsCommandList_Dispatch(l, (ks.width + 7) / 8, (ks.height + 7) / 8, 1);
+		add(&b, shrunk.result, write, source);
+		add(&b, shrunk.copy, read, common);
+		flush(l, &b);
+		D3D12_TEXTURE_COPY_LOCATION from_res = { .pResource = shrunk.result,
+			.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = shrunk.footprint };
+		ID3D12GraphicsCommandList_CopyTextureRegion(l, &from_tex, p->outputColorBase.x, p->outputColorBase.y, 0,
+							    &from_res, NULL);
+		add(&b, shrunk.result, source, common);
+		add(&b, frame, dest, at);
+	}
+	add(&b, async.ready_given, read, common);
+	add(&b, async.ready_answer, read, common);
+	add(&b, async.ready_meta, read, common);
+	if (tracked) add(&b, async.tracker_ready[async.cur_ready], read, common);
+	flush(l, &b);
+}
+
+static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
+			D3D12_RESOURCE_STATES frame_at, D3D12_RESOURCE_STATES vectors_at)
+{
+	ID3D12Resource *frame = p->pOutputTexture;
+	xess_2d_t base = p->outputColorBase;
+	D3D12_RESOURCE_DESC desc, colour_desc;
+	ID3D12Resource_GetDesc(frame, &desc);
+	ID3D12Resource_GetDesc(p->pColorTexture, &colour_desc);
+	UINT render_width = p->inputWidth ? p->inputWidth : (UINT)colour_desc.Width;
+	UINT render_height = p->inputHeight ? p->inputHeight : colour_desc.Height;
+	UINT out_width = xess.output.x ? xess.output.x : (UINT)desc.Width - base.x;
+	UINT out_height = xess.output.y ? xess.output.y : desc.Height - base.y;
+	UINT texel;
+	int kind = kind_of(desc.Format, &texel);
+	if (kind < 0 || display_kind(kind) || !out_width || !out_height
+	    || (UINT64)base.x + out_width > desc.Width || (UINT64)base.y + out_height > desc.Height)
+		return 0;
+
+	UINT width = out_width, height = out_height;
+	int is_shrunk = 0;
+	if (config.shrink) {
+		unsigned frame_at_scale[2];
+		render_frame(out_width, out_height, daemon_scale.scale, (unsigned)daemon_scale.minimum, frame_at_scale);
+		if (frame_at_scale[0] <= out_width && frame_at_scale[1] <= out_height
+		    && (frame_at_scale[0] < out_width || frame_at_scale[1] < out_height)) {
+			width = frame_at_scale[0];
+			height = frame_at_scale[1];
+			is_shrunk = 1;
+		}
+	}
+	ID3D12Device *device = NULL;
+	if (FAILED(ID3D12GraphicsCommandList_GetDevice(list, &IID_ID3D12Device, (void **)&device)))
+		return 0;
+	if (device != nr.device || width != nr.width || height != nr.height || desc.Format != nr.format) {
+		say("async: %s's output %ux%u format %d -> NR %ux%u (shrink %d, cadence %d)\n",
+		    upscaler, out_width, out_height, desc.Format, width, height, is_shrunk, config.async_cadence);
+		if (cut_rebuild(device, width, height, desc.Format, kind, texel) != 0) {
+			nr.broken = 1;
+			ID3D12Device_Release(device);
+			return 1;
+		}
+	}
+	ID3D12Device_Release(device);
+	if (nr.broken) return 1;
+	if (cut.broken) {
+		if (GetTickCount64() < cut.retry) {
+			cut_said("a frame went unanswered; a new session is asked for 5 s after it");
+			return 1;
+		}
+		if (cut_reopen() != 0) {
+			nr.broken = 1;
+			return 1;
+		}
+	}
+	if (cut.hello != 2) {
+		if (cut.hello == 0 && GetTickCount64() >= cut.retry) {
+			InterlockedExchange(&cut.hello, 1);
+			SetEvent(cut.wake);
+		}
+		return 1;
+	}
+	ID3D12DescriptorHeap *texture = texture_view(frame, &desc);
+	if (!shrink_ready(nr.device, desc.Format, kind, out_width, out_height, texture != NULL)
+	    || !async_ensure_buffers(nr.device, width, height)) {
+		cut_said("async buffers or pipelines could not be made");
+		return 0;
+	}
+	uint64_t call = ++cut.calls;
+	if (p->resetHistory) {
+		async.ready_valid = 0;
+		async.has_motion = 0;
+		if (async.inflight_value != 0) async.inflight_cut = 1;
+	}
+	int do_harvest = 0, harvest_discard = 0, harvest_tracked = 0;
+	uint64_t harvest_value = 0;
+	int inflight_now = 0;
+	AcquireSRWLockExclusive(&cut.lock);
+	if (async.inflight_value != 0) {
+		uint64_t done_v = ID3D12Fence_GetCompletedValue(cut.gpu.fence);
+		if (done_v >= async.inflight_value + 1) {
+			do_harvest = 1;
+			harvest_value = async.inflight_value;
+			harvest_discard = async.inflight_cut;
+			harvest_tracked = async.inflight_has_motion;
+			async.inflight_value = 0;
+			async.inflight_session = 0;
+			async.inflight_cut = 0;
+		} else {
+			inflight_now = 1;
+		}
+	}
+	ReleaseSRWLockExclusive(&cut.lock);
+
+	int do_launch = !inflight_now
+		&& (!async.launched_once || async.frames_since_launch >= (uint64_t)config.async_cadence);
+	UINT motion_width = 0, motion_height = 0;
+	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
+	int has_motion = vectors_at != (D3D12_RESOURCE_STATES)-1
+		&& motion_region(p, render_width, render_height, &motion_width, &motion_height, &motion_format)
+		&& ensure_motion(motion_width, motion_height, motion_format) == 0;
+	if (!has_motion) {
+		async.has_motion = 0;
+		if (inflight_now) async.inflight_has_motion = 0;
+	}
+	int will_apply = (async.ready_valid || (do_harvest && !harvest_discard)) && config.strength > 0;
+	if (!do_launch && !do_harvest && !will_apply && !p->resetHistory) {
+		async.frames_since_launch++;
+		async.carried++;
+		return 1;
+	}
+	char why[160];
+	if (!nr_split_prepare(list, why, sizeof why)) {
+		cut_said(why);
+		return 1;
+	}
+	nr_split_snapshot *state = nr_split_snapshot_take(list);
+	if (!state) {
+		cut_said("the command list's state is not known");
+		return 1;
+	}
+
+	float white = scene_white(p);
+	struct cut_constants k = {
+		.width = width, .height = height, .pitch = shrunk.footprint.Footprint.RowPitch,
+		.kind = (uint32_t)nr.kind, .white = white, .strength = config.strength,
+		.output_base = { base.x, base.y },
+		.other_size = { out_width, out_height },
+		.other_scale = { (float)((double)out_width / width), (float)((double)out_height / height) },
+		.async_match_from = config.async_match_from,
+		.async_match_to = config.async_match_to,
+	};
+	if (has_motion) {
+		k.motion_pitch = motion_pitch_word();
+		k.motion_size[0] = motion_width;
+		k.motion_size[1] = motion_height;
+		k.motion_scale[0] = xess.velocity[0] * width / motion_width;
+		k.motion_scale[1] = xess.velocity[1] * height / motion_height;
+		k.motion_texels[0] = (float)motion_width / width;
+		k.motion_texels[1] = (float)motion_height / height;
+	}
+	const D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON,
+		read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+		source = D3D12_RESOURCE_STATE_COPY_SOURCE, dest = D3D12_RESOURCE_STATE_COPY_DEST,
+		write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	struct batch b = { .count = 0 };
+
+	/* Copy motion vectors once if we have any tracking or motion-history work. */
+	UINT track_opts = 0;
+	if (p->resetHistory) track_opts |= NR_OPTION_ASYNC_RESET_READY;
+	if (has_motion) {
+		if (async.ready_valid && async.has_motion)
+			track_opts |= NR_OPTION_ASYNC_STEP_READY;
+		if ((do_harvest && !harvest_discard && harvest_tracked)
+		    || (inflight_now && async.inflight_has_motion)
+		    || (do_launch && !do_harvest && async.inflight_has_motion && cut.last && !p->resetHistory))
+			track_opts |= NR_OPTION_ASYNC_STEP_INFLIGHT;
+	}
+	if (has_motion && (track_opts & (NR_OPTION_ASYNC_STEP_READY | NR_OPTION_ASYNC_STEP_INFLIGHT))) {
+		add(&b, p->pVelocityTexture, vectors_at, source);
+		add(&b, nr.motion[0], common, dest);
+		flush(list, &b);
+		D3D12_BOX region = { p->inputMotionVectorBase.x, p->inputMotionVectorBase.y, 0,
+				     p->inputMotionVectorBase.x + motion_width,
+				     p->inputMotionVectorBase.y + motion_height, 1 };
+		D3D12_TEXTURE_COPY_LOCATION vectors = { .pResource = p->pVelocityTexture,
+			.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+		D3D12_TEXTURE_COPY_LOCATION to = { .pResource = nr.motion[0],
+			.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = nr.motion_footprint };
+		ID3D12GraphicsCommandList_CopyTextureRegion(list, &to, 0, 0, 0, &vectors, &region);
+		add(&b, p->pVelocityTexture, source, vectors_at);
+		add(&b, nr.motion[0], dest, read);
+		flush(list, &b);
+		async_dispatch_track(list, &k, track_opts, 1);
+		add(&b, nr.motion[0], read, common);
+		flush(list, &b);
+	} else if (track_opts & NR_OPTION_ASYNC_RESET_READY) {
+		async_dispatch_track(list, &k, NR_OPTION_ASYNC_RESET_READY, 0);
+	}
+
+	if (do_harvest) {
+		struct cut_constants kh = k;
+		kh.frame[0] = (uint32_t)harvest_value;
+		kh.frame[1] = (uint32_t)(harvest_value >> 32);
+		async_dispatch_harvest(list, &kh, harvest_discard, harvest_tracked && has_motion);
+		if (!harvest_discard) {
+			async.ready_valid = 1;
+			async.has_motion = harvest_tracked && has_motion;
+			async.harvested++;
+			cut.primed = 2;
+		}
+	}
+
+	if (do_launch) {
+		AcquireSRWLockExclusive(&cut.lock);
+		uint64_t value = nr_gpu_d3d12_next(&cut.gpu);
+		ReleaseSRWLockExclusive(&cut.lock);
+		k.frame[0] = (uint32_t)value;
+		k.frame[1] = (uint32_t)(value >> 32);
+		k.offsets = (uint32_t)cut.gpu.motion;
+		int follow = config.motion_history && has_motion && cut.last && async.inflight_has_motion
+			     && !p->resetHistory;
+
+		if (texture) {
+			if (frame_at == write)
+				b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+					.UAV = { .pResource = frame } };
+			else
+				add(&b, frame, frame_at, write);
+		} else {
+			add(&b, frame, frame_at, source);
+			add(&b, shrunk.copy, common, dest);
+		}
+		add(&b, cut.gpu.input, common, write);
+		flush(list, &b);
+		if (!texture) {
+			D3D12_BOX box = { base.x, base.y, 0, base.x + out_width, base.y + out_height, 1 };
+			D3D12_TEXTURE_COPY_LOCATION colour = { .pResource = frame,
+				.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, .SubresourceIndex = 0 };
+			D3D12_TEXTURE_COPY_LOCATION into = { .pResource = shrunk.copy,
+				.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, .PlacedFootprint = shrunk.footprint };
+			ID3D12GraphicsCommandList_CopyTextureRegion(list, &into, 0, 0, 0, &colour, &box);
+			add(&b, frame, source, frame_at);
+			add(&b, shrunk.copy, dest, read);
+			flush(list, &b);
+			ID3D12GraphicsCommandList_SetComputeRootSignature(list, nr.signature);
+			ID3D12GraphicsCommandList_SetPipelineState(list, nr.shrink_pipeline);
+			ID3D12Resource *shrinking[5] = { shrunk.copy, nr.srgb_table, shrunk.copy, shrunk.copy, shrunk.copy };
+			bind_cut(list, &k, shrinking, cut.gpu.input);
+		} else {
+			texture_dispatch(list, texture, &k, 0);
+		}
+		if (follow) {
+			struct cut_constants km = k;
+			km.options = NR_OPTION_TRACKED;
+			add(&b, async.tracker_inflight[async.cur_inflight], common, read);
+			flush(list, &b);
+			ID3D12GraphicsCommandList_SetComputeRootSignature(list, nr.signature);
+			ID3D12GraphicsCommandList_SetPipelineState(list, nr.motion_pipeline);
+			ID3D12Resource *t = async.tracker_inflight[async.cur_inflight];
+			ID3D12Resource *moving[5] = { t, t, t, t, t };
+			bind_cut(list, &km, moving, cut.gpu.input);
+			add(&b, t, read, common);
+		}
+		add(&b, cut.gpu.input, write, common);
+		if (texture && frame_at != write) add(&b, frame, write, frame_at);
+		if (!texture) add(&b, shrunk.copy, read, common);
+		flush(list, &b);
+		if (has_motion) async_dispatch_track(list, &k, NR_OPTION_ASYNC_ZERO_INFLIGHT, 0);
+
+		struct handover *h = malloc(sizeof *h);
+		if (!h) {
+			nr_split_restore(list, state);
+			nr_split_snapshot_free(state);
+			return 1;
+		}
+		h->fence = cut.gpu.fence;
+		ID3D12Fence_AddRef(h->fence);
+		h->value = value;
+		h->session = cut.session;
+		h->previous = follow ? cut.last : 0;
+		h->reset = p->resetHistory != 0;
+		h->shrunk = is_shrunk;
+		h->prime = 1;
+		h->async_launch = 1;
+		AcquireSRWLockExclusive(&cut.lock);
+		async.inflight_value = value;
+		async.inflight_session = cut.session;
+		ReleaseSRWLockExclusive(&cut.lock);
+		if (!nr_split_cut(list, run_between, drop_handover, h, state, why, sizeof why)) {
+			AcquireSRWLockExclusive(&cut.lock);
+			async.inflight_value = 0;
+			async.inflight_session = 0;
+			ReleaseSRWLockExclusive(&cut.lock);
+			ID3D12Fence_Release(h->fence);
+			free(h);
+			nr_split_restore(list, state);
+			nr_split_snapshot_free(state);
+			cut_said(why);
+			return 1;
+		}
+		async.inflight_cut = 0;
+		async.inflight_has_motion = has_motion;
+		async.inflight_shrunk = is_shrunk;
+		async.launched_once = 1;
+		async.frames_since_launch = 1;
+		async.launches++;
+		cut.last = value;
+		cut.last_call = call;
+		cut.last_jitter[0] = cut.last_jitter[1] = 0;
+		cut.followed = follow;
+		cut.said[0] = '\0';
+	} else {
+		async.frames_since_launch++;
+		async.carried++;
+	}
+
+	if (will_apply) {
+		async_dispatch_spread(list, p, &k, frame, frame_at, texture, async.has_motion && has_motion);
+		cut_now = 1;
+	}
+	nr_split_restore(list, state);
+	nr_split_snapshot_free(state);
+
+	ULONGLONG now = GetTickCount64();
+	if (!async.said) async.said = now;
+	if (now - async.said >= 5000) {
+		double secs = (now - async.said) / 1000.0;
+		say("async: %llu launched (%.1f NR/s), %llu harvested, %llu carried in %.1f s (cadence %d)\n",
+		    (unsigned long long)async.launches, async.launches / secs,
+		    (unsigned long long)async.harvested, (unsigned long long)async.carried,
+		    secs, config.async_cadence);
+		async.launches = async.harvested = async.carried = 0;
+		async.said = now;
+	}
+	return 1;
+}
+
 static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_execute_params_t *p,
 			  D3D12_RESOURCE_STATES frame_at, D3D12_RESOURCE_STATES vectors_at,
 			  D3D12_RESOURCE_STATES depth_at, int reversed)
 {
+	if (config.async_cadence >= 1 && config.cache < 2) {
+		if (record_async(list, p, frame_at, vectors_at)) return;
+	} else if (async.inflight_value != 0) {
+		/* Switching from async back to sync live: wait once for the in-flight job so
+		 * sync never races with cut.gpu.input / cut.gpu.output. */
+		uint64_t wait_v = async.inflight_value + 1;
+		if (cut.gpu.fence && ID3D12Fence_GetCompletedValue(cut.gpu.fence) < wait_v) {
+			HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+			if (ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, wait_v, ev)))
+				WaitForSingleObject(ev, 2000);
+			if (ev) CloseHandle(ev);
+		}
+		AcquireSRWLockExclusive(&cut.lock);
+		async.inflight_value = 0;
+		async.inflight_session = 0;
+		async.inflight_cut = 0;
+		ReleaseSRWLockExclusive(&cut.lock);
+	}
 	int chained = cache.chain && cache.chain + 1 == upscales;
 	UINT motion_width = 0, motion_height = 0;
 	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
