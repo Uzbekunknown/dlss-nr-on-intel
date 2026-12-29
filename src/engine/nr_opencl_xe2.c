@@ -58,6 +58,10 @@ typedef uintptr_t cl_properties;
 #define CL_PROGRAM_BINARIES 0x1166
 #define CL_QUEUE_PROPERTIES 0x1093
 #define CL_QUEUE_PROFILING_ENABLE (1ull << 1)
+#define CL_QUEUE_PRIORITY_KHR 0x1096
+#define CL_QUEUE_PRIORITY_HIGH_KHR (1u << 0)
+#define CL_QUEUE_PRIORITY_MED_KHR  (1u << 1)
+#define CL_QUEUE_PRIORITY_LOW_KHR  (1u << 2)
 #define CL_PROFILING_COMMAND_QUEUED 0x1280
 #define CL_PROFILING_COMMAND_SUBMIT 0x1281
 #define CL_PROFILING_COMMAND_START 0x1282
@@ -738,8 +742,60 @@ int nr_cl_init(void)
 		fprintf(stderr, "libxmx: clCreateContext failed (%d); using Vulkan\n", err);
 		return 0;
 	}
-	cl_properties qprops[3] = { CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0 };
-	cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, cl.profile ? qprops : NULL, &err);
+	cl_properties qprops[5];
+	int nqp = 0;
+	if (cl.profile) {
+		qprops[nqp++] = CL_QUEUE_PROPERTIES;
+		qprops[nqp++] = CL_QUEUE_PROFILING_ENABLE;
+	}
+	const char *prio_env = getenv("XMX_QUEUE_PRIORITY");
+	const char *prio_name = NULL;
+	cl_properties prio_val = 0;
+	if (prio_env && *prio_env) {
+		if (!strcmp(prio_env, "high") || !strcmp(prio_env, "realtime")) {
+			prio_val = CL_QUEUE_PRIORITY_HIGH_KHR;
+			prio_name = "high";
+		} else if (!strcmp(prio_env, "medium")) {
+			prio_val = CL_QUEUE_PRIORITY_MED_KHR;
+			prio_name = "medium";
+		} else if (!strcmp(prio_env, "low")) {
+			prio_val = CL_QUEUE_PRIORITY_LOW_KHR;
+			prio_name = "low";
+		}
+	}
+	int have_prio_ext = 0;
+	if (prio_name) {
+		size_t esz = 0;
+		if (cl.GetDeviceInfo(cl.dev, CL_DEVICE_EXTENSIONS, 0, NULL, &esz) == CL_SUCCESS && esz > 0) {
+			char *ebuf = (char *)malloc(esz + 1);
+			if (ebuf) {
+				if (cl.GetDeviceInfo(cl.dev, CL_DEVICE_EXTENSIONS, esz, ebuf, NULL) == CL_SUCCESS) {
+					ebuf[esz] = '\0';
+					have_prio_ext = strstr(ebuf, "cl_khr_priority_hints") != NULL;
+				}
+				free(ebuf);
+			}
+		}
+	}
+	if (prio_name && have_prio_ext) {
+		int saved_nqp = nqp;
+		qprops[nqp++] = CL_QUEUE_PRIORITY_KHR;
+		qprops[nqp++] = prio_val;
+		qprops[nqp] = 0;
+		cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, qprops, &err);
+		if (cl.q && err == CL_SUCCESS) {
+			fprintf(stderr, "libxmx: OpenCL queue priority=%s\n", prio_name);
+		} else {
+			fprintf(stderr, "libxmx: OpenCL queue priority=%s rejected (%d); using default priority\n",
+				prio_name, err);
+			nqp = saved_nqp;
+			qprops[nqp] = 0;
+			cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, nqp ? qprops : NULL, &err);
+		}
+	} else {
+		qprops[nqp] = 0;
+		cl.q = cl.CreateCommandQueueWithProperties(cl.ctx, cl.dev, nqp ? qprops : NULL, &err);
+	}
 	if (!cl.q || err != CL_SUCCESS) {
 		fprintf(stderr, "libxmx: clCreateCommandQueueWithProperties failed (%d); using Vulkan\n", err);
 		return 0;

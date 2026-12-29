@@ -266,10 +266,11 @@ static struct {
 	 * 1 = launch whenever daemon is idle, N >= 2 = launch when idle and >= N frames elapsed.
 	 * Motion-warps the latest completed shrink-res answer onto the current frame. */
 	int async_cadence;
+	int async_max_lag;     /* 0 = unbounded; N >= 1 = bounded wait on V+1 after N frames in flight */
 	float async_match_from;
 	float async_match_to;
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 0.06f, 0.18f };
+	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 3, 0.06f, 0.18f };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -346,6 +347,8 @@ static void read_settings(int first)
 			config.prime = atoi(value) != 0;
 		else if (!strcmp(line, "async"))
 			config.async_cadence = atoi(value);
+		else if (!strcmp(line, "async_max_lag"))
+			config.async_max_lag = atoi(value);
 		else if (!strcmp(line, "async_match_from"))
 			config.async_match_from = (float)atof(value);
 		else if (!strcmp(line, "async_match_to"))
@@ -366,6 +369,8 @@ static void read_settings(int first)
 	if (!(config.deferred_neutral > -0.25f && config.deferred_neutral < 0.25f)) config.deferred_neutral = 0;
 	if (config.async_cadence < 0) config.async_cadence = 0;
 	if (config.async_cadence > 16) config.async_cadence = 16;
+	if (config.async_max_lag < 0) config.async_max_lag = 0;
+	if (config.async_max_lag > 32) config.async_max_lag = 32;
 	if (!(config.async_match_from >= 0)) config.async_match_from = 0;
 	if (!(config.async_match_to > config.async_match_from)) config.async_match_to = config.async_match_from + 0.01f;
 	say("settings: mode %s, enabled %d, white %g, strength %g, warp %d, motion history %d, "
@@ -2683,6 +2688,7 @@ struct handover {
 	int shrunk;                    /* `shrink` made the frame: the daemon takes it at scale 1 */
 	int prime;                     /* the session's first frame: the game's queue does not wait for it */
 	int async_launch;              /* decoupled async launch: no Wait(V+1), clear inflight on discard */
+	int async_wait;                /* bounded async wait: only Wait(V+1), clear wait_queued on discard */
 	LARGE_INTEGER queued;
 };
 
@@ -2938,11 +2944,13 @@ static struct {
 	int inflight_cut;                   /* resetHistory occurred while job was in flight */
 	int inflight_has_motion;            /* tracker_inflight valid since last launch */
 	int inflight_shrunk;                /* whether in-flight launch was shrunk */
+	int wait_queued;                    /* bounded Wait(inflight_value + 1) already submitted */
+	uint64_t harvested_value;           /* fence value already harvested by bounded wait */
 	int ready_valid;                    /* CPU hint matching ready_meta */
 	int has_motion;                     /* tracker_ready valid */
 	int launched_once;
 	uint64_t frames_since_launch;
-	uint64_t launches, carried, harvested;
+	uint64_t launches, carried, harvested, bounded_waits;
 	ULONGLONG said;
 } async;
 
@@ -2965,6 +2973,8 @@ static void async_release(void)
 	async.has_motion = 0;
 	async.inflight_has_motion = 0;
 	async.inflight_cut = 0;
+	async.wait_queued = 0;
+	async.harvested_value = 0;
 	async.launched_once = 0;
 	async.frames_since_launch = 0;
 }
@@ -3020,6 +3030,15 @@ static int async_ensure_buffers(ID3D12Device *device, UINT width, UINT height)
 	return 1;
 }
 
+/* Bounded async wait callback: yields the game's queue until V + 1 completes. */
+static void run_between_wait(void *user, ID3D12CommandQueue *queue)
+{
+	struct handover *h = user;
+	ID3D12CommandQueue_Wait(queue, h->fence, h->value + 1);
+	ID3D12Fence_Release(h->fence);
+	free(h);
+}
+
 /* The list was reset or released unexecuted: the frame never reached the queue. */
 static void drop_handover(void *user)
 {
@@ -3030,6 +3049,14 @@ static void drop_handover(void *user)
 			async.inflight_value = 0;
 			async.inflight_session = 0;
 			async.inflight_cut = 0;
+			async.wait_queued = 0;
+		}
+		ReleaseSRWLockExclusive(&cut.lock);
+	} else if (h->async_wait) {
+		AcquireSRWLockExclusive(&cut.lock);
+		if (h->session == async.inflight_session && h->value == async.inflight_value) {
+			async.wait_queued = 0;
+			if (async.harvested_value == h->value) async.harvested_value = 0;
 		}
 		ReleaseSRWLockExclusive(&cut.lock);
 	}
@@ -3060,6 +3087,8 @@ static void cut_close(void)
 	async.inflight_value = 0;
 	async.inflight_session = 0;
 	async.inflight_cut = 0;
+	async.wait_queued = 0;
+	async.harvested_value = 0;
 	async.ready_valid = 0;
 	InterlockedExchange(&cut.hello, 0);
 	InterlockedExchange(&cut.broken, 0);
@@ -3098,6 +3127,8 @@ static int cut_reopen(void)
 	async.inflight_value = 0;
 	async.inflight_session = 0;
 	async.inflight_cut = 0;
+	async.wait_queued = 0;
+	async.harvested_value = 0;
 	async.ready_valid = 0;
 	async.has_motion = 0;
 	async.inflight_has_motion = 0;
@@ -5425,27 +5456,31 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 		if (async.inflight_value != 0) async.inflight_cut = 1;
 	}
 	int do_harvest = 0, harvest_discard = 0, harvest_tracked = 0;
-	uint64_t harvest_value = 0;
+	uint64_t harvest_value = 0, inflight_v = 0;
 	int inflight_now = 0;
 	AcquireSRWLockExclusive(&cut.lock);
 	if (async.inflight_value != 0) {
 		uint64_t done_v = ID3D12Fence_GetCompletedValue(cut.gpu.fence);
 		if (done_v >= async.inflight_value + 1) {
-			do_harvest = 1;
 			harvest_value = async.inflight_value;
+			do_harvest = (async.harvested_value != harvest_value);
 			harvest_discard = async.inflight_cut;
 			harvest_tracked = async.inflight_has_motion;
 			async.inflight_value = 0;
 			async.inflight_session = 0;
 			async.inflight_cut = 0;
+			async.wait_queued = 0;
 		} else {
 			inflight_now = 1;
+			inflight_v = async.inflight_value;
 		}
 	}
 	ReleaseSRWLockExclusive(&cut.lock);
 
 	int do_launch = !inflight_now
 		&& (!async.launched_once || async.frames_since_launch >= (uint64_t)config.async_cadence);
+	int do_bounded_wait = inflight_now && !async.wait_queued && config.async_max_lag > 0
+		&& async.frames_since_launch >= (uint64_t)config.async_max_lag;
 	UINT motion_width = 0, motion_height = 0;
 	DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
 	int has_motion = vectors_at != (D3D12_RESOURCE_STATES)-1
@@ -5457,7 +5492,7 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 	}
 	int will_apply = (async.ready_valid || (do_harvest && !harvest_discard)) && config.strength > 0;
 	int track_inflight_needed = has_motion && async.inflight_has_motion && cut.last && !p->resetHistory;
-	if (!do_launch && !do_harvest && !will_apply && !p->resetHistory && !track_inflight_needed) {
+	if (!do_launch && !do_harvest && !do_bounded_wait && !will_apply && !p->resetHistory && !track_inflight_needed) {
 		async.frames_since_launch++;
 		async.carried++;
 		return 1;
@@ -5641,6 +5676,42 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 		cut.last_jitter[0] = cut.last_jitter[1] = 0;
 		cut.followed = follow;
 		cut.said[0] = '\0';
+	} else if (do_bounded_wait) {
+		struct handover *h = calloc(1, sizeof *h);
+		if (h) {
+			h->fence = cut.gpu.fence;
+			ID3D12Fence_AddRef(h->fence);
+			h->value = inflight_v;
+			h->session = cut.session;
+			h->async_wait = 1;
+			AcquireSRWLockExclusive(&cut.lock);
+			async.wait_queued = 1;
+			ReleaseSRWLockExclusive(&cut.lock);
+			if (nr_split_cut(list, run_between_wait, drop_handover, h, state, why, sizeof why)) {
+				async.bounded_waits++;
+				struct cut_constants kh = k;
+				kh.frame[0] = (uint32_t)inflight_v;
+				kh.frame[1] = (uint32_t)(inflight_v >> 32);
+				async_dispatch_harvest(list, &kh, async.inflight_cut, async.inflight_has_motion && has_motion);
+				if (!async.inflight_cut) {
+					async.ready_valid = 1;
+					async.has_motion = async.inflight_has_motion && has_motion;
+					async.harvested_value = inflight_v;
+					async.harvested++;
+					cut.primed = 2;
+					will_apply = (config.strength > 0);
+				}
+			} else {
+				AcquireSRWLockExclusive(&cut.lock);
+				async.wait_queued = 0;
+				ReleaseSRWLockExclusive(&cut.lock);
+				ID3D12Fence_Release(h->fence);
+				free(h);
+				cut_said(why);
+			}
+		}
+		async.frames_since_launch++;
+		async.carried++;
 	} else {
 		async.frames_since_launch++;
 		async.carried++;
@@ -5657,11 +5728,11 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 	if (!async.said) async.said = now;
 	if (now - async.said >= 5000) {
 		double secs = (now - async.said) / 1000.0;
-		say("async: %llu launched (%.1f NR/s), %llu harvested, %llu carried in %.1f s (cadence %d)\n",
+		say("async: %llu launched (%.1f NR/s), %llu harvested, %llu carried, %llu waits in %.1f s (cadence %d, max_lag %d)\n",
 		    (unsigned long long)async.launches, async.launches / secs,
 		    (unsigned long long)async.harvested, (unsigned long long)async.carried,
-		    secs, config.async_cadence);
-		async.launches = async.harvested = async.carried = 0;
+		    (unsigned long long)async.bounded_waits, secs, config.async_cadence, config.async_max_lag);
+		async.launches = async.harvested = async.carried = async.bounded_waits = 0;
 		async.said = now;
 	}
 	return 1;
@@ -5687,6 +5758,8 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 		async.inflight_value = 0;
 		async.inflight_session = 0;
 		async.inflight_cut = 0;
+		async.wait_queued = 0;
+		async.harvested_value = 0;
 		ReleaseSRWLockExclusive(&cut.lock);
 	}
 	int chained = cache.chain && cache.chain + 1 == upscales;

@@ -214,6 +214,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--cache") && i + 1 < argc) config.cache = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cache-profile")) config.cache_profile = 1;
 		else if (!strcmp(argv[i], "--async") && i + 1 < argc) config.async_cadence = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--async-max-lag") && i + 1 < argc) config.async_max_lag = atoi(argv[++i]);
 	}
 	if (every < 1) every = 1;
 	if (answers_every < 1) answers_every = every;

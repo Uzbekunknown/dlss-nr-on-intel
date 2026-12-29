@@ -3285,6 +3285,7 @@ static int run_async_tests(ID3D12Resource *moving)
 	config.shrink_texture = 1;
 	config.strength = 1;
 	config.async_cadence = 4;
+	config.async_max_lag = 0;
 	config.async_match_from = 0.06f;
 	config.async_match_to = 0.18f;
 	xess.output = (xess_2d_t){ out_w, out_h };
@@ -3439,44 +3440,10 @@ static int run_async_tests(ID3D12Resource *moving)
 	if (submit()) return 1;
 	printf("ok   async resetHistory: cleared stale edit and reset cleanly\n");
 
-	/* 5) Discarded unexecuted launch list cleans up async.inflight_value via drop_handover */
-	if (async.inflight_value) {
-		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
-		WaitForSingleObject(ev, 5000);
-		CloseHandle(ev);
-	}
-	async.frames_since_launch = 4;
-	/* Harvest previous first on executed list */
-	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
-	if (submit()) return 1;
-	if (async.inflight_value) {
-		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
-		WaitForSingleObject(ev, 5000);
-		CloseHandle(ev);
-	}
-	/* Now record a launch and Reset the list WITHOUT executing */
-	async.inflight_value = 0;
-	async.frames_since_launch = 4;
-	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
-	uint64_t pending_v = async.inflight_value;
-	ID3D12GraphicsCommandList_Close(gpu.list);
-	ID3D12CommandAllocator_Reset(gpu.allocator);
-	ID3D12GraphicsCommandList_Reset(gpu.list, gpu.allocator, NULL);
-	if (!pending_v || async.inflight_value != 0) {
-		printf("FAIL async drop_handover: pending=%llu after_reset=%llu\n",
-		       (unsigned long long)pending_v, (unsigned long long)async.inflight_value);
-		failures++;
-	} else {
-		printf("ok   async drop_handover: discarded launch cleared inflight_value cleanly\n");
-	}
-
-	/* 6) FSR 3.1 async direct UAV in UNORDERED_ACCESS and PIXEL_COMPUTE_READ */
+	/* 5) FSR 3.1 async direct UAV in UNORDERED_ACCESS and PIXEL_COMPUTE_READ */
 	upscaler = "FSR 3.1";
 	uint32_t states[2] = { 1u << 1, (1u << 3) | (1u << 2) };
+	int fsr_launched = 0;
 	for (int si = 0; si < 2; si++) {
 		D3D12_RESOURCE_STATES held = ffx_state(states[si]);
 		ID3D12Resource *fout = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, out_w, out_h, texel, fill_colour, &how,
@@ -3486,8 +3453,15 @@ static int run_async_tests(ID3D12Resource *moving)
 		d.render_size = (struct ffx_dimensions){ out_w, out_h };
 		d.upscale_size = (struct ffx_dimensions){ out_w, out_h };
 		async.frames_since_launch = 4;
+		if (async.inflight_value) {
+			HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+			ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+			WaitForSingleObject(ev, 5000);
+			CloseHandle(ev);
+		}
 		ffxDispatch(&ctx, &d.header);
 		if (submit()) return 1;
+		if (async.inflight_value) fsr_launched++;
 		if (async.inflight_value) {
 			HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
 			ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
@@ -3505,10 +3479,101 @@ static int run_async_tests(ID3D12Resource *moving)
 		ffxDestroyContext(&ctx, NULL);
 		ID3D12Resource_Release(fout);
 	}
-	printf("ok   async FSR 3.1 direct UAV (UNORDERED_ACCESS + PIXEL_COMPUTE_READ)\n");
+	if (fsr_launched != 2) {
+		printf("FAIL async FSR 3.1 direct UAV: launched %d/2\n", fsr_launched);
+		failures++;
+	} else {
+		printf("ok   async FSR 3.1 direct UAV (UNORDERED_ACCESS + PIXEL_COMPUTE_READ)\n");
+	}
+
+	/* 6) Bounded async_max_lag wait: launch (0), carry (1), wait+harvest (2), clean re-launch (3) */
+	upscaler = "XeSS";
+	xess.output = (xess_2d_t){ out_w, out_h };
+	xess.velocity[0] = xess.velocity[1] = 0.5f;
+	xess.flags = 0;
+	config.async_cadence = 1;
+	config.async_max_lag = 2;
+	async.bounded_waits = 0;
+	async.wait_queued = 0;
+	async.harvested_value = 0;
+	async.frames_since_launch = 10;
+	stand.delay_ms = 120;
+	/* Frame 0: non-blocking launch */
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	uint64_t lv = async.inflight_value;
+	if (!lv) {
+		printf("FAIL async_max_lag: frame 0 did not launch (hello=%ld broken=%ld nr_broken=%d inflight=%llu said=%s)\n",
+		       cut.hello, cut.broken, nr.broken, (unsigned long long)async.inflight_value, cut.said);
+		failures++;
+	}
+	/* Frame 1: carried non-blocking (frames_since_launch == 1 < 2) */
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	/* Frame 2: bounded wait (frames_since_launch == 2 >= 2), waits for V+1 and harvests */
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	if (async.bounded_waits < 1 || async.harvested_value != lv) {
+		printf("FAIL async_max_lag: waits=%llu harvested_value=%llu expected=%llu\n",
+		       (unsigned long long)async.bounded_waits, (unsigned long long)async.harvested_value,
+		       (unsigned long long)lv);
+		failures++;
+	}
+	/* Frame 3: sees lv completed and launches next frame cleanly without duplicate harvest */
+	uint64_t h_before = async.harvested;
+	stand.delay_ms = 0;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	if (async.harvested != h_before) {
+		printf("FAIL async_max_lag: duplicate harvest after bounded wait (%llu -> %llu)\n",
+		       (unsigned long long)h_before, (unsigned long long)async.harvested);
+		failures++;
+	} else {
+		printf("ok   async bounded max_lag wait: waits=%llu, no duplicate harvest\n",
+		       (unsigned long long)async.bounded_waits);
+	}
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+
+	/* 7) Discarded unexecuted launch list cleans up async.inflight_value via drop_handover
+	 * (run last because nr_xess_split disables further cuts after an unexecuted Reset). */
+	async.frames_since_launch = 4;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	if (submit()) return 1;
+	if (async.inflight_value) {
+		HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+		ID3D12Fence_SetEventOnCompletion(cut.gpu.fence, async.inflight_value + 1, ev);
+		WaitForSingleObject(ev, 5000);
+		CloseHandle(ev);
+	}
+	async.inflight_value = 0;
+	async.frames_since_launch = 4;
+	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
+	uint64_t pending_v = async.inflight_value;
+	ID3D12GraphicsCommandList_Close(gpu.list);
+	ID3D12CommandAllocator_Reset(gpu.allocator);
+	ID3D12GraphicsCommandList_Reset(gpu.list, gpu.allocator, NULL);
+	if (!pending_v || async.inflight_value != 0) {
+		printf("FAIL async drop_handover: pending=%llu after_reset=%llu\n",
+		       (unsigned long long)pending_v, (unsigned long long)async.inflight_value);
+		failures++;
+	} else {
+		printf("ok   async drop_handover: discarded launch cleared inflight_value cleanly\n");
+	}
 
 	/* Reset back to sync cleanly */
 	config.async_cadence = 0;
+	config.async_max_lag = 3;
 	after_upscale(gpu.list, &p, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 		      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)-1, 0);
 	if (submit()) return 1;
