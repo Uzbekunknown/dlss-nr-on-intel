@@ -2176,14 +2176,15 @@ static void optimize_fast_int8_graph(void)
 						int d_tm = use_16x64 ? 16 : 32;
 						int d_tn = use_16x64 ? 64 : 32;
 						int d_sgm = use_16x64 ? 4 : ((M >= 64) ? 2 : 1);
-						int d_sgn = use_16x64 ? 2 : 4;
+						int d_sgn = 4;
+						int d_swap = use_16x64 ? 1 : 0;
 						int d_gn = (1024 + d_tn * d_sgn - 1) / (d_tn * d_sgn);
 						int d_gm = (M + d_tm * d_sgm - 1) / (d_tm * d_sgm);
 						struct cl_arg ad[14] = {
 							A_BUF(y_buf), A_BUF(wd), A_BUF(sy_buf), A_BUF(swd),
 							A_BUF(out_d), A_BUF(d_sk), A_BUF(d_co),
 							A_I32(M), A_I32(1024), A_I32(4096), A_U32(d_fl),
-							A_I32(d_sgn), A_I32(sk_new), A_I32(0),
+							A_I32(d_sgn), A_I32(sk_new), A_I32(d_swap),
 						};
 						cl_kernel kd = clone_with_args(d_kid, 14, ad);
 						struct cl_arg ar[8] = {
@@ -2220,7 +2221,7 @@ static void optimize_fast_int8_graph(void)
 							struct cl_node ndn;
 							memset(&ndn, 0, sizeof ndn);
 							ndn.kid = d_kid; ndn.kern = kd; ndn.dim = 3;
-							ndn.gws[0] = (size_t)d_gn * 16u * (size_t)d_sgn; ndn.gws[1] = (size_t)d_gm * (size_t)d_sgm; ndn.gws[2] = (size_t)sk_new;
+							ndn.gws[0] = (size_t)(d_swap ? d_gm : d_gn) * 16u * (size_t)d_sgn; ndn.gws[1] = (size_t)(d_swap ? d_gn : d_gm) * (size_t)d_sgm; ndn.gws[2] = (size_t)sk_new;
 							ndn.lws[0] = 16u * (size_t)d_sgn; ndn.lws[1] = (size_t)d_sgm; ndn.lws[2] = 1;
 							if (cl.profile) snprintf(ndn.tag, sizeof ndn.tag, "%dx1024x4096 blk sk%d", M, sk_new);
 							out_nodes[out_n] = ndn;
