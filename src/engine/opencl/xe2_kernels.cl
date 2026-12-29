@@ -2059,6 +2059,99 @@ inline void store_values(local uint values[32][16], half8 value, int sub) {
 
 DEFINE_FFN_MIX_REG(ffn_mix_c64,  64,  2, 1)
 
+/* Fused C=256 branched FFN + residual mix (8 SGs/WG = 16 rows/WG, 8 KB SLM reused for X then FFN out).
+ * Eliminates the 32x redundant X reads and the 4.4 MB intermediate DRAM round-trip between
+ * ffn_fused_branched and gemm_residual_fp16 in Exact mode. */
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void ffn_mix_c256(
+    global half *X, global half *W1, global half *W2, global half *W_mix,
+    global uchar *Out_raw, global float *Cos, int M, uint flags)
+{
+    int g = get_sub_group_id(), lane = get_sub_group_local_id();
+    int base = get_group_id(0) * 16;
+    const int pitch = 512;
+    local ushort slm[2][16][8][16];
+
+    ushort16 u[2];
+    intel_sub_group_2d_block_read_16b_16r16x2c(X, pitch, M, pitch, (int2)(g * 32, base), (ushort *)u);
+    short8 sk0[2] = { as_short8(u[0].lo), as_short8(u[0].hi) };
+    short8 sk1[2] = { as_short8(u[1].lo), as_short8(u[1].hi) };
+    intel_sub_group_block_write_us8(&slm[0][g * 2][0][0],     u[0].lo);
+    intel_sub_group_block_write_us8(&slm[0][g * 2 + 1][0][0], u[1].lo);
+    intel_sub_group_block_write_us8(&slm[1][g * 2][0][0],     u[0].hi);
+    intel_sub_group_block_write_us8(&slm[1][g * 2 + 1][0][0], u[1].hi);
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float8 out0[2] = {0}, out1[2] = {0};
+    global half *W1g = W1 + (size_t)g * 256u * 128u;
+    global half *W2g = W2 + (size_t)g * 128u * 32u;
+    #pragma unroll 1
+    for (int hc = 0; hc < 128; hc += 32) {
+        float8 h0[2] = {0}, h1[2] = {0};
+        #pragma unroll
+        for (int k16 = 0; k16 < 16; ++k16) {
+            uint16 w1k;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W1g, 256, 256, 256, (int2)(hc, k16 * 16), (uint *)&w1k);
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                short8 xk = as_short8(intel_sub_group_block_read_us8(&slm[r][k16][0][0]));
+                h0[r] = intel_sub_group_f16_f16_matrix_mad_k16(xk, as_int8(w1k.lo), h0[r]);
+                h1[r] = intel_sub_group_f16_f16_matrix_mad_k16(xk, as_int8(w1k.hi), h1[r]);
+            }
+        }
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            uint16 w2;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, 64, 128, 64, (int2)(0, hc + part * 16), (uint *)&w2);
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                short8 a = as_short8(FFN_GATE_ACT(part == 0 ? h0[r] : h1[r]));
+                out0[r] = intel_sub_group_f16_f16_matrix_mad_k16(a, as_int8(w2.lo), out0[r]);
+                out1[r] = intel_sub_group_f16_f16_matrix_mad_k16(a, as_int8(w2.hi), out1[r]);
+            }
+        }
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        ushort8 f0 = as_ushort8(convert_half8_rte(e4m3_8(out0[r])));
+        ushort8 f1 = as_ushort8(convert_half8_rte(e4m3_8(out1[r])));
+        intel_sub_group_block_write_us8(&slm[r][g * 2][0][0],     f0);
+        intel_sub_group_block_write_us8(&slm[r][g * 2 + 1][0][0], f1);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int col_base = g * 32;
+    float c0 = Cos[col_base + lane], c1 = Cos[col_base + 16 + lane];
+    uint epi = (flags >> 8) & 0xFu;
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        int row0 = base + r * 8;
+        FFN_MIX_INIT_ACC(acc0, acc1, sk0[r], sk1[r], c0, c1);
+        #pragma unroll
+        for (int k16 = 0; k16 < 16; ++k16) {
+            short8 a_k = as_short8(intel_sub_group_block_read_us8(&slm[r][k16][0][0]));
+            uint16 wm;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_mix, pitch, 256, pitch, (int2)(col_base, k16 * 16), (uint *)&wm);
+            acc0 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(wm.lo), acc0);
+            acc1 = intel_sub_group_f16_f16_matrix_mad_k16(a_k, as_int8(wm.hi), acc1);
+        }
+        FFN_MIX_FIN_ACC(acc0, acc1, sk0[r], sk1[r], c0, c1);
+        if (row0 < M) {
+            if (epi != 0u) { acc0 = apply_epi_8(epi, acc0); acc1 = apply_epi_8(epi, acc1); }
+            if ((flags & 0x1000u) != 0u) {
+                ushort8 o0 = as_ushort8(convert_half8_rte(acc0)), o1 = as_ushort8(convert_half8_rte(acc1));
+                k_store_h32_2d((global half *)Out_raw, 256, M, col_base, row0, o0, o1);
+            } else {
+                uint8 o0 = as_uint8(acc0), o1 = as_uint8(acc1);
+                intel_sub_group_2d_block_write_32b_8r16x1c((global float *)Out_raw, pitch * 2, M, pitch * 2, (int2)(col_base,      row0), (uint *)&o0);
+                intel_sub_group_2d_block_write_32b_8r16x1c((global float *)Out_raw, pitch * 2, M, pitch * 2, (int2)(col_base + 16, row0), (uint *)&o1);
+            }
+        }
+    }
+}
+
 /* ============================================================================
  * 7. Specialized C=32 Fused Window Block Kernels (128-GRF, 8 KB SLM, 1 barrier!)
  *    Shared inline core -> zero code duplication, ZERO cross-mode dead branches!

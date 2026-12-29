@@ -131,6 +131,7 @@ enum {
 	K_FFN_SPLIT_C512,
 	K_FFN_MIX_C64,
 	K_FFN_MIX_C128,
+	K_FFN_MIX_C256,
 	K_WB_REG,
 	K_WB_POOL,
 	K_WB_HEAD,
@@ -198,7 +199,7 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"gemm_e4m3", "gemm_e4m3_64x32", "gemm_e4m3_rev", "splitk_reduce",
 	"gemm_qkv_vit_e4m3", "gemm_qkv_vit_e4m3_64x32", "gemm_qkv_win_fp16", "gemm_qkv_win_e4m3",
 	"ffn_fused_c32", "ffn_fused_stem", "ffn_fused_merge", "ffn_fused_branched", "ffn_split_c512",
-	"ffn_mix_c64", "ffn_mix_c128",
+	"ffn_mix_c64", "ffn_mix_c128", "ffn_mix_c256",
 	"window_block_c32_reg", "window_block_c32_pool", "window_block_c32_head",
 	"mega_stem_window_pool", "mega_merge_window_head", "mega_ffn_window_c32",
 	"mega_ffn_window_c32_pool", "mega_ffn_window_c32_down",
@@ -1286,6 +1287,7 @@ static int arg_is_write_only(int kid, int idx)
 		return idx == 3;
 	case K_FFN_MIX_C64:
 	case K_FFN_MIX_C128:
+	case K_FFN_MIX_C256:
 		return idx == 4;
 	case K_WB_REG:
 	case K_WB_HEAD:
@@ -1564,6 +1566,7 @@ static void fuse_c32_graph(void)
 				int w2 = m0->args[2].buf_id;
 				if (C == 256 && G == 8 && cl.prog_xve && ((m1->args[8].v.u32 >> 8) & 0xFu) <= 1u &&
 				    (w2 = ensure_xve_w2(w2)) >= 0) mkid = K_XVE_FFN_MIX_C256;
+				else if (C == 256 && G == 8 && !cl.no_e4m3) mkid = K_FFN_MIX_C256;
 				if (mkid >= 0) {
 					struct cl_arg fa[8] = {
 						m0->args[0], m0->args[1], A_BUF(w2), m1->args[1],
