@@ -17,17 +17,30 @@
 
 #ifdef NR_HAS_M8K32
 void __builtin_IB_subgroup_block_write_flat_u16_m8k32v1(long base, int width_1, int height_1, int pitch_1, int2 at, ushort16 v);
+void __builtin_IB_subgroup_block_write_flat_u16_m4k32v1(long base, int width_1, int height_1, int pitch_1, int2 at, ushort8 v);
 inline void k_store_h32_2d(global half *base, int cols, int rows, int col, int row, ushort8 lo, ushort8 hi) {
     int wb = cols * 2 - 1;
     __builtin_IB_subgroup_block_write_flat_u16_m8k32v1((long)base, wb, rows - 1, wb, (int2)(col, row),
         (ushort16)(lo.s0, hi.s0, lo.s1, hi.s1, lo.s2, hi.s2, lo.s3, hi.s3,
                    lo.s4, hi.s4, lo.s5, hi.s5, lo.s6, hi.s6, lo.s7, hi.s7));
 }
+inline void k_store_h32_m4_2d(global half *base, int cols, int rows, int col, int row, half8 v) {
+    ushort4 a = as_ushort4(v.lo), b = as_ushort4(v.hi);
+    int wb = cols * 2 - 1;
+    __builtin_IB_subgroup_block_write_flat_u16_m4k32v1((long)base, wb, rows - 1, wb, (int2)(col, row),
+        (ushort8)(a.s0, b.s0, a.s1, b.s1, a.s2, b.s2, a.s3, b.s3));
+}
 #else
 inline void k_store_h32_2d(global half *base, int cols, int rows, int col, int row, ushort8 lo, ushort8 hi) {
     int wb = cols * 2;
     intel_sub_group_2d_block_write_16b_8r16x1c(base, wb, rows, wb, (int2)(col,      row), (ushort *)&lo);
     intel_sub_group_2d_block_write_16b_8r16x1c(base, wb, rows, wb, (int2)(col + 16, row), (ushort *)&hi);
+}
+inline void k_store_h32_m4_2d(global half *base, int cols, int rows, int col, int row, half8 v) {
+    int wb = cols * 2;
+    ushort4 a = as_ushort4(v.lo), b = as_ushort4(v.hi);
+    intel_sub_group_2d_block_write_16b_4r16x1c(base, wb, rows, wb, (int2)(col,      row), (ushort *)&a);
+    intel_sub_group_2d_block_write_16b_4r16x1c(base, wb, rows, wb, (int2)(col + 16, row), (ushort *)&b);
 }
 #endif
 
@@ -2483,6 +2496,78 @@ kernel void mega_ffn_window_c32_pool(
     WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
 
     publish_pool_c32(&slm, SkipOut, PoolOut, res0, res1, sub, wy, wx0, H, W, false);
+}
+
+/* Encoder Stage-0 Transition Mega-Kernel with fused C32->C64 downsample projection (8 rows/SG, ZERO pool DRAM!) */
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void mega_ffn_window_c32_down(
+    global half *X, global half *W1, global half *W2, global uchar *FfnSkip_raw, global float *FfnCos,
+    global half *W_qkv, global half *W_out, global half *SkipOut,
+    global float *Bias, global float *ResCos, global float *QkvScale, global half *DownOut,
+    int num_windows, int H, int W, int win_cols, int pad_top, int pad_left, int ffn_skip_mode,
+    global half *W_down)
+{
+    int win = get_group_id(0);
+    if (win >= num_windows) return;
+    int sub = get_sub_group_id(), lane = get_sub_group_local_id();
+    local c32_pool_slm slm;
+    int wy = (win / win_cols) * 8 + sub - pad_top;
+    int wx0 = (win % win_cols) * 8 - pad_left;
+
+    float8 skip0 = 0.0f, skip1 = 0.0f;
+    if (wy >= 0 && wy < H) {
+        short8 x0, x1;
+        ushort16 xv;
+        intel_sub_group_2d_block_read_16b_8r16x2c(
+            X + (size_t)wy * (size_t)W * 32u, 64, W, 64, (int2)(0, wx0), (ushort *)&xv);
+        x0 = as_short8(xv.lo); x1 = as_short8(xv.hi);
+        float8 fs0, fs1;
+        if (ffn_skip_mode == 2) {
+            fs0 = convert_float8(as_half8(x0));
+            fs1 = convert_float8(as_half8(x1));
+        } else {
+            read_c32(FfnSkip_raw, ffn_skip_mode == 1, wy, wx0, W, &fs0, &fs1);
+        }
+        FFN_C32_8ROW_RES(x0, x1, fs0, fs1, FfnCos, W1, W2, skip0, skip1);
+    }
+
+    WINDOW_BLOCK_CORE_FROM_SKIP(skip0, skip1, W_qkv, W_out, Bias, ResCos, QkvScale, slm.kv.K, slm.kv.V, res0, res1);
+
+    if (wy >= 0 && wy < H) {
+        ushort8 lo = as_ushort8(convert_half8_rte(e4m3_8(res0)));
+        ushort8 hi = as_ushort8(convert_half8_rte(e4m3_8(res1)));
+        write_half_c32(SkipOut + (size_t)wy * (size_t)W * 32u, wx0, W, lo, hi, false);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int pair = sub >> 1;
+    if ((sub & 1) != 0) {
+        intel_sub_group_block_write8(&slm.odd[pair][0][0][0], as_uint8(res0));
+        intel_sub_group_block_write8(&slm.odd[pair][1][0][0], as_uint8(res1));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if ((sub & 1) == 0 && wy >= 0 && wy < H) {
+        float8 odd0 = as_float8(intel_sub_group_block_read8(&slm.odd[pair][0][0][0]));
+        float8 odd1 = as_float8(intel_sub_group_block_read8(&slm.odd[pair][1][0][0]));
+        float4 sum0 = ((res0.even + odd0.even) + res0.odd) + odd0.odd;
+        float4 sum1 = ((res1.even + odd1.even) + res1.odd) + odd1.odd;
+        half4 h0 = convert_half4_rte(e4m3_4(sum0 * 0.25f));
+        half4 h1 = convert_half4_rte(e4m3_4(sum1 * 0.25f));
+        short8 p0 = (short8)(as_short4(h0), (short4)(0));
+        short8 p1 = (short8)(as_short4(h1), (short4)(0));
+        global half *drow = DownOut + (size_t)(wy >> 1) * (size_t)(W >> 1) * 64u;
+        #pragma unroll
+        for (int c = 0; c < 64; c += 32) {
+            uint16 wa, wb;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_down, 128, 32, 128, (int2)(c, 0),  (uint *)&wa);
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W_down, 128, 32, 128, (int2)(c, 16), (uint *)&wb);
+            float8 a = intel_sub_group_f16_f16_matrix_mad_k16(p0, as_int8(wa.lo), (float8)(0.0f));
+            a        = intel_sub_group_f16_f16_matrix_mad_k16(p1, as_int8(wb.lo), a);
+            float8 b = intel_sub_group_f16_f16_matrix_mad_k16(p0, as_int8(wa.hi), (float8)(0.0f));
+            b        = intel_sub_group_f16_f16_matrix_mad_k16(p1, as_int8(wb.hi), b);
+            half8 out4 = (half8)(convert_half4_rte(e4m3_4(a.lo)), convert_half4_rte(e4m3_4(b.lo)));
+            k_store_h32_m4_2d(drow, 64, W >> 1, c, wx0 >> 1, out4);
+        }
+    }
 }
 
 /* Decoder Stage-3 Upsample+Add + FFN + WindowBlock Mega-Kernel (eliminates raw_a FP32 + cur FP16 DRAM!) */

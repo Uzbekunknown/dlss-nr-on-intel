@@ -137,6 +137,7 @@ enum {
 	K_MEGA_MERGE_HEAD,
 	K_MEGA_FFN_WB,
 	K_MEGA_FFN_WB_POOL,
+	K_MEGA_FFN_WB_DOWN,
 	K_MEGA_UP_FFN_WB,
 	K_WB_C64,
 	K_WB_C128,
@@ -199,7 +200,8 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"ffn_mix_c64", "ffn_mix_c128",
 	"window_block_c32_reg", "window_block_c32_pool", "window_block_c32_head",
 	"mega_stem_window_pool", "mega_merge_window_head", "mega_ffn_window_c32",
-	"mega_ffn_window_c32_pool", "mega_upsample_ffn_window_c32",
+	"mega_ffn_window_c32_pool", "mega_ffn_window_c32_down",
+	"mega_upsample_ffn_window_c32",
 	"window_block_c64", "window_block_c128", "window_block_c64_pool", "window_block_c128_pool",
 	"window_attention", "window_attention_8b", "global_attention", "global_attention_8b",
 	"unary_e4m3_half_v4", "unary_pool2_v4", "unary_publish_pool2_v4", "unary_upsample_add_v4", "unary_pad_end_v4",
@@ -1293,6 +1295,7 @@ static int arg_is_write_only(int kid, int idx)
 		return idx == 3 || idx == 7;
 	case K_MEGA_STEM_POOL:
 	case K_MEGA_FFN_WB_POOL:
+	case K_MEGA_FFN_WB_DOWN:
 		return idx == 7 || idx == 11;
 	case K_MEGA_MERGE_HEAD:
 	case K_MEGA_UP_FFN_WB:
@@ -2696,10 +2699,43 @@ static void optimize_fast_xve_graph(void)
 	}
 }
 
+/* Exact-mode pass: fuse C32->C64 downsample projection into the adjacent
+ * 8-row C=32 mega_ffn_window_c32_pool kernel, avoiding the intermediate pool DRAM pass. */
+static void fuse_exact_transitions(void)
+{
+	if (cl.no_e4m3) return;
+	const char *disable = getenv("XMX_CL_NO_MEGA");
+	if (disable && *disable && strcmp(disable, "0") != 0) return;
+	for (int i = 0; i + 1 < cl.rec_n; ++i) {
+		if (cl.rec_nodes[i].is_copy) continue;
+		int id = cl.rec_nodes[i].kid;
+		const struct cl_arg *a = cl.rec_meta[i].args, *b = cl.rec_meta[i + 1].args;
+		if (id == K_MEGA_FFN_WB_POOL &&
+		    is_projection(i + 1, a[13].v.i32 / 2 * (a[14].v.i32 / 2), 32, 64, 0x1100u) &&
+		    b[0].buf_id == a[11].buf_id && buf_dead_after(i + 2, a[11].buf_id) &&
+		    b[2].buf_id != a[11].buf_id && b[2].buf_id != a[0].buf_id &&
+		    b[2].buf_id != a[3].buf_id && b[2].buf_id != a[7].buf_id) {
+			struct cl_arg fa[20];
+			memcpy(fa, a, 19 * sizeof a[0]);
+			fa[11] = b[2];
+			fa[19] = b[1];
+			cl_kernel ck = clone_with_args(K_MEGA_FFN_WB_DOWN, 20, fa);
+			if (ck) {
+				merge_nodes(i, i + 1, K_MEGA_FFN_WB_DOWN, ck,
+					    (size_t)a[12].v.i32 * 128u, 128u, 20, fa);
+				if (cl.profile)
+					snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
+						 "%dx%d ffn+wb+down", a[13].v.i32, a[14].v.i32);
+			}
+		}
+	}
+}
+
 int nr_cl_graph_capture(int *out_passes)
 {
 	if (!cl.recording) { cl_set_err("OpenCL not recording"); return -1; }
 	fuse_c32_graph();
+	fuse_exact_transitions();
 	fuse_fast_transitions();
 	optimize_fast_int8_graph();
 	optimize_fast_xve_graph();
