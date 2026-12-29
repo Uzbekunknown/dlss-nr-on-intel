@@ -215,6 +215,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--cache-profile")) config.cache_profile = 1;
 		else if (!strcmp(argv[i], "--async") && i + 1 < argc) config.async_cadence = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--async-max-lag") && i + 1 < argc) config.async_max_lag = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--inproc")) config.inproc = 1;
+		else if (!strcmp(argv[i], "--root") && i + 1 < argc)
+			snprintf(config.inproc_root, sizeof config.inproc_root, "%s", argv[++i]);
 	}
 	if (every < 1) every = 1;
 	if (answers_every < 1) answers_every = every;
@@ -365,6 +368,7 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frequency, start, now;
 	QueryPerformanceFrequency(&frequency);
 	FILE *times = times_path ? fopen(times_path, "w") : NULL;
+	if (config.inproc) (void)inproc_ensure();
 	for (size_t i = 0; i < count; i++) {
 		QueryPerformanceCounter(&start);
 		snprintf(path, sizeof path, "%s\\%04u.bin", recording, frames[i].index);
@@ -491,6 +495,16 @@ int main(int argc, char **argv)
 		} while ((now.QuadPart - start.QuadPart) * 1000 / frequency.QuadPart < interval && (Sleep(1), 1));
 	}
 	if (times) fclose(times);
+	if (inproc.engine) {
+		cut_close();
+		for (int w = 0; w < 200 && cut.releasing; w++) Sleep(10);
+		if (cut.thread) {
+			TerminateThread(cut.thread, 0);
+			CloseHandle(cut.thread);
+			cut.thread = NULL;
+		}
+		inproc_shutdown();
+	}
 	printf("replayed %zu frames into %s\n", count, out);
 	return 0;
 }

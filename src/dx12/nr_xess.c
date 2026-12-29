@@ -55,6 +55,7 @@
 #include "../ipc/nr_transport.h"
 #include "../ipc/nr_gpu_d3d12.h"
 #include "../ipc/nr_gpu_rpc.h"
+#include "../ipc/nr_inproc.h"
 #include "nr_xess_split.h"
 /* nr_xess.hlsl, compiled by fxc once for each pass, each with the root signature */
 #include "nr_xess_clear.h"
@@ -269,14 +270,17 @@ static struct {
 	int async_max_lag;     /* 0 = unbounded; N >= 1 = bounded wait on V+1 after N frames in flight */
 	float async_match_from;
 	float async_match_to;
+	int inproc;            /* 1 = load work\nr_inproc.dll inside this process (no nr_daemon IPC) */
+	char inproc_root[MAX_PATH]; /* optional override for work/ or repo root */
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 2, 0.06f, 0.18f };
+	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 2, 0.06f, 0.18f, 0, "" };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
 static FILETIME settings_time;
 
 static void read_env_file(void);
+static const wchar_t *env_value(const wchar_t *name);
 static void read_daemon_scale(int first);
 
 /* key=value lines; re-read by the worker when the file changes, so strength and white
@@ -291,6 +295,7 @@ static void read_settings(int first)
 	settings_time = info.ftLastWriteTime;
 	FILE *file = _wfopen(path, L"r");
 	if (!file) return;
+	int inproc_seen = 0;
 	char line[512];
 	while (fgets(line, sizeof line, file)) {
 		char *equals = strchr(line, '=');
@@ -353,10 +358,18 @@ static void read_settings(int first)
 			config.async_match_from = (float)atof(value);
 		else if (!strcmp(line, "async_match_to"))
 			config.async_match_to = (float)atof(value);
+		else if (!strcmp(line, "inproc") && first) {
+			config.inproc = atoi(value) != 0;
+			inproc_seen = 1;
+		}
 	}
 	if (config.record > 0 && config.record_dir[0]) InterlockedExchange(&record_asked, config.record);
 	fclose(file);
 	if (first && config.env[0]) read_env_file();
+	if (first && !inproc_seen) {
+		const wchar_t *env_inproc = env_value(L"NR_INPROC");
+		if (env_inproc && !wcscmp(env_inproc, L"1")) config.inproc = 1;
+	}
 	if (first) read_daemon_scale(1);
 	if (!(config.white > 0)) config.white = 1;
 	if (!(config.strength >= 0)) config.strength = 0;
@@ -2699,9 +2712,202 @@ struct handover {
 
 #define HANDOVERS 16
 
+/* ---- Optional in-process C engine (work\nr_inproc.dll) ---- */
+
+static struct {
+	HMODULE module;
+	nr_inproc_engine *engine;
+	nr_inproc_create_fn create;
+	nr_inproc_exchange_fn exchange;
+	nr_inproc_destroy_fn destroy;
+	nr_inproc_device_fn device;
+	int tried;
+	int failed;
+	char device_name[256];
+} inproc;
+
+static void inproc_log_cb(const char *line, void *user)
+{
+	(void)user;
+	if (line && line[0]) say("inproc: %s\n", line);
+}
+
+static int inproc_env_allowed(const wchar_t *name)
+{
+	if (!_wcsnicmp(name, L"XMX_", 4)) return 1;
+	if (!_wcsnicmp(name, L"NR_FUSE_", 8)) return 1;
+	if (!_wcsnicmp(name, L"NR_SKIP_", 8)) return 1;
+	static const wchar_t *const allowed[] = {
+		L"NR_FRAME_MODE", L"NR_INPUT_FP16", L"NR_COMPACT_HEAD",
+		L"NR_SCRATCH_ARENA", L"NR_DX12_CUT_TEST", L"NR_PRESET",
+	};
+	for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
+		if (!_wcsicmp(name, allowed[i])) return 1;
+	return 0;
+}
+
+/* Applied BEFORE LoadLibraryExW(nr_inproc.dll) so nr_inproc.dll and libxmx.dll capture
+ * these values when their static /MT CRTs initialize _environ. */
+static void inproc_apply_env(void)
+{
+	for (int i = 0; i < env_count; i++) {
+		if (inproc_env_allowed(env_lines[i].name))
+			SetEnvironmentVariableW(env_lines[i].name, env_lines[i].value);
+	}
+	if (config.async_cadence > 0 && !env_value(L"XMX_QUEUE_PRIORITY")
+	    && !GetEnvironmentVariableW(L"XMX_QUEUE_PRIORITY", NULL, 0)) {
+		SetEnvironmentVariableW(L"XMX_QUEUE_PRIORITY", L"high");
+		say("async mode active: starting in-process engine with XMX_QUEUE_PRIORITY=high\n");
+	}
+}
+
+static int file_exists_w(const wchar_t *path)
+{
+	DWORD a = GetFileAttributesW(path);
+	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static int inproc_ensure(void)
+{
+	if (inproc.engine) return 1;
+	if (inproc.failed) return 0;
+	inproc.tried = 1;
+
+	wchar_t root[1024] = L"", work_dir[1024] = L"", dll_path[1100] = L"";
+	if (config.inproc_root[0]) {
+		if (!MultiByteToWideChar(CP_UTF8, 0, config.inproc_root, -1, root, 1024)) {
+			inproc.failed = 1;
+			return 0;
+		}
+	} else {
+		const wchar_t *env_root = env_value(L"NR_ROOT");
+		if (env_root && env_root[0]) wcsncpy_s(root, 1024, env_root, _TRUNCATE);
+	}
+	if (!root[0]) {
+		say("inproc=1, but no NR_ROOT is set; falling back to nr_daemon\n");
+		inproc.failed = 1;
+		return 0;
+	}
+	size_t rlen = wcslen(root);
+	while (rlen > 1 && (root[rlen - 1] == L'\\' || root[rlen - 1] == L'/')) root[--rlen] = L'\0';
+
+	_snwprintf_s(work_dir, 1024, _TRUNCATE, L"%ls\\work", root);
+	_snwprintf_s(dll_path, 1100, _TRUNCATE, L"%ls\\nr_inproc.dll", work_dir);
+	if (!file_exists_w(dll_path)) {
+		wcsncpy_s(work_dir, 1024, root, _TRUNCATE);
+		_snwprintf_s(dll_path, 1100, _TRUNCATE, L"%ls\\nr_inproc.dll", work_dir);
+		if (!file_exists_w(dll_path)) {
+			say("inproc=1, but nr_inproc.dll was not found under %ls; falling back to nr_daemon\n",
+			    root);
+			inproc.failed = 1;
+			return 0;
+		}
+	}
+
+	inproc_apply_env();
+	/* Prevent an active Vulkan layer from wrapping libxmx's own Vulkan instance. */
+	wchar_t prev_disable[64] = L"";
+	int had_disable = GetEnvironmentVariableW(L"DISABLE_NR_LAYER", prev_disable, 64) > 0;
+	int layer_on = GetEnvironmentVariableW(L"ENABLE_NR_LAYER", NULL, 0) > 0;
+	if (layer_on) SetEnvironmentVariableW(L"DISABLE_NR_LAYER", L"1");
+
+	HMODULE mod = LoadLibraryExW(dll_path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	if (!mod) {
+		DWORD le = GetLastError();
+		if (layer_on) SetEnvironmentVariableW(L"DISABLE_NR_LAYER", had_disable ? prev_disable : NULL);
+		say("cannot load nr_inproc.dll (error %lu); falling back to nr_daemon\n", le);
+		inproc.failed = 1;
+		return 0;
+	}
+	inproc.module = mod;
+	inproc.create = (nr_inproc_create_fn)(void *)GetProcAddress(mod, "nr_inproc_create");
+	inproc.exchange = (nr_inproc_exchange_fn)(void *)GetProcAddress(mod, "nr_inproc_exchange");
+	inproc.destroy = (nr_inproc_destroy_fn)(void *)GetProcAddress(mod, "nr_inproc_destroy");
+	inproc.device = (nr_inproc_device_fn)(void *)GetProcAddress(mod, "nr_inproc_device");
+	if (!inproc.create || !inproc.exchange || !inproc.destroy || !inproc.device) {
+		FreeLibrary(mod);
+		inproc.module = NULL;
+		if (layer_on) SetEnvironmentVariableW(L"DISABLE_NR_LAYER", had_disable ? prev_disable : NULL);
+		say("nr_inproc.dll is missing required exports; falling back to nr_daemon\n");
+		inproc.failed = 1;
+		return 0;
+	}
+
+	char work_u8[1024] = "", settings_u8[1024] = "", log_u8[1024] = "";
+	WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, sizeof work_u8, NULL, NULL);
+	const wchar_t *sp = env_value(L"NR_SETTINGS");
+	if (!sp || !sp[0]) sp = daemon_scale.path;
+	if (sp && sp[0]) WideCharToMultiByte(CP_UTF8, 0, sp, -1, settings_u8, sizeof settings_u8, NULL, NULL);
+	const wchar_t *lp = env_value(L"NR_LAYER_LOG");
+	wchar_t env_lp[1024] = L"";
+	if ((!lp || !lp[0]) && GetEnvironmentVariableW(L"NR_LAYER_LOG", env_lp, 1024) > 0)
+		lp = env_lp;
+	if (lp && lp[0]) WideCharToMultiByte(CP_UTF8, 0, lp, -1, log_u8, sizeof log_u8, NULL, NULL);
+
+	const wchar_t *pr = env_value(L"NR_PRESET");
+	char preset = (pr && (pr[0] == L'B' || pr[0] == L'b') && pr[1] == L'\0') ? 'B' : 'A';
+	if (!pr) {
+		wchar_t env_pr[8] = L"";
+		if (GetEnvironmentVariableW(L"NR_PRESET", env_pr, 8) == 1
+		    && (env_pr[0] == L'B' || env_pr[0] == L'b'))
+			preset = 'B';
+	}
+	const wchar_t *cut_test = env_value(L"NR_DX12_CUT_TEST");
+	int game_resets = !(cut_test && !wcscmp(cut_test, L"1"));
+
+	struct nr_inproc_config cfg = {
+		.abi_version = NR_INPROC_ABI_VERSION,
+		.work_dir = work_u8,
+		.settings_path = settings_u8[0] ? settings_u8 : NULL,
+		.log_path = log_u8[0] ? log_u8 : NULL,
+		.default_preset = preset,
+		.quiet = 0,
+		.game_resets = game_resets,
+		.log_cb = inproc_log_cb,
+		.log_user = NULL,
+	};
+	char err[512] = "";
+	nr_inproc_engine *eng = inproc.create(&cfg, err, sizeof err);
+	if (layer_on) SetEnvironmentVariableW(L"DISABLE_NR_LAYER", had_disable ? prev_disable : NULL);
+	if (!eng) {
+		FreeLibrary(mod);
+		inproc.module = NULL;
+		inproc.create = NULL;
+		inproc.exchange = NULL;
+		inproc.destroy = NULL;
+		inproc.device = NULL;
+		say("in-process engine failed (%s); falling back to nr_daemon\n", err[0] ? err : "unknown error");
+		inproc.failed = 1;
+		return 0;
+	}
+	inproc.engine = eng;
+	snprintf(inproc.device_name, sizeof inproc.device_name, "%s", inproc.device(eng));
+	return 1;
+}
+
+static void inproc_shutdown(void)
+{
+	if (inproc.engine && inproc.destroy) inproc.destroy(inproc.engine);
+	inproc.engine = NULL;
+	if (inproc.module) FreeLibrary(inproc.module);
+	inproc.module = NULL;
+	inproc.create = NULL;
+	inproc.exchange = NULL;
+	inproc.destroy = NULL;
+	inproc.device = NULL;
+}
+
 /* The daemon's side of a control exchange (nr_gpu_rpc.h); test_nr_xess puts its own in. */
 static int exchange_rpc(const struct nr_gpu_packet *packet, struct nr_gpu_reply *reply)
 {
+	if (config.inproc && !inproc.failed) {
+		if (packet->action == NR_GPU_RELEASE && !inproc.engine) {
+			memset(reply, 0, sizeof *reply);
+			return 0;
+		}
+		if (inproc_ensure())
+			return inproc.exchange(inproc.engine, packet, reply);
+	}
 	/* With a local launcher we may be the only process that can create the pipe.
 	 * Don't spend the RPC's entire 10 s deadline waiting for ourselves. A busy
 	 * server, an external daemon and all FRAME/RELEASE calls keep that deadline. */
@@ -2783,11 +2989,15 @@ static void say_hello(void)
 	int ok = exchange_gpu(&packet, &reply);
 	if (ok && reply.status == NR_GPU_SUCCESS) {
 		InterlockedExchange(&cut.hello, 2);
-		say("the daemon at %s takes this game's %ux%u frames on the GPU (process %u)\n", config.pipe,
-		    width, height, reply.detail);
+		if (inproc.engine)
+			say("in-process NR engine takes this game's %ux%u frames on the GPU (%s)\n",
+			    width, height, inproc.device_name);
+		else
+			say("the daemon at %s takes this game's %ux%u frames on the GPU (process %u)\n", config.pipe,
+			    width, height, reply.detail);
 		return;
 	}
-	if (!ok) start_daemon();
+	if (!ok && !inproc.engine) start_daemon();
 	/* While a newly spawned daemon is still warming up its model (~0.5-2 s for nr_daemon.exe),
 	 * poll HELLO every 500 ms so toggling NR on shows the effect right away instead of sitting
 	 * idle for a full 5 s backoff. After 15 s or on an explicit decline, fall back to 5 s. */

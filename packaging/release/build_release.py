@@ -193,7 +193,7 @@ def assemble(root: Path, target: Path, platform: str) -> Path:
 
     windows = platform == "windows"
     layers = ("nr_layer.dll",) if windows else LINUX_LAYERS
-    libraries = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll") if windows else (
+    libraries = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll", "nr_inproc.dll") if windows else (
         "libxmx.so", "libnr_image.so")
     shaders = required_shaders(root, platform)
     package = root / "work/mlx-dlss/python/mlxdlss"

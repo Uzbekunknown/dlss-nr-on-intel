@@ -629,8 +629,15 @@ static int status_line(char *text, size_t size)
 		snprintf(text, size, "%s alone for now: %s.", p->upscaler, said[0] ? said : "NR is starting");
 		return WAITING;
 	}
-	char mode[32] = "";
-	if (config.async_cadence > 0) {
+	char mode[64] = "";
+	if (inproc.engine && config.async_cadence > 0) {
+		if (config.async_max_lag > 0)
+			snprintf(mode, sizeof mode, " (in-process, async, lag %d)", config.async_max_lag);
+		else
+			snprintf(mode, sizeof mode, " (in-process, async, unbounded)");
+	} else if (inproc.engine) {
+		snprintf(mode, sizeof mode, " (in-process)");
+	} else if (config.async_cadence > 0) {
 		if (config.async_max_lag > 0)
 			snprintf(mode, sizeof mode, " (async, lag %d)", config.async_max_lag);
 		else

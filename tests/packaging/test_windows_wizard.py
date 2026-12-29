@@ -635,6 +635,7 @@ class WizardFixture(unittest.TestCase):
         self.assertTrue(core.install(profile)["ok"])
         placed, copy = xess / core.XESS_SETTINGS, core.installed_path(profile) / core.XESS_SETTINGS
         lines = placed.read_text(encoding="utf-8").splitlines()
+        self.assertIn("inproc=1", lines)
         self.assertIn("async=0", lines)
         self.assertIn("async_max_lag=2", lines)
         # Enabling DX12 async writes async=1, chosen lag, and forces cache=0/cache_fade=0.

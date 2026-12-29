@@ -30,7 +30,7 @@ import time
 
 SCHEMA_VERSION = 1
 OWNER_NAME = ".windows-wizard-owner.json"
-LIBRARIES = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll")
+LIBRARIES = ("libxmx.dll", "libnr_image.dll", "libnr_alloc.dll", "nr_inproc.dll")
 SHADERS = frozenset((
     "attention.spv", "attention_rows.spv", "ffn_fused.spv", "gemm_batched.spv",
     "gemm_coopmat.spv", "gemm_resident.spv", "gemm_staged.spv", "gemm_staged32.spv",
@@ -208,6 +208,8 @@ class Profile:
     # For DirectX 12, decoupled non-blocking shrink-async (`async=0|1`, `async_max_lag=N`).
     nr_dx12_async: bool = False
     nr_dx12_async_lag: int = 2
+    # For DirectX 12, run work/nr_inproc.dll inside the game process instead of spawning nr_daemon.exe.
+    nr_dx12_inproc: bool = True
 
     def __post_init__(self):
         self.root = Path(self.root).expanduser().resolve()
@@ -229,7 +231,8 @@ class Profile:
                 "menu_graphs": self.menu_graphs, "menu_counter": self.menu_counter,
                 "nr_cache": self.nr_cache, "nr_cache_fade": self.nr_cache_fade,
                 "nr_dx12_async": self.nr_dx12_async,
-                "nr_dx12_async_lag": self.nr_dx12_async_lag}
+                "nr_dx12_async_lag": self.nr_dx12_async_lag,
+                "nr_dx12_inproc": self.nr_dx12_inproc}
 
     @classmethod
     def from_dict(cls, values):
@@ -299,6 +302,9 @@ class Profile:
         dx12_async_lag = values.get("nr_dx12_async_lag", 2)
         if isinstance(dx12_async_lag, bool) or not isinstance(dx12_async_lag, int) or not 0 <= dx12_async_lag <= 32:
             raise ValueError("nr_dx12_async_lag must be a whole number from 0 to 32")
+        dx12_inproc = values.get("nr_dx12_inproc", True)
+        if not isinstance(dx12_inproc, bool):
+            raise ValueError("nr_dx12_inproc must be a boolean")
         return cls(root=Path(values.get("root") or Path(__file__).resolve().parents[2]),
                    python=Path(values.get("python") or sys.executable),
                    game_exe=Path(values.get("game_exe") or "."),
@@ -311,7 +317,7 @@ class Profile:
                    compute_backend=compute_backend,
                    menu_graphs=graphs, menu_counter=counter, nr_cache=cached,
                    nr_cache_fade=faded, nr_dx12_async=dx12_async,
-                   nr_dx12_async_lag=dx12_async_lag)
+                   nr_dx12_async_lag=dx12_async_lag, nr_dx12_inproc=dx12_inproc)
 
 
 def profile_path(root):
@@ -2395,7 +2401,8 @@ def _write_xess_settings(profile, stage, destination):
     lines = ["# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin beside it "
              "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c); Install NR writes it.",
              "mode=after", "pipe=" + layer_environment(profile)["NR_LAYER_SOCKET"],
-             "env=" + str(destination / ENV_FILE)] + _cache_lines(profile) + _async_lines(profile)
+             "env=" + str(destination / ENV_FILE),
+             f"inproc={1 if profile.nr_dx12_inproc else 0}"] + _cache_lines(profile) + _async_lines(profile)
     (stage / XESS_SETTINGS).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 

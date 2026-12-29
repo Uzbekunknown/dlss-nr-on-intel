@@ -27,6 +27,17 @@ if(NOT MSVC)
 endif()
 
 if(WIN32)
+  add_library(nr_inproc SHARED nr_inproc.c)
+  target_compile_definitions(nr_inproc PRIVATE NR_INPROC_EXPORTS)
+  target_include_directories(nr_inproc PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${PROJECT_SOURCE_DIR}/src/ipc"
+    "${PROJECT_SOURCE_DIR}/src/engine")
+  target_link_libraries(nr_inproc PRIVATE nr_daemon_core nr_runtime_c xmx Threads::Threads)
+  add_dependencies(nr_inproc xmx shaders)
+  nr_output(nr_inproc)
+  set_target_properties(nr_inproc PROPERTIES C_STANDARD 11)
+
   add_library(nr_alloc SHARED nr_alloc.c)
   if(NOT MSVC)
     target_compile_options(nr_alloc PRIVATE -O2)

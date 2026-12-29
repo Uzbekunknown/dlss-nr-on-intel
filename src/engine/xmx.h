@@ -134,6 +134,7 @@ int xmx_e4m3_weights(void);
 int xmx_weights_by_column(void);
 int xmx_prefer_tiled(void);
 int xmx_opencl_mode(void);
+int xmx_opencl_image(void);
 int xmx_shape_unoffered(void);
 int xmx_prefer_tiled_set(unsigned on);
 int xmx_fused_by_column(void);

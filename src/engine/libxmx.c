@@ -992,6 +992,7 @@ int xmx_prefer_tiled(void) { return g.prefer_tiled; }
 
 /* Active compute backend: 0 = Vulkan, 1 = OpenCL Xe2 exact/e4m3, 2 = OpenCL Xe2 fast/no-e4m3. */
 int xmx_opencl_mode(void) { return g.cl_active ? (nr_cl_fast() ? 2 : 1) : 0; }
+int xmx_opencl_image(void) { return (g.cl_active && nr_cl_img_active()) ? 1 : 0; }
 
 /* Whether the device runs the network's float16 8x16x16 without offering it: every Arc A-series
  * card (Xe-HPG), which offers 8x8x16 only (xmx_init). */
@@ -3987,7 +3988,13 @@ static VkSemaphore fence_of(int id)
 static HANDLE duplicate_gpu_handle(unsigned pid, unsigned long long value)
 {
 	if(!pid || !value) return NULL;
-	HANDLE process=OpenProcess(PROCESS_DUP_HANDLE,FALSE,pid),copy=NULL;
+	HANDLE copy=NULL;
+	if(pid==(unsigned)GetCurrentProcessId()) {
+		BOOL ok=DuplicateHandle(GetCurrentProcess(),(HANDLE)(uintptr_t)value,GetCurrentProcess(),&copy,
+					0,FALSE,DUPLICATE_SAME_ACCESS);
+		return ok?copy:NULL;
+	}
+	HANDLE process=OpenProcess(PROCESS_DUP_HANDLE,FALSE,pid);
 	if(!process) return NULL;
 	BOOL ok=DuplicateHandle(process,(HANDLE)(uintptr_t)value,GetCurrentProcess(),&copy,
 				0,FALSE,DUPLICATE_SAME_ACCESS);

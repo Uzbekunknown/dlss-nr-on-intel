@@ -3832,6 +3832,65 @@ int main(int argc, char **argv)
 	ID3D12Device_CreateFence(gpu.device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&gpu.fence);
 	gpu.event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
+	if (argc >= 3 && !strcmp(argv[1], "--inproc")) {
+		config.inproc = 1;
+		snprintf(config.inproc_root, sizeof config.inproc_root, "%s", argv[2]);
+		nr.device = gpu.device;
+		struct nr_gpu_d3d12 s;
+		HRESULT hr = nr_gpu_d3d12_open(&s, gpu.device, 384, 256, 37, new_session(), 1);
+		if (FAILED(hr)) {
+			printf("FAIL inproc: nr_gpu_d3d12_open 0x%08lx\n", (unsigned long)hr);
+			return 1;
+		}
+		struct nr_gpu_packet pkt;
+		struct nr_gpu_reply rep;
+		nr_gpu_d3d12_packet(&s, NR_GPU_HELLO, 0, &pkt);
+		if (!exchange_rpc(&pkt, &rep) || rep.status != NR_GPU_SUCCESS || !inproc.engine) {
+			printf("FAIL inproc: HELLO failed (status=%u eng=%p)\n", rep.status, (void *)inproc.engine);
+			nr_gpu_d3d12_close(&s);
+			inproc_shutdown();
+			return 1;
+		}
+		uint64_t v = nr_gpu_d3d12_next(&s);
+		ID3D12CommandQueue_Signal(gpu.queue, s.fence, v);
+		nr_gpu_d3d12_packet(&s, NR_GPU_FRAME, v, &pkt);
+		nr_gpu_d3d12_tell_reset(&pkt, 1);
+		if (!exchange_rpc(&pkt, &rep) || rep.status != NR_GPU_SUCCESS) {
+			printf("FAIL inproc: FRAME failed (status=%u)\n", rep.status);
+			nr_gpu_d3d12_close(&s);
+			inproc_shutdown();
+			return 1;
+		}
+		ID3D12Resource *rb = make_buffer(D3D12_HEAP_TYPE_READBACK, sizeof(struct nr_gpu_stamp),
+						 D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+		ID3D12GraphicsCommandList_CopyBufferRegion(gpu.list, rb, 0, s.output, s.bytes, sizeof(struct nr_gpu_stamp));
+		if (submit()) {
+			ID3D12Resource_Release(rb);
+			nr_gpu_d3d12_close(&s);
+			inproc_shutdown();
+			return 1;
+		}
+		struct nr_gpu_stamp stamp;
+		memset(&stamp, 0, sizeof stamp);
+		void *mapped = NULL;
+		if (SUCCEEDED(ID3D12Resource_Map(rb, 0, NULL, &mapped)) && mapped) {
+			memcpy(&stamp, mapped, sizeof stamp);
+			ID3D12Resource_Unmap(rb, 0, NULL);
+		}
+		ID3D12Resource_Release(rb);
+		int stamped = nr_gpu_d3d12_answered(&stamp, v);
+		nr_gpu_d3d12_packet(&s, NR_GPU_RELEASE, 0, &pkt);
+		int rel_ok = exchange_rpc(&pkt, &rep) && rep.status == NR_GPU_SUCCESS;
+		nr_gpu_d3d12_close(&s);
+		inproc_shutdown();
+		if (!stamped || !rel_ok) {
+			printf("FAIL inproc: stamped=%d rel_ok=%d\n", stamped, rel_ok);
+			return 1;
+		}
+		printf("ok   in-process D3D12 HELLO/FRAME/RELEASE round-trip (%s)\n", inproc.device_name);
+		printf("all passed\n");
+		return 0;
+	}
 	/* The edit cache asked before the cut has made anything, as with `cache=2` from the start
 	 * (Install NR writes it): the first execute read the GPU's marker before there was one, and
 	 * the replay crashed on it (11-15). */
