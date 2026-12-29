@@ -548,8 +548,9 @@ struct QueueFence {
     ID3D12CommandQueue* queue{};
     ID3D12Fence* fence{};
     uint64_t value{};
+    std::mutex signal_mutex;
 };
-std::vector<QueueFence> g_queue_fences;
+std::vector<std::unique_ptr<QueueFence>> g_queue_fences;
 
 // The direct queues seen executing command lists, for the panel (nr_xess_panel.cpp): its work has to
 // go on the queue a swap chain presents on, and DXGI will not say which that is. Appended to under
@@ -617,29 +618,35 @@ void clear_pair(void* from) {
 }
 
 // The continuations of a cut that will never run: closed and back to the pool, their jobs told.
-void abandon(Cut& cut) {
+// Called outside g_mutex so discard callbacks and Close never run under our lock.
+void abandon_detached(Cut& cut) {
     for (auto& s : cut.segments) {
         if (s.job.discard) s.job.discard();
-        if (s.cont) {
+        if (s.cont)
             reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(List*)>(own_fn(s.cont->list, kClose))(s.cont->list);
-            s.cont->state = Cont::Free;
-        }
+    }
+    if (!cut.segments.empty()) {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        for (auto& s : cut.segments)
+            if (s.cont) s.cont->state = Cont::Free;
     }
     cut.segments.clear();
 }
 
 void forget_list(void* self) {
+    Cut detached;
     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
         std::lock_guard<std::recursive_mutex> guard(g_mutex);
         auto it = g_cuts.find(self);
         if (it != g_cuts.end()) {
-            abandon(it->second);
+            detached = std::move(it->second);
             g_cuts.erase(it);
             clear_pair(self);
             --g_pending;
         }
         unhold(self);
     }
+    if (!detached.segments.empty()) abandon_detached(detached);
     std::lock_guard<std::mutex> guard(g_state_mutex);
     auto it = g_states.find(self);
     if (it != g_states.end()) it->second->valid = false;
@@ -661,6 +668,7 @@ ULONG STDMETHODCALLTYPE hk_Release(List* self) {
 }
 
 HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator, ID3D12PipelineState* pso) {
+    Cut detached;
     if (g_pending.load(std::memory_order_acquire) || g_held_count.load(std::memory_order_acquire)) {
         std::lock_guard<std::recursive_mutex> guard(g_mutex);
         unhold(self);
@@ -669,7 +677,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator
             // Reset with the cut still pending: the list was executed on a queue whose class was not
             // hooked (its continuations never ran), or thrown away. Either way the frame lost the
             // second half once; do not cut again.
-            abandon(it->second);
+            detached = std::move(it->second);
             g_cuts.erase(it);
             clear_pair(self);
             --g_pending;
@@ -680,6 +688,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(List* self, ID3D12CommandAllocator* allocator
             }
         }
     }
+    if (!detached.segments.empty()) abandon_detached(detached);
     const HRESULT hr = orig_fn<HRESULT(STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*)>(
         self, kReset)(self, allocator, pso);
     if (SUCCEEDED(hr)) state_of(self)->reset(pso);
@@ -901,7 +910,6 @@ void STDMETHODCALLTYPE hk_ExecuteBundle(List* self, ID3D12GraphicsCommandList* b
         s->unknown = true;
         // A bundle class of its own: hooked from now on, so the next recording of it is followed.
         if (bundle) {
-            std::lock_guard<std::recursive_mutex> guard(g_mutex);
             std::string why;
             patch_list_class(bundle, &why);
         }
@@ -1092,7 +1100,11 @@ PFN_Execute execute_of(ID3D12CommandQueue* q) {
 }
 
 QueueFence* completion_fence(ID3D12CommandQueue* q) {
-    for (auto& f : g_queue_fences) if (f.queue == q) return &f;
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        for (auto& f : g_queue_fences) if (f->queue == q) return f.get();
+    }
+    // Create the fence outside g_mutex so D3D12 device calls never run under our lock.
     ID3D12Device* device = nullptr;
     ID3D12Fence* fence = nullptr;
     if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&device))) && device) {
@@ -1101,8 +1113,22 @@ QueueFence* completion_fence(ID3D12CommandQueue* q) {
     }
     if (!fence) return nullptr;
     q->AddRef();   // held, so a later queue at the same address is never taken for this one
-    g_queue_fences.push_back({q, fence, 0});
-    return &g_queue_fences.back();
+    QueueFence* existing = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        for (auto& f : g_queue_fences) if (f->queue == q) { existing = f.get(); break; }
+        if (!existing) {
+            auto entry = std::make_unique<QueueFence>();
+            entry->queue = q;
+            entry->fence = fence;
+            entry->value = 0;
+            g_queue_fences.push_back(std::move(entry));
+            return g_queue_fences.back().get();
+        }
+    }
+    q->Release();
+    fence->Release();
+    return existing;
 }
 
 void STDMETHODCALLTYPE hk_Execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {
@@ -1154,14 +1180,24 @@ void STDMETHODCALLTYPE hk_Execute(ID3D12CommandQueue* q, UINT n, ID3D12CommandLi
         for (Cont* c : w.again) { batch.push_back(c->list); ran.push_back(c); }
     }
     if (!batch.empty()) execute(q, UINT(batch.size()), batch.data());
+    // Signal outside g_mutex so queue/driver calls never run under our global lock.
+    ID3D12Fence* fence = nullptr;
+    uint64_t signal_value = 0;
+    bool signalled = false;
+    if (QueueFence* f = completion_fence(q)) {
+        std::lock_guard<std::mutex> sig_guard(f->signal_mutex);
+        if (SUCCEEDED(q->Signal(f->fence, f->value + 1))) {
+            ++f->value;
+            fence = f->fence;
+            signal_value = f->value;
+            signalled = true;
+        }
+    }
     std::lock_guard<std::recursive_mutex> guard(g_mutex);
-    QueueFence* f = completion_fence(q);
-    const bool signalled = f && SUCCEEDED(q->Signal(f->fence, f->value + 1));
-    if (signalled) ++f->value;
     for (Cont* c : ran) {
         // Without a completion mark a continuation is never handed out again.
-        c->fence = signalled ? f->fence : nullptr;
-        c->value = signalled ? f->value : ~0ull;
+        c->fence = signalled ? fence : nullptr;
+        c->value = signalled ? signal_value : ~0ull;
         if (c->state != Cont::Held) c->state = Cont::InFlight;
     }
     // The continuations of a list executed with its cut stay with it until it is reset or released.
@@ -1220,6 +1256,11 @@ bool add_vtable(void** vt, ListClass* cls, bool hooked, std::string* why) {
 
 bool patch_list_class(List* list, std::string* why) {
     void** vt = *reinterpret_cast<void***>(list);
+    // Probe COM interfaces outside g_mutex so QueryInterface/Release never run under our lock.
+    unsigned probed_slots = 0;
+    if (!class_by_vtable(vt)) probed_slots = slot_count(list);
+
+    std::lock_guard<std::recursive_mutex> guard(g_mutex);
     if (ListClass* known = class_by_vtable(vt)) {
         // Hooked already - unless the vtable holds its class's originals again: a per-object copy that
         // was freed and its memory used for a new copy.
@@ -1236,7 +1277,7 @@ bool patch_list_class(List* list, std::string* why) {
             return add_vtable(vt, g_classes[i], true, why);
     }
     // The same methods as a class we have.
-    const unsigned slots = slot_count(list);
+    const unsigned slots = probed_slots ? probed_slots : slot_count(list);
     for (int i = 0; i < n; ++i) {
         const ListClass* c = g_classes[i];
         bool same = c->slots == slots;
@@ -1364,6 +1405,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateCommandList(ID3D12Device* d, UINT mask, D3D12
 }
 
 bool patch_device_class(ID3D12Device* device, std::string* why) {
+    std::lock_guard<std::recursive_mutex> guard(g_mutex);
     void** vt = *reinterpret_cast<void***>(device);
     const int n = g_device_count.load();
     for (int i = 0; i < n; ++i) if (g_device_classes[i].vtable == vt) return true;
@@ -1388,17 +1430,20 @@ bool patch_queue_classes(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std
         return false;
     }
     void** vt = *reinterpret_cast<void***>(q);
-    bool known = false;
-    const int n = g_queue_count.load();
-    for (int i = 0; i < n; ++i) known = known || g_queue_classes[i].vtable == vt;
     bool ok = true;
-    if (!known && n >= 8) { ok = false; *why = "too many command queue classes"; }
-    else if (!known) {
-        g_queue_classes[n] = {vt, vt[kQueueExecute]};
-        g_queue_count.store(n + 1, std::memory_order_release);
-        ok = write_vtable(vt, kQueueExecute, reinterpret_cast<void*>(&hk_Execute));
-        if (!ok) *why = "the command queue vtable could not be written";
-        else note("command queue class %p hooked", static_cast<void*>(vt));
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        bool known = false;
+        const int n = g_queue_count.load();
+        for (int i = 0; i < n; ++i) known = known || g_queue_classes[i].vtable == vt;
+        if (!known && n >= 8) { ok = false; *why = "too many command queue classes"; }
+        else if (!known) {
+            g_queue_classes[n] = {vt, vt[kQueueExecute]};
+            g_queue_count.store(n + 1, std::memory_order_release);
+            ok = write_vtable(vt, kQueueExecute, reinterpret_cast<void*>(&hk_Execute));
+            if (!ok) *why = "the command queue vtable could not be written";
+            else note("command queue class %p hooked", static_cast<void*>(vt));
+        }
     }
     q->Release();
     return ok;
@@ -1409,7 +1454,6 @@ bool patch_queue_classes(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, std
 // Hook the device's direct queue class, cut or no cut: the panel needs the queues before NR runs, and
 // while it is turned off. Idempotent, like the patching it shares with `prepare`.
 bool watch(ID3D12Device* device, std::string* why) {
-    std::lock_guard<std::recursive_mutex> guard(g_mutex);
     return patch_queue_classes(device, D3D12_COMMAND_LIST_TYPE_DIRECT, why);
 }
 bool seen_queue(const void* q) { return q && in_table(g_direct_queues, g_direct_count, q); }
@@ -1420,13 +1464,23 @@ struct Snapshot {
 };
 
 bool prepare(List* list, std::string* why) {
-    std::lock_guard<std::recursive_mutex> guard(g_mutex);
-    if (g_disabled) { *why = g_disabled_why; return false; }
-    if (!patch_list_class(list, why)) { g_disabled = true; g_disabled_why = *why; return false; }
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        if (g_disabled) { *why = g_disabled_why; return false; }
+    }
+    if (!patch_list_class(list, why)) {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        g_disabled = true;
+        g_disabled_why = *why;
+        return false;
+    }
     void** vt = *reinterpret_cast<void***>(list);
     static std::vector<void**> queues_done;
     bool done = false;
-    for (void** v : queues_done) done = done || v == vt;
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        for (void** v : queues_done) done = done || v == vt;
+    }
     if (!done) {
         ID3D12Device* device = nullptr;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device) {
@@ -1437,8 +1491,11 @@ bool prepare(List* list, std::string* why) {
                         patch_queue_classes(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, why) &&
                         patch_device_class(device, why);
         device->Release();
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
         if (!ok) { g_disabled = true; g_disabled_why = *why; return false; }
-        queues_done.push_back(vt);
+        bool listed = false;
+        for (void** v : queues_done) listed = listed || v == vt;
+        if (!listed) queues_done.push_back(vt);
     }
     const ListState* st = state_of(list);
     if (!st->valid) {
@@ -1450,6 +1507,8 @@ bool prepare(List* list, std::string* why) {
     if (st->in_render_pass || st->pass_suspended) { *why = "the command list is inside a render pass"; return false; }
     if (st->predicate_set && st->predicate) { *why = "the command list has a predicate set"; return false; }
     if (st->unknown) { *why = "the command list ran a bundle whose state is not known"; return false; }
+    std::lock_guard<std::recursive_mutex> guard(g_mutex);
+    if (g_disabled) { *why = g_disabled_why; return false; }
     if (!pair_free()) {
         *why = "too many command lists are cut at once";
         return false;
@@ -1467,7 +1526,6 @@ std::shared_ptr<Snapshot> snapshot(List* list) {
 
 void restore(List* list, const std::shared_ptr<Snapshot>& state) {
     if (!state) return;
-    std::lock_guard<std::recursive_mutex> guard(g_mutex);
     ListClass* cls = class_of(list);
     if (!cls || class_by_vtable(*reinterpret_cast<void***>(list)) != cls) return;
     apply(state->state, static_cast<List*>(target_of(list)));
@@ -1475,46 +1533,75 @@ void restore(List* list, const std::shared_ptr<Snapshot>& state) {
 }
 
 bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::string* why) {
-    std::lock_guard<std::recursive_mutex> guard(g_mutex);
-    if (g_disabled) { *why = g_disabled_why; return false; }
     if (!state) { *why = "no state to continue from"; return false; }
     if (state->state.unknown) { *why = "the command list ran a bundle whose state is not known"; return false; }
-    // The redirect needs a slot (this list's own, or a free one) before anything is closed: a closed
-    // list without a redirect would swallow the rest of the frame.
-    bool slot = pair_free();
-    for (auto& p : g_rt.pairs) slot = slot || p.from == list;
-    if (!slot) { *why = "too many command lists are cut at once"; return false; }
-    ListClass* cls = class_of(list);
-    if (!cls || class_by_vtable(*reinterpret_cast<void***>(list)) != cls) {
-        *why = "the command list's class is not hooked";
-        return false;
-    }
     ID3D12Device* device = nullptr;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))) || !device) { *why = "the command list has no device"; return false; }
     const D3D12_COMMAND_LIST_TYPE type = list->GetType();
 
-    // A continuation: a finished one of the same device and type, or a new one.
+    // Reserve a continuation and check the redirect table under g_mutex; run all D3D12 calls
+    // (Reset, CreateCommandAllocator/List, Close, apply, Release) outside the lock.
+    ListClass* cls = nullptr;
     Cont* cont = nullptr;
-    for (auto& c : g_conts) {
-        if (c->device != device || c->type != type) continue;
-        if (c->state == Cont::InFlight && c->fence) {
-            const uint64_t completed = c->fence->GetCompletedValue();
-            if (completed == UINT64_MAX) {
-                // The device was removed: nothing more is cut.
-                device->Release();
-                g_disabled = true;
-                g_disabled_why = *why = "the game's D3D12 device was removed";
-                return false;
+    List* current = nullptr;
+    bool ready = false;
+    {
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
+        if (g_disabled) {
+            *why = g_disabled_why;
+        } else {
+            // The redirect needs a slot (this list's own, or a free one) before anything is closed: a closed
+            // list without a redirect would swallow the rest of the frame.
+            bool slot = pair_free();
+            for (auto& p : g_rt.pairs) slot = slot || p.from == list;
+            if (!slot) {
+                *why = "too many command lists are cut at once";
+            } else {
+                cls = class_of(list);
+                if (!cls || class_by_vtable(*reinterpret_cast<void***>(list)) != cls) {
+                    *why = "the command list's class is not hooked";
+                } else {
+                    // A continuation: a finished one of the same device and type, or a new one.
+                    bool removed = false;
+                    for (auto& c : g_conts) {
+                        if (c->device != device || c->type != type) continue;
+                        if (c->state == Cont::InFlight && c->fence) {
+                            const uint64_t completed = c->fence->GetCompletedValue();
+                            if (completed == UINT64_MAX) {
+                                // The device was removed: nothing more is cut.
+                                g_disabled = true;
+                                g_disabled_why = *why = "the game's D3D12 device was removed";
+                                removed = true;
+                                break;
+                            }
+                            if (completed >= c->value) c->state = Cont::Free;
+                        }
+                        if (c->state == Cont::Free) {
+                            c->state = Cont::Recording;
+                            cont = c.get();
+                            break;
+                        }
+                    }
+                    if (!removed) {
+                        current = static_cast<List*>(target_of(list));
+                        ready = true;
+                    }
+                }
             }
-            if (completed >= c->value) c->state = Cont::Free;
         }
-        if (c->state == Cont::Free) { cont = c.get(); break; }
     }
+    if (!ready) {
+        device->Release();
+        return false;
+    }
+
     if (cont) {
         if (FAILED(cont->allocator->Reset()) ||
             FAILED(reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(List*, ID3D12CommandAllocator*, ID3D12PipelineState*)>(
                        own_fn(cont->list, kReset))(cont->list, cont->allocator, nullptr))) {
             device->Release();
+            std::lock_guard<std::recursive_mutex> guard(g_mutex);
+            cont->state = Cont::Free;
             *why = "could not reset a continuation command list";
             return false;
         }
@@ -1522,6 +1609,7 @@ bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::strin
         auto c = std::make_unique<Cont>();
         c->device = device;
         c->type = type;
+        c->state = Cont::Recording;
         if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&c->allocator))) ||
             FAILED(device->CreateCommandList(0, type, c->allocator, nullptr, IID_PPV_ARGS(&c->list)))) {
             if (c->allocator) c->allocator->Release();
@@ -1530,6 +1618,7 @@ bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::strin
             return false;
         }
         device->AddRef();   // held by the continuation for its life
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
         g_conts.push_back(std::move(c));
         cont = g_conts.back().get();
     }
@@ -1539,9 +1628,8 @@ bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::strin
     // vtable (kForeign), never through the methods of the list's class.
     void** cont_vt = *reinterpret_cast<void***>(cont->list);
     const bool foreign = class_by_vtable(cont_vt) != cls;
-    static bool said_foreign = false;
-    if (foreign && !said_foreign) {
-        said_foreign = true;
+    static std::atomic<bool> said_foreign{false};
+    if (foreign && !said_foreign.exchange(true)) {
         const unsigned cs = slot_count(cont->list), n = cs < cls->slots ? cs : cls->slots;
         unsigned differ = 0;
         for (unsigned i = 0; i < n; ++i) differ += cont_vt[i] != cls->orig[i];
@@ -1553,22 +1641,22 @@ bool cut(List* list, Job job, const std::shared_ptr<Snapshot>& state, std::strin
 
     // Close the half recorded so far: the list itself on the first cut, the previous continuation on
     // a later one in the same list (one per pass).
-    List* current = static_cast<List*>(target_of(list));
     const HRESULT hr = reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(List*)>(
         current == list ? cls->orig[kClose] : own_fn(current, kClose))(current);
     if (FAILED(hr)) {
         reinterpret_cast<HRESULT(STDMETHODCALLTYPE*)(List*)>(own_fn(cont->list, kClose))(cont->list);
+        std::lock_guard<std::recursive_mutex> guard(g_mutex);
         cont->state = Cont::Free;
         char text[96];
         std::snprintf(text, sizeof text, "the command list would not close (0x%08lX)", (unsigned long)hr);
         *why = text;
         return false;
     }
-    cont->state = Cont::Recording;
     apply(state->state, cont->list);
     // What the list holds from here on is what the continuation was given, not what was bound while
     // the evaluate recorded its copies: the next cut in this list starts from that.
     *state_of(list) = state->state;
+    std::lock_guard<std::recursive_mutex> guard(g_mutex);
     auto& c = g_cuts[list];
     if (c.segments.empty()) ++g_pending;
     c.segments.push_back(Segment{std::move(job), cont});
