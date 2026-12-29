@@ -47,7 +47,8 @@ enum {
 	NR_IMG_COMP_DETAIL_COLUMNS = 2048u,
 	NR_IMG_COMP_DETAIL_CHANGE  = 4096u,
 	NR_IMG_COMP_TEN            = 8192u,
-	NR_IMG_COMP_MASK           = 16384u
+	NR_IMG_COMP_MASK           = 16384u,
+	NR_IMG_COMP_SAVE_PREV_RAW  = 32768u
 };
 
 /* image_history.comp modes */

@@ -13,6 +13,7 @@
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x = 256) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer FloatBuf { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Vec4Buf { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) buffer UintBuf { uint v[]; };
 layout(push_constant, scalar) uniform Push {
     uint64_t a, b, c, d, e, f, g, h;
@@ -55,16 +56,23 @@ layout(push_constant, scalar) uniform Push {
 float unit(float v) { return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v; }
 uint channel_byte(uint raw, uint c, bool bgra) { return (raw >> ((bgra ? 2u - c : c) * 8u)) & 255u; }
 #include "image_mask.glsl"
-/* A pixel's colour, exactly as the CPU path decodes it: a byte through h's table, ten bits
+float decoded_byte(uint value) {
+    if (value == 0u) return 0.0;
+    uint highest = uint(findMSB(value));
+    uint repeated = value * 0x01010101u;
+    uint mantissa = (repeated >> (highest + 1u)) + ((repeated >> highest) & 1u);
+    return uintBitsToFloat(((highest + 119u) << 23u) + (mantissa - 0x800000u));
+}
+/* A pixel's colour, exactly as the CPU path decodes it: a byte via bit-math, ten bits
  * through decoded_ten. */
-vec3 colour_of(uint word, uint flags, FloatBuf settings) {
+vec3 colour_of(uint word, uint flags) {
     if ((flags & 8192u) != 0u)
         return vec3(decoded_ten(word & 1023u), decoded_ten((word >> 10u) & 1023u),
                     decoded_ten((word >> 20u) & 1023u));
     bool bgra = (flags & 1u) != 0u;
-    return vec3(settings.v[16u + ((word >> (bgra ? 16u : 0u)) & 255u)],
-                settings.v[16u + ((word >> 8u) & 255u)],
-                settings.v[16u + ((word >> (bgra ? 0u : 16u)) & 255u)]);
+    return vec3(decoded_byte((word >> (bgra ? 16u : 0u)) & 255u),
+                decoded_byte((word >> 8u) & 255u),
+                decoded_byte((word >> (bgra ? 0u : 16u)) & 255u));
 }
 /* One channel of a ten-bit answer: nr_daemon.encode's (x * 1023 + 0.5).astype(uint32), at most
  * 1023, each step rounded on its own. */
@@ -118,7 +126,7 @@ void detail(uint index, uint flags) {
     float colour_strength = uintBitsToFloat(pc.p[11]), detail_strength = uintBitsToFloat(pc.p[12]);
     bool ten = (flags & 8192u) != 0u;
     uint packed = here & (ten ? 0xc0000000u : 0xff000000u);
-    vec3 sources = colour_of(here, flags, settings);
+    vec3 sources = colour_of(here, flags);
     for (uint c = 0u; c < 3u; ++c) {
         float source = sources[c];
         precise float moved = change.v[3u * index + c];
@@ -225,7 +233,8 @@ void main() {
      * that fits in one dimension is unchanged, because the y row is then always zero. */
     uint index = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x
                + gl_LocalInvocationID.x;
-    if ((pc.p[10] & (1024u | 2048u)) != 0u) { detail(index, pc.p[10]); return; }
+    uint flags = pc.p[10];
+    if ((flags & (1024u | 2048u)) != 0u) { detail(index, flags); return; }
     uint frame_width = pc.p[0], frame_height = pc.p[1];
     if (index >= frame_width * frame_height) return;
     uint x = index % frame_width, y = index / frame_width;
@@ -234,31 +243,55 @@ void main() {
     uint left = pc.p[2], top = pc.p[3], width = pc.p[4], height = pc.p[5];
     if (x < left || x >= left + width || y < top || y >= top + height) {
         output_pixels.v[index] = raw;
+        if ((flags & 32768u) != 0u) UintBuf(pc.d).v[index] = raw;
         return;
     }
     x -= left; y -= top;
-    uint pixel = y * width + x, flags = pc.p[10];
+    uint pixel = y * width + x;
     FloatBuf settings = FloatBuf(pc.h);
     bool bgra = (flags & 1u) != 0u;
     /* A hardware reciprocal of 255 differs by one ULP on Intel. Input colour
      * must use the CPU's exact float32 values, especially near FP16 ties. */
-    precise vec3 rgb = colour_of(raw, flags, settings);
+    precise vec3 rgb = colour_of(raw, flags);
     uint xlo, xhi, ylo, yhi; float wx, wy;
     axis(x, pc.p[6], width, settings.v[9], xlo, xhi, wx);
     axis(y, pc.p[7], height, settings.v[10], ylo, yhi, wy);
-    FloatBuf head = FloatBuf(pc.b);
     uint channels = pc.p[9], row = pc.p[8] * channels;
     precise vec4 h;
-    for (uint c = 0u; c < 4u; ++c) {
-        /* Resampling is rows then columns with an FP32 rounding after each
-         * axis, as nr_daemon.resample and native nr_compose_encode. */
-        precise float a = head.v[ylo * row + xlo * channels + c];
-        precise float b = head.v[ylo * row + xhi * channels + c];
-        if (pc.p[7] != height) {
-            a = a * (1.0 - wy) + head.v[yhi * row + xlo * channels + c] * wy;
-            b = b * (1.0 - wy) + head.v[yhi * row + xhi * channels + c] * wy;
+    if ((channels & 3u) == 0u && (pc.b & 15ul) == 0ul) {
+        Vec4Buf head4 = Vec4Buf(pc.b);
+        uint ch4 = channels >> 2u, row4 = pc.p[8] * ch4;
+        if (pc.p[6] == width && pc.p[7] == height) {
+            h = head4.v[y * row4 + x * ch4];
+        } else {
+            vec4 h00 = head4.v[ylo * row4 + xlo * ch4];
+            vec4 h10 = head4.v[ylo * row4 + xhi * ch4];
+            if (pc.p[7] != height) {
+                vec4 h01 = head4.v[yhi * row4 + xlo * ch4];
+                vec4 h11 = head4.v[yhi * row4 + xhi * ch4];
+                for (uint c = 0u; c < 4u; ++c) {
+                    precise float a = h00[c] * (1.0 - wy) + h01[c] * wy;
+                    precise float b = h10[c] * (1.0 - wy) + h11[c] * wy;
+                    h[c] = pc.p[6] == width ? a : a * (1.0 - wx) + b * wx;
+                }
+            } else {
+                for (uint c = 0u; c < 4u; ++c)
+                    h[c] = pc.p[6] == width ? h00[c] : h00[c] * (1.0 - wx) + h10[c] * wx;
+            }
         }
-        h[c] = pc.p[6] == width ? a : a * (1.0 - wx) + b * wx;
+    } else {
+        FloatBuf head = FloatBuf(pc.b);
+        for (uint c = 0u; c < 4u; ++c) {
+            /* Resampling is rows then columns with an FP32 rounding after each
+             * axis, as nr_daemon.resample and native nr_compose_encode. */
+            precise float a = head.v[ylo * row + xlo * channels + c];
+            precise float b = head.v[ylo * row + xhi * channels + c];
+            if (pc.p[7] != height) {
+                a = a * (1.0 - wy) + head.v[yhi * row + xlo * channels + c] * wy;
+                b = b * (1.0 - wy) + head.v[yhi * row + xhi * channels + c] * wy;
+            }
+            h[c] = pc.p[6] == width ? a : a * (1.0 - wx) + b * wx;
+        }
     }
     precise vec3 predicted;
     for (uint c = 0u; c < 3u; ++c) predicted[c] = unit(rgb[c] + half_round(h[c]) * 0.25);
@@ -288,7 +321,8 @@ void main() {
             held = vec3(history.v[3u * pixel], history.v[3u * pixel + 1u], history.v[3u * pixel + 2u]);
             if ((flags & 512u) != 0u) {
                 uint before = UintBuf(pc.d).v[index];
-                earlier = colour_of(before, flags, settings);
+                if ((flags & 32768u) != 0u) UintBuf(pc.d).v[index] = raw;
+                earlier = colour_of(before, flags);
             } else if ((flags & 4u) != 0u) {
                 FloatBuf previous = FloatBuf(pc.d);
                 earlier = vec3(previous.v[3u * pixel], previous.v[3u * pixel + 1u], previous.v[3u * pixel + 2u]);
@@ -319,8 +353,8 @@ void main() {
     float blend = temporal || intensity > 1.0 ? intensity : unit(intensity);
     /* The interface mask: the control mask's red, 0 here, scales the blend, as nr_frame.compose
      * and the native temporal pass do; the game's word goes back below. */
-    bool held = (flags & 16384u) != 0u && mask_holds(frame_width, frame_height, left + x, top + y);
-    if (held) blend = 0.0;
+    bool masked_out = (flags & 16384u) != 0u && mask_holds(frame_width, frame_height, left + x, top + y);
+    if (masked_out) blend = 0.0;
     bool ten = (flags & 8192u) != 0u;
     FloatBuf composition = FloatBuf(pc.g);
     uint packed = raw & (ten ? 0xc0000000u : 0xff000000u);
@@ -338,5 +372,5 @@ void main() {
         uint byte_value = uint(safe * 255.0 + 0.5);
         packed |= byte_value << ((bgra ? 2u - c : c) * 8u);
     }
-    output_pixels.v[index] = held ? raw : packed;
+    output_pixels.v[index] = masked_out ? raw : packed;
 }

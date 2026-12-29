@@ -1002,7 +1002,8 @@ int nr_img_compose_record(struct nr_img_compose *c, int raw_buf, int head_buf,
 			 (c->has_grade ? NR_IMG_COMP_GRADE : 0u) |
 			 (detailed ? NR_IMG_COMP_DETAIL_CHANGE : (composed ? NR_IMG_COMP_COMPOSED : 0u)) |
 			 (motion_addr != 0ULL ? NR_IMG_COMP_MOVED : 0u) |
-			 (previous_raw ? NR_IMG_COMP_PREVIOUS_RAW : 0u);
+			 (previous_raw ? NR_IMG_COMP_PREVIOUS_RAW : 0u) |
+			 (previous_raw == 2 ? NR_IMG_COMP_SAVE_PREV_RAW : 0u);
 
 	struct image_compose_push push;
 	memset(&push, 0, sizeof(push));
@@ -2529,13 +2530,13 @@ static int record_post_pass(struct nr_img_pipe *p, int raw_buf, int out_buf,
 	} else {
 		int hbuf = history ? p->previous_neural_buf : -1;
 		int pbuf = history ? (p->raw_mode ? p->previous_raw_buf : p->previous_active_buf) : -1;
-		int praw = (p->raw_mode && history) ? 1 : 0;
+		int praw = (p->raw_mode && history) ? ((live->temporal > 0.0f) ? 2 : 1) : 0;
 		if (nr_img_compose_record(&p->compose, raw_buf, head_buf, hbuf, pbuf,
 					  out_buf, p->change_metric, 0ULL, 0.0f,
 					  praw, NULL, err, err_cap) != 0)
 			return -1;
 	}
-	if (p->raw_mode && live->temporal > 0.0f) {
+	if (p->raw_mode && live->temporal > 0.0f && !(history && motion_addr == 0ULL)) {
 		if (xmx_rec_copy(raw_buf, p->previous_raw_buf,
 				 (uint64_t)width * (uint64_t)height * 4ull, 0ULL, 0ULL) != 0) {
 			set_err(err, err_cap, "xmx_rec_copy(previous_raw): %s", xmx_error());
@@ -3100,7 +3101,7 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 	} else {
 		int hbuf = history ? p->previous_neural_buf : -1;
 		int pbuf = history ? (p->raw_mode ? p->previous_raw_buf : p->previous_active_buf) : -1;
-		int praw = (p->raw_mode && history) ? 1 : 0;
+		int praw = (p->raw_mode && history) ? ((live->temporal > 0.0f) ? 2 : 1) : 0;
 		rec_rc = nr_img_compose_record(&p->compose, raw_buf, head_buf, hbuf, pbuf,
 					       out_buf, p->change_metric, 0ULL, 0.0f, praw,
 					       &encoded_buf, err, err_cap);
@@ -3108,7 +3109,7 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 	p->compose.masked = 0;
 	if (rec_rc != 0) { xmx_abort(); goto fail; }
 
-	if (p->raw_mode && live->temporal > 0.0f) {
+	if (p->raw_mode && live->temporal > 0.0f && !(history && !follow)) {
 		if (xmx_rec_copy(raw_buf, p->previous_raw_buf,
 				 (uint64_t)width * (uint64_t)height * 4ull, 0ULL, 0ULL) != 0) {
 			xmx_abort();

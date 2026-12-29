@@ -5,6 +5,7 @@
 #extension GL_GOOGLE_include_directive : require
 layout(local_size_x=256) in;
 layout(buffer_reference,scalar,buffer_reference_align=4) readonly buffer U { uint v[]; };
+layout(buffer_reference,scalar,buffer_reference_align=16) readonly buffer U4 { uvec4 v[]; };
 layout(buffer_reference,scalar,buffer_reference_align=4) readonly buffer F { float v[]; };
 layout(buffer_reference,scalar,buffer_reference_align=4) buffer O { uint v[]; };
 layout(push_constant,scalar) uniform P {
@@ -191,15 +192,44 @@ void main() {
         return;
     }
     uint count=p.width*p.height*p.channels;
+    if(p.mode==2u) {
+        uint nonfin=0u;
+        if((p.a&15ul)==0ul) {
+            uint at4=gl_WorkGroupID.x*256u+lane;
+            uint base=at4*4u;
+            if(base+4u<=count) {
+                uvec4 w=U4(p.a).v[at4];
+                nonfin+=uint((w.x&0x7f800000u)==0x7f800000u);
+                nonfin+=uint((w.y&0x7f800000u)==0x7f800000u);
+                nonfin+=uint((w.z&0x7f800000u)==0x7f800000u);
+                nonfin+=uint((w.w&0x7f800000u)==0x7f800000u);
+            } else {
+                for(uint k=0u;k<4u;k++) {
+                    uint at=base+k;
+                    if(at<count) nonfin+=uint((U(p.a).v[at]&0x7f800000u)==0x7f800000u);
+                }
+            }
+        } else {
+            uint start=gl_WorkGroupID.x*1024u+lane;
+            for(uint k=0u;k<4u;k++) {
+                uint at=start+k*256u;
+                if(at<count) nonfin+=uint((U(p.a).v[at]&0x7f800000u)==0x7f800000u);
+            }
+        }
+        counts[lane]=nonfin;
+        barrier();
+        for(uint step=128u;step>0u;step>>=1u) {
+            if(lane<step) counts[lane]+=counts[lane+step];
+            barrier();
+        }
+        if(lane==0u) O(p.outbuf).v[gl_WorkGroupID.x]=floatBitsToUint(float(counts[0]));
+        return;
+    }
     uint start=gl_WorkGroupID.x*1024u+lane;
     precise float value=0.0;
     for(uint k=0u;k<4u;k++) {
         uint at=start+k*256u;
-        if(at<count) {
-            float x=F(p.a).v[at];
-            if(p.mode==2u) value+=isnan(x)||isinf(x)?1.0:0.0;
-            else value+=abs(x-F(p.b).v[at]);
-        }
+        if(at<count) value+=abs(F(p.a).v[at]-F(p.b).v[at]);
     }
     sums[lane]=value;
     barrier();
