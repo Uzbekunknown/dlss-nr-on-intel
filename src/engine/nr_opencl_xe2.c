@@ -728,11 +728,19 @@ int nr_cl_init(void)
 					  : "-cl-intel-256-GRF-per-thread -DNR_GRF_256=1";
 	const char *opts_auto = cl.no_e4m3 ? "-cl-intel-enable-auto-large-GRF-mode -DNO_E4M3=1"
 					   : "-cl-intel-enable-auto-large-GRF-mode";
+	const char *opts_256_m8 = cl.no_e4m3 ? "-cl-intel-256-GRF-per-thread -DNR_GRF_256=1 -DNO_E4M3=1 -DNR_HAS_M8K32=1"
+					     : "-cl-intel-256-GRF-per-thread -DNR_GRF_256=1 -DNR_HAS_M8K32=1";
+	const char *opts_auto_m8 = cl.no_e4m3 ? "-cl-intel-enable-auto-large-GRF-mode -DNO_E4M3=1 -DNR_HAS_M8K32=1"
+					      : "-cl-intel-enable-auto-large-GRF-mode -DNR_HAS_M8K32=1";
 	int hit_256 = 0, hit_auto = 0;
 	const char *const srcs[2] = { NR_OPENCL_XE2_SRC, NR_OPENCL_XE2_FAST_SRC };
 	cl_uint nsrcs = cl.no_e4m3 ? 2u : 1u;
-	cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256, cl.no_e4m3 ? "256f" : "256", &hit_256);
-	cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto, cl.no_e4m3 ? "autof" : "auto", &hit_auto);
+	cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256_m8, cl.no_e4m3 ? "256fm" : "256m", &hit_256);
+	if (!cl.prog_256)
+		cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256, cl.no_e4m3 ? "256f" : "256", &hit_256);
+	cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto_m8, cl.no_e4m3 ? "autofm" : "autom", &hit_auto);
+	if (!cl.prog_auto)
+		cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto, cl.no_e4m3 ? "autof" : "auto", &hit_auto);
 	if (!cl.prog_256 || !cl.prog_auto) {
 		fprintf(stderr, "libxmx: OpenCL Xe2 build failed (%s); using Vulkan\n", nr_cl_error());
 		return 0;
