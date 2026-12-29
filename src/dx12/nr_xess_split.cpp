@@ -1,7 +1,8 @@
 /* nr_xess_split.cpp — the game's command list cut in two at xessD3D12Execute, so that the
  * daemon's network runs on the frame between the halves (nr_xess.c, mode=cut).
  *
- * Adapted from DLSSNR-AMD's windows/src/pe/nr_pe_d3d12split.cpp at commit c71b0f4,
+ * Adapted from DLSSNR-AMD's windows/src/pe/nr_pe_d3d12split.cpp at commit c71b0f4 (with the
+ * same-vtable slot_count check from commit abefa73),
  * https://github.com/mochizuki0323/DLSSNR-AMD, Copyright (c) 2026 mochizuki0323, under the
  * MIT License, which licenses/dlssnr-amd-MIT.txt keeps. Changed here: the namespace and the
  * log, the interface for C at the end (nr_xess_split.h), and the queue it remembered for its
@@ -133,6 +134,7 @@ using ShadingRateCombiner = UINT;
 using StripCut = UINT;
 
 unsigned slot_count(ID3D12GraphicsCommandList* list) {
+    void** vt = *reinterpret_cast<void***>(list);
     struct { const GUID* iid; unsigned slots; } versions[] = {
         {&kIIDList10, 86}, {&kIIDList9, 84}, {&kIIDList8, 82}, {&kIIDList7, 81}, {&kIIDList6, 80},
         {&kIIDList5, 79}, {&kIIDList4, 77}, {&kIIDList3, 68}, {&kIIDList2, 67}, {&kIIDList1, 66},
@@ -140,8 +142,11 @@ unsigned slot_count(ID3D12GraphicsCommandList* list) {
     for (const auto& v : versions) {
         IUnknown* p = nullptr;
         if (SUCCEEDED(list->QueryInterface(*v.iid, reinterpret_cast<void**>(&p))) && p) {
+            // A wrapper or tear-off can expose a newer IID on a different vtable; only trust the
+            // slot count when QueryInterface returned the same vtable we are about to patch.
+            const bool same_vtable = *reinterpret_cast<void***>(p) == vt;
             p->Release();
-            return v.slots;
+            if (same_vtable) return v.slots;
         }
     }
     return 60;
