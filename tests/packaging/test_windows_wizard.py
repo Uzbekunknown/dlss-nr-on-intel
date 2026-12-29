@@ -630,6 +630,43 @@ class WizardFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.Profile.from_dict(dict(values, nr_cache_fade=1))
 
+    def test_d3d12_async_lines_validation_mutual_exclusion_and_uninstall(self):
+        profile, xess = self.unreal_game()
+        self.assertTrue(core.install(profile)["ok"])
+        placed, copy = xess / core.XESS_SETTINGS, core.installed_path(profile) / core.XESS_SETTINGS
+        lines = placed.read_text(encoding="utf-8").splitlines()
+        self.assertIn("async=0", lines)
+        self.assertIn("async_max_lag=2", lines)
+        # Enabling DX12 async writes async=1, chosen lag, and forces cache=0/cache_fade=0.
+        result = core.set_pacing(replace(profile, nr_dx12_async=True, nr_dx12_async_lag=1,
+                                         nr_cache=True, nr_cache_fade=True))
+        self.assertTrue(result["applied"] and result["profile"]["nr_dx12_async"], result)
+        for path in (placed, copy):
+            got = path.read_text(encoding="utf-8").splitlines()
+            self.assertIn("async=1", got, path)
+            self.assertIn("async_max_lag=1", got, path)
+            self.assertIn("cache=0", got, path)
+            self.assertIn("cache_fade=0", got, path)
+        loaded = core.load_profile(self.root)
+        self.assertTrue(loaded.nr_dx12_async)
+        self.assertEqual(loaded.nr_dx12_async_lag, 1)
+        # Uninstall still cleanly removes the rewritten nr-xess.txt.
+        removed = core.uninstall(profile)
+        self.assertTrue(removed["ok"], removed)
+        self.assertFalse(placed.exists())
+        # Defaults for older profiles and strict validation.
+        values = profile.to_dict()
+        del values["nr_dx12_async"]
+        del values["nr_dx12_async_lag"]
+        old = core.Profile.from_dict(values)
+        self.assertFalse(old.nr_dx12_async)
+        self.assertEqual(old.nr_dx12_async_lag, 2)
+        for bad in (True, -1, 33, "2"):
+            with self.assertRaises(ValueError):
+                core.Profile.from_dict(dict(values, nr_dx12_async_lag=bad))
+        with self.assertRaises(ValueError):
+            core.Profile.from_dict(dict(values, nr_dx12_async="yes"))
+
     def test_d3d12_takes_only_an_xess_nrs_libxess_can_stand_in_front_of(self):
         profile, xess = self.unreal_game()
         write_pe(self.game, x64=False)

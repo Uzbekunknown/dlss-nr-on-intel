@@ -629,8 +629,15 @@ static int status_line(char *text, size_t size)
 		snprintf(text, size, "%s alone for now: %s.", p->upscaler, said[0] ? said : "NR is starting");
 		return WAITING;
 	}
+	char mode[32] = "";
+	if (config.async_cadence > 0) {
+		if (config.async_max_lag > 0)
+			snprintf(mode, sizeof mode, " (async, lag %d)", config.async_max_lag);
+		else
+			snprintf(mode, sizeof mode, " (async, unbounded)");
+	}
 	int n = snprintf(text, size, "On%s: %u frames answered, %u declined",
-			 config.async_cadence > 0 ? " (async)" : "", cut.answered, cut.declined);
+			 mode, cut.answered, cut.declined);
 	if (look.rate > 0 && n > 0 && (size_t)n < size)
 		n += snprintf(text + n, size - (size_t)n, "; %.0f a second", look.rate);
 	if (look.rate > 0 && look.network_ms > 0 && n > 0 && (size_t)n < size)
@@ -810,12 +817,49 @@ static void draw_tab(void *user)
 	bool async_on = config.async_cadence > 0;
 	if (opti->Checkbox("Async (low latency)", &async_on)) {
 		config.async_cadence = async_on ? 1 : 0;
+		if (async_on && config.cache >= 2) {
+			config.cache = 0;
+			if (!write_xess_setting("cache", "0"))
+				tell(OptiLog_Warn, "nr-xess.txt could not be updated for cache=0");
+		}
 		if (!write_xess_setting("async", async_on ? "1" : "0"))
 			tell(OptiLog_Warn, "nr-xess.txt could not be updated for async=%d", config.async_cadence);
 		say("async mode %s from OptiScaler's menu\n", async_on ? "enabled" : "disabled");
 	}
 	tooltip("Runs NR without stalling the game's GPU queue, motion-warping the latest completed answer with "
 		"disocclusion release. Lower latency and higher FPS when the GPU is not saturated.");
+	if (async_on) {
+		static const int lag_values[5] = { 1, 2, 3, 4, 0 };
+		static const char *const lag_labels[5] = {
+			"1 frame (freshest)",
+			"2 frames (balanced)",
+			"3 frames (faster)",
+			"4 frames",
+			"Unbounded (0)",
+		};
+		const char *items[6];
+		char custom_label[40];
+		int count = 5, current = -1;
+		for (int i = 0; i < 5; i++) {
+			items[i] = lag_labels[i];
+			if (config.async_max_lag == lag_values[i]) current = i;
+		}
+		if (current < 0) {
+			snprintf(custom_label, sizeof custom_label, "%d frames (custom)", config.async_max_lag);
+			items[count] = custom_label;
+			current = count++;
+		}
+		if (opti->Combo("Async max lag", &current, items, count, NULL) && current >= 0 && current < 5) {
+			char val[16];
+			config.async_max_lag = lag_values[current];
+			snprintf(val, sizeof val, "%d", config.async_max_lag);
+			if (!write_xess_setting("async_max_lag", val))
+				tell(OptiLog_Warn, "nr-xess.txt could not be updated for async_max_lag=%d", config.async_max_lag);
+			say("async_max_lag set to %d from OptiScaler's menu\n", config.async_max_lag);
+		}
+		tooltip("Max frames in flight before waiting once for the daemon reply. Lower values keep NR fresher; "
+			"Unbounded may starve NR on a busy GPU.");
+	}
 	if (ready) {
 		draw_dial(&tab.render_scale);
 		draw_choice("profile");

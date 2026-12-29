@@ -459,6 +459,12 @@ $script:SettingsStateKey = 'SettingsLoading'
         <CheckBox x:Name="EditCache" Content="" ToolTip="" Margin="0,8,0,0"/>
         <CheckBox x:Name="EditCacheFade" Content="" ToolTip="" Margin="24,4,0,0"/>
         <TextBlock x:Name="EditCacheNote" Style="{StaticResource Note}" Margin="0,4,0,0"/>
+        <CheckBox x:Name="Dx12Async" Content="" ToolTip="" Margin="0,8,0,0"/>
+        <Grid Margin="24,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="146"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+         <TextBlock x:Name="Dx12AsyncLagLabel" VerticalAlignment="Center" ToolTip=""/>
+         <ComboBox x:Name="Dx12AsyncLag" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="1" ToolTip=""><ComboBoxItem x:Name="Dx12AsyncLag1" Tag="1" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag2" Tag="2" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag3" Tag="3" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag4" Tag="4" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag0" Tag="0" Content=""/></ComboBox>
+        </Grid>
+        <TextBlock x:Name="Dx12AsyncNote" Style="{StaticResource Note}" Margin="0,4,0,0"/>
         <TextBlock x:Name="PacingNote" Style="{StaticResource Note}" Margin="0,8,0,0"/>
         <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
          <TextBlock x:Name="CounterLabel" VerticalAlignment="Center" ToolTip=""/>
@@ -528,7 +534,7 @@ foreach($name in @('DllPath','GamePath','PythonPath','BrowseDll','BrowseGame','B
 # knob, which names the model file directly and hot-swaps). A second chooser here
 # answered the same question with a second value and the two disagreed; NR_PRESET
 # stays what the profile says (A) and the saved settings decide the rest.
-foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','BackendLabel','BackendChoice','BackendVulkan','BackendOpencl','BackendOpenclFast','EditCache','EditCacheFade','EditCacheNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
+foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','BackendLabel','BackendChoice','BackendVulkan','BackendOpencl','BackendOpenclFast','EditCache','EditCacheFade','EditCacheNote','Dx12Async','Dx12AsyncLagLabel','Dx12AsyncLag','Dx12AsyncLag1','Dx12AsyncLag2','Dx12AsyncLag3','Dx12AsyncLag4','Dx12AsyncLag0','Dx12AsyncNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
     $script:Ui[$name]=$script:Window.FindName($name)
     if($null -eq $script:Ui[$name]) { throw "Missing control $name" }
 }
@@ -721,6 +727,12 @@ $script:Strings=@{
   EditCacheNote='Takes effect at once, in a running game too. For DirectX 12 games only.'
   EditCacheFade='Smooth in each new answer of the network (smoother, slower)'
   EditCacheFadeTip='With the network on every other frame, each of its new answers fades in over the frames until the next one, instead of replacing the last one at once. Fine detail pulses less, but most of the speed-up is lost.'
+  Dx12Async='Async, low latency (DirectX 12)'
+  Dx12AsyncTip='Runs NR without stalling the game''s GPU queue on every frame, motion-warping the latest completed answer with disocclusion release. Higher FPS and lower latency; mutually exclusive with the every-other-frame speed-up.'
+  Dx12AsyncLagLabel='Async max lag'
+  Dx12AsyncLagTip='Maximum frames in flight before waiting once for the daemon reply. Lower values keep NR fresher; Unbounded may starve NR on a busy GPU.'
+  Dx12AsyncLag1='1 frame (freshest)'; Dx12AsyncLag2='2 frames (balanced)'; Dx12AsyncLag3='3 frames (faster)'; Dx12AsyncLag4='4 frames'; Dx12AsyncLag0='Unbounded (0)'
+  Dx12AsyncNote='For DirectX 12 games only. Automatically raises daemon queue priority while active.'
   EveryLabel='Network on'; EveryTip='The frames between repeat the last result: the game runs faster, and the picture changes only on the network''s frames.'
   Every1='every frame'; Every2='every 2nd frame'; Every3='every 3rd frame'; Every4='every 4th frame'
   'Loading.pacing'='Saving frame pacing…'; 'Done.pacing'='Frame pacing saved; it takes effect when the game starts next.'
@@ -888,6 +900,12 @@ $script:Strings=@{
   EditCacheNote='Применяется сразу, и в запущенной игре тоже. Только для игр на DirectX 12.'
   EditCacheFade='Плавно вводить каждый новый ответ сети (плавнее, но медленнее)'
   EditCacheFadeTip='Когда сеть работает через кадр, каждый её новый ответ вводится плавно за кадры до следующего, а не сменяет прежний сразу. Мелкие детали пульсируют меньше, но большая часть ускорения теряется.'
+  Dx12Async='Асинхронный режим, низкая задержка (DirectX 12)'
+  Dx12AsyncTip='Запускает NR без блокировки очереди GPU игры на каждом кадре, перенося последний готовый ответ по векторам движения с учётом разокклюзии. Выше FPS и ниже задержка; взаимоисключает режим «сеть через кадр».'
+  Dx12AsyncLagLabel='Макс. лаг async'
+  Dx12AsyncLagTip='Максимум кадров в полёте до одного ожидания ответа демона. Меньше — свежее NR; «Без ограничения» может приводить к голоданию NR при полной загрузке GPU.'
+  Dx12AsyncLag1='1 кадр (макс. свежесть)'; Dx12AsyncLag2='2 кадра (баланс)'; Dx12AsyncLag3='3 кадра (быстрее)'; Dx12AsyncLag4='4 кадра'; Dx12AsyncLag0='Без ограничения (0)'
+  Dx12AsyncNote='Только для игр на DirectX 12. Автоматически повышает приоритет очереди демона.'
   EveryLabel='Сеть на'; EveryTip='Кадры между ними повторяют последний результат: игра идёт быстрее, а картинка меняется только на кадрах сети.'
   Every1='каждом кадре'; Every2='каждом 2-м кадре'; Every3='каждом 3-м кадре'; Every4='каждом 4-м кадре'
   'Loading.pacing'='Сохраняем подачу кадров…'; 'Done.pacing'='Подача кадров сохранена и применится при следующем запуске игры.'
@@ -1055,6 +1073,12 @@ $script:Strings=@{
   EditCacheNote='Se aplica al momento, también con el juego abierto. Solo para juegos DirectX 12.'
   EditCacheFade='Introducir poco a poco cada respuesta nueva de la red (más suave, más lento)'
   EditCacheFadeTip='Con la red en fotogramas alternos, cada respuesta nueva entra poco a poco en los fotogramas hasta la siguiente, en lugar de sustituir a la anterior de golpe. Los detalles finos laten menos, pero se pierde la mayor parte de la mejora de velocidad.'
+  Dx12Async='Asíncrono, baja latencia (DirectX 12)'
+  Dx12AsyncTip='Ejecuta NR sin bloquear la cola GPU del juego en cada fotograma, reproyectando la última respuesta terminada por movimiento con liberación de desoclusión. Más FPS y menor latencia; excluye el modo de fotogramas alternos.'
+  Dx12AsyncLagLabel='Retardo máx. async'
+  Dx12AsyncLagTip='Máximo de fotogramas en vuelo antes de esperar una vez la respuesta del demonio. Valores bajos mantienen NR más reciente; Sin límite puede dejar sin turnos a NR en GPU saturadas.'
+  Dx12AsyncLag1='1 fotograma (más fresco)'; Dx12AsyncLag2='2 fotogramas (equilibrado)'; Dx12AsyncLag3='3 fotogramas (más rápido)'; Dx12AsyncLag4='4 fotogramas'; Dx12AsyncLag0='Sin límite (0)'
+  Dx12AsyncNote='Solo para juegos DirectX 12. Eleva automáticamente la prioridad de cola del demonio.'
   EveryLabel='Red en'; EveryTip='Los fotogramas intermedios repiten el último resultado: el juego va más rápido, y la imagen cambia solo en los fotogramas de la red.'
   Every1='cada fotograma'; Every2='uno de cada 2 fotogramas'; Every3='uno de cada 3 fotogramas'; Every4='uno de cada 4 fotogramas'
   'Loading.pacing'='Guardando el ritmo de fotogramas…'; 'Done.pacing'='Ritmo de fotogramas guardado; se aplica la próxima vez que se inicie el juego.'
@@ -1222,6 +1246,12 @@ $script:Strings=@{
    EditCacheNote='立即生效，游戏运行时也是如此。仅适用于 DirectX 12 游戏。'
    EditCacheFade='平滑过渡网络的每个新结果（更平滑，但更慢）'
    EditCacheFadeTip='网络隔帧处理时，每个新结果会在到下一个结果之前的几帧内逐渐过渡，而不是立即替换上一个结果。细节闪动更少，但大部分提速会失去。'
+   Dx12Async='异步低延迟（DirectX 12）'
+   Dx12AsyncTip='在不每帧阻塞游戏 GPU 队列的情况下运行 NR，利用运动矢量重投影最新完成的结果并释放遮挡。帧率更高、延迟更低；与隔帧加速互斥。'
+   Dx12AsyncLagLabel='异步最大延迟'
+   Dx12AsyncLagTip='等待一次守护进程响应前的最大在途帧数。值越小结果越新；“不限制”在 GPU 满载时可能导致 NR 饥饿。'
+   Dx12AsyncLag1='1 帧（最新）'; Dx12AsyncLag2='2 帧（均衡）'; Dx12AsyncLag3='3 帧（更快）'; Dx12AsyncLag4='4 帧'; Dx12AsyncLag0='不限制（0）'
+   Dx12AsyncNote='仅适用于 DirectX 12 游戏。启用时会自动提高守护进程队列优先级。'
    PresetHeading='网络'; PresetA='A：NR 一直运行的模型'; PresetB='B：nvngx_dlssnr.dll 310.9.16 中的更快模型'
    PresetTip='nvngx_dlssnr.dll 310.9.16 携带两个网络：A，NR 一直运行的模型；B，NVIDIA 后来加入的更小网络，在这块 GPU 上耗时约为 A 的一半。「安装 NR」会把 B 从该 DLL 中提取出来，与 A 并存。'
    PresetNote='B 需要 310.9.16 或更新版的 nvngx_dlssnr.dll，在「安装」页选择，按「安装 NR」时生效。在游戏下次启动时生效；正在运行的 DirectX 12 游戏会立即生效。'
@@ -1262,7 +1292,7 @@ $script:TextBindings=@{
  ArgsLabel='ArgsLabel'; FirstTestHint='FirstTestHint'; CompareHeading='CompareHeading'
  FpsHint='FpsHint'; ControlsHeading='ControlsHeading'
  PacingHeading='PacingHeading'; EveryLabel='EveryLabel'; BackendLabel='BackendLabel'; PacingNote='PacingNote'; GpuImageNote='GpuImageNote'; CounterLabel='CounterLabel'; CounterNote='CounterNote'; GraphsLabel='GraphsLabel'; GraphsNote='GraphsNote'
- EditCacheNote='EditCacheNote'
+ EditCacheNote='EditCacheNote'; Dx12AsyncLagLabel='Dx12AsyncLagLabel'; Dx12AsyncNote='Dx12AsyncNote'
  PresetHeading='PresetHeading'; PresetNote='PresetNote'
  AboutText='AboutText'; UpdatesHeading='UpdatesHeading'; UpdateNote='UpdateNote'; CreditsHeading='CreditsHeading'; CreditsText='CreditsText'
 }
@@ -1275,6 +1305,7 @@ $script:ContentBindings=@{
  AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; BackendVulkan='BackendVulkan'; BackendOpencl='BackendOpencl'; BackendOpenclFast='BackendOpenclFast'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
  CounterCheck='CounterCheck'; GraphsCheck='GraphsCheck'; CounterTL='CounterTL'; CounterTR='CounterTR'; CounterBL='CounterBL'; CounterBR='CounterBR'
  EditCache='EditCache'; EditCacheFade='EditCacheFade'
+ Dx12Async='Dx12Async'; Dx12AsyncLag1='Dx12AsyncLag1'; Dx12AsyncLag2='Dx12AsyncLag2'; Dx12AsyncLag3='Dx12AsyncLag3'; Dx12AsyncLag4='Dx12AsyncLag4'; Dx12AsyncLag0='Dx12AsyncLag0'
  PresetA='PresetA'; PresetB='PresetB'
  OpenRepository='OpenRepository'; OpenReleases='OpenReleases'; OpenIssues='OpenIssues'; CheckUpdates='CheckUpdates'
  OpenUpdate='OpenUpdate'; UpdateAtStart='UpdateAtStart'
@@ -1284,6 +1315,7 @@ $script:TipBindings=@{RefreshGames='RefreshGamesTip'; OnlyNr='OnlyNrTip'; DllPat
  PythonLabel='PythonHint'; ControlsHeading='ControlsHint'; Theme='ThemeTip'; SpeedTest='SpeedTestTip'
  AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; BackendLabel='BackendTip'; BackendChoice='BackendTip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
  EditCache='EditCacheTip'; EditCacheFade='EditCacheFadeTip'
+ Dx12Async='Dx12AsyncTip'; Dx12AsyncLagLabel='Dx12AsyncLagTip'; Dx12AsyncLag='Dx12AsyncLagTip'
  PresetChoice='PresetTip'}
 function T([string]$Key) {
     if(-not $script:Strings[$script:Language].ContainsKey($Key)) { throw "Missing translation: $Key" }
@@ -1536,7 +1568,8 @@ function Profile-FromWindow {
         gpu_image_path=[bool]$script:Ui.GpuImagePath.IsChecked; preset=[string]$script:Ui.PresetChoice.SelectedItem.Tag;
         change_metric=[bool]$script:Ui.ChangeMetric.IsChecked; compute_backend=[string]$script:Ui.BackendChoice.SelectedItem.Tag;
         menu_graphs=$(if($script:Ui.GraphsCheck.IsChecked){1}else{0}); menu_counter=$(if($script:Ui.CounterCheck.IsChecked){[int]$script:Ui.CounterCorner.SelectedItem.Tag}else{0}); nr_cache=[bool]$script:Ui.EditCache.IsChecked;
-        nr_cache_fade=[bool]$script:Ui.EditCacheFade.IsChecked}
+        nr_cache_fade=[bool]$script:Ui.EditCacheFade.IsChecked;
+        nr_dx12_async=[bool]$script:Ui.Dx12Async.IsChecked; nr_dx12_async_lag=[int]$script:Ui.Dx12AsyncLag.SelectedItem.Tag}
 }
 function Apply-Profile($Profile) {
     if($null -eq $Profile) { return }
@@ -1568,6 +1601,9 @@ function Apply-Profile($Profile) {
         # A profile from before the speed-up has it off, and one from before its fade fades nothing in.
         $script:Ui.EditCache.IsChecked=[bool]$Profile.nr_cache
         $script:Ui.EditCacheFade.IsChecked=[bool]$Profile.nr_cache_fade
+        $script:Ui.Dx12Async.IsChecked=[bool]$Profile.nr_dx12_async
+        $lag=$(if($Profile.PSObject.Properties.Name -contains 'nr_dx12_async_lag' -and $null -ne $Profile.nr_dx12_async_lag){[int]$Profile.nr_dx12_async_lag}else{2})
+        $script:Ui.Dx12AsyncLag.SelectedItem=$(switch($lag){ 1 {$script:Ui.Dx12AsyncLag1} 3 {$script:Ui.Dx12AsyncLag3} 4 {$script:Ui.Dx12AsyncLag4} 0 {$script:Ui.Dx12AsyncLag0} default {$script:Ui.Dx12AsyncLag2} })
         $every=[int]$Profile.nr_every
         $script:Ui.EveryFrame.SelectedIndex=$(if($every -ge 1 -and $every -le $script:Ui.EveryFrame.Items.Count){$every-1}else{0})
         # A profile from before the presets ran A, the only network there was.
@@ -1594,8 +1630,23 @@ function Update-PacingState([bool]$Busy=[bool]$script:Busy) {
     $script:Ui.EditCache.IsEnabled=-not $Busy -and $script:Ui.Api.SelectedIndex -eq 2
     # Its fade (`cache_fade=`) is a choice of its own, and one only with the speed-up on.
     $script:Ui.EditCacheFade.IsEnabled=[bool]$script:Ui.EditCache.IsEnabled -and [bool]$script:Ui.EditCache.IsChecked
+    $script:Ui.Dx12Async.IsEnabled=-not $Busy -and $script:Ui.Api.SelectedIndex -eq 2
+    $lagOn=[bool]$script:Ui.Dx12Async.IsEnabled -and [bool]$script:Ui.Dx12Async.IsChecked
+    $script:Ui.Dx12AsyncLagLabel.IsEnabled=$lagOn
+    $script:Ui.Dx12AsyncLag.IsEnabled=$lagOn
 }
-# Asynchronous mode and every Nth frame are read by the layer when the game starts: a change
+function Select-Dx12Mode([string]$Which) {
+    if($script:ApplyingProfile) { return }
+    $other=$(if($Which -eq 'async'){ 'EditCache' }else{ 'Dx12Async' })
+    if([bool]$script:Ui[$other].IsChecked) {
+        $prev=$script:ApplyingProfile
+        $script:ApplyingProfile=$true
+        try { $script:Ui[$other].IsChecked=$false } finally { $script:ApplyingProfile=$prev }
+    }
+    Update-PacingState
+    Request-Pacing
+}
+# Mutual exclusion: checking DX12 async clears EditCache and vice versa.
 # is saved at once, into the installed game's nr-env.txt too, and waits for a running action.
 # The network is saved the same way, as 'preset', which words its own progress.
 # ---- a pacing field the user did NOT touch takes the file's value ----
@@ -1623,7 +1674,7 @@ function Update-PacingState([bool]$Busy=[bool]$script:Busy) {
 function Merge-PacingFromProfile($RequestValues, $LastProfile, $Fresh) {
     if(-not $Fresh) { return $RequestValues }
     # The upscaler NR stands in front of in a DirectX 12 game has no control here either.
-    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','compute_backend','menu_graphs','menu_counter','nr_cache','nr_cache_fade')) {
+    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','compute_backend','menu_graphs','menu_counter','nr_cache','nr_cache_fade','nr_dx12_async','nr_dx12_async_lag')) {
         if(-not ($Fresh.PSObject.Properties.Name -contains $key)) { continue }
         $was=$null
         if($LastProfile -and ($LastProfile.PSObject.Properties.Name -contains $key)) {
@@ -2429,6 +2480,22 @@ if($SelfTest) {
         if($script:Ui.EditCacheFade.IsEnabled) { throw 'A Vulkan game was offered the speed-up''s fade' }
         if(-not $script:Ui.EditCache.Content -or -not $script:Ui.EditCacheNote.Text) { throw 'Untranslated speed-up' }
         if(-not $script:Ui.EditCacheFade.Content -or -not $script:Ui.EditCacheFade.ToolTip) { throw 'Untranslated speed-up fade' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_dx12_async=$true;nr_dx12_async_lag=1})
+        if(-not (Profile-FromWindow).nr_dx12_async -or (Profile-FromWindow).nr_dx12_async_lag -ne 1 -or -not $script:Ui.Dx12Async.IsEnabled -or -not $script:Ui.Dx12AsyncLag.IsEnabled -or $script:PacingDue) { throw 'DX12 async or max lag did not reach the profile, or was not offered' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_dx12_async=$false})
+        if((Profile-FromWindow).nr_dx12_async_lag -ne 2 -or $script:Ui.Dx12AsyncLag.IsEnabled) { throw 'Older DX12 profile did not default max lag to 2, or lag stayed enabled with async off' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true})
+        if($script:Ui.Dx12Async.IsEnabled -or $script:Ui.Dx12AsyncLag.IsEnabled) { throw 'A Vulkan game was offered DX12 async' }
+        if(-not $script:Ui.Dx12Async.Content -or -not $script:Ui.Dx12AsyncNote.Text -or -not $script:Ui.Dx12AsyncLagLabel.Text) { throw 'Untranslated DX12 async' }
+        foreach($item in $script:Ui.Dx12AsyncLag.Items) { if(-not $item.Content) { throw 'Untranslated DX12 async lag choice' } }
+        # Mutual exclusion: checking DX12 async clears EditCache and vice versa.
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_cache=$true;nr_dx12_async=$false})
+        $script:Ui.Dx12Async.IsChecked=$true
+        Select-Dx12Mode 'async'
+        if([bool]$script:Ui.EditCache.IsChecked) { throw 'Checking DX12 async did not uncheck EditCache' }
+        $script:Ui.EditCache.IsChecked=$true
+        Select-Dx12Mode 'cache'
+        if([bool]$script:Ui.Dx12Async.IsChecked) { throw 'Checking EditCache did not uncheck DX12 async' }
         # The network reaches the profile; a profile from before the presets runs A; one this
         # release has no weights for is not offered, and is not left chosen.
         Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true;preset='B'})
@@ -2667,10 +2734,13 @@ $script:Ui.ChangeMetric.Add_Checked({ Request-Pacing })
 $script:Ui.ChangeMetric.Add_Unchecked({ Request-Pacing })
 $script:Ui.BackendChoice.Add_SelectionChanged({ Request-Pacing })
 $script:Ui.EveryFrame.Add_SelectionChanged({ Request-Pacing })
-$script:Ui.EditCache.Add_Checked({ Update-PacingState; Request-Pacing })
+$script:Ui.EditCache.Add_Checked({ Select-Dx12Mode 'cache' })
 $script:Ui.EditCache.Add_Unchecked({ Update-PacingState; Request-Pacing })
 $script:Ui.EditCacheFade.Add_Checked({ Request-Pacing })
 $script:Ui.EditCacheFade.Add_Unchecked({ Request-Pacing })
+$script:Ui.Dx12Async.Add_Checked({ Select-Dx12Mode 'async' })
+$script:Ui.Dx12Async.Add_Unchecked({ Update-PacingState; Request-Pacing })
+$script:Ui.Dx12AsyncLag.Add_SelectionChanged({ if(-not $script:ApplyingProfile) { Request-Pacing } })
 $script:Ui.Api.Add_SelectionChanged({ Update-PacingState; if(-not $script:FillingGame) { Follow-ApiChoice } })
 $script:Ui.PresetChoice.Add_SelectionChanged({ Request-Pacing 'preset' })
 # The corner's frame graphs: a panel preference, so it goes to the settings file rather than to

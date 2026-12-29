@@ -1149,6 +1149,27 @@ static void run_stand_in(void)
 	whole = run_frames(&context, &in, 1, &output, read, 10);
 	check(exists(trigger) && whole == 0, "on again, every frame answered from the next");
 
+	/* async toggle and max-lag selector persisted to nr-xess.txt */
+	wchar_t xess_cfg[MAX_PATH];
+	under(folder, L"nr-xess.txt", xess_cfg);
+	draw(&plugin, CLICK, "Async (low latency)", 0);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(strstr(text_of(xess_cfg), "async=1") != NULL && strstr(shown, "Async max lag = 2 frames (balanced)") != NULL
+	      && strstr(shown, "On (async, lag 2):") != NULL && widest <= 80,
+	      "Async on writes async=1, shows Async max lag default 2, and updates status line");
+	draw(&plugin, PICK, "Async max lag", 0);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(strstr(text_of(xess_cfg), "async_max_lag=1") != NULL && strstr(shown, "On (async, lag 1):") != NULL,
+	      "Async max lag picked to 1 frame writes async_max_lag=1 and updates status");
+	draw(&plugin, PICK, "Async max lag", 4);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(strstr(text_of(xess_cfg), "async_max_lag=0") != NULL && strstr(shown, "On (async, unbounded):") != NULL,
+	      "Async max lag picked to Unbounded writes async_max_lag=0 and updates status");
+	draw(&plugin, CLICK, "Async (low latency)", 0);
+	draw(&plugin, NOTHING, NULL, 0);
+	check(strstr(text_of(xess_cfg), "async=0") != NULL && !strstr(shown, "Async max lag") && strstr(shown, "On: "),
+	      "Async off writes async=0, hides Async max lag, and restores plain status");
+
 	/* the game stops upscaling, in a menu of its own say; the tab looks once a second */
 	for (int i = 0; i < 2; i++) {
 		Sleep(1050);

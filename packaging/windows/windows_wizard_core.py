@@ -205,6 +205,9 @@ class Profile:
     # second against 18.8, and 16.2 with the network on every frame). A choice of its own, off
     # unless chosen (the owner, 2026-11-20).
     nr_cache_fade: bool = False
+    # For DirectX 12, decoupled non-blocking shrink-async (`async=0|1`, `async_max_lag=N`).
+    nr_dx12_async: bool = False
+    nr_dx12_async_lag: int = 2
 
     def __post_init__(self):
         self.root = Path(self.root).expanduser().resolve()
@@ -224,7 +227,9 @@ class Profile:
                 "upscaler": self.upscaler, "change_metric": self.change_metric,
                 "compute_backend": self.compute_backend,
                 "menu_graphs": self.menu_graphs, "menu_counter": self.menu_counter,
-                "nr_cache": self.nr_cache, "nr_cache_fade": self.nr_cache_fade}
+                "nr_cache": self.nr_cache, "nr_cache_fade": self.nr_cache_fade,
+                "nr_dx12_async": self.nr_dx12_async,
+                "nr_dx12_async_lag": self.nr_dx12_async_lag}
 
     @classmethod
     def from_dict(cls, values):
@@ -288,6 +293,12 @@ class Profile:
         faded = values.get("nr_cache_fade", False)
         if not isinstance(faded, bool):
             raise ValueError("nr_cache_fade must be a boolean")
+        dx12_async = values.get("nr_dx12_async", False)
+        if not isinstance(dx12_async, bool):
+            raise ValueError("nr_dx12_async must be a boolean")
+        dx12_async_lag = values.get("nr_dx12_async_lag", 2)
+        if isinstance(dx12_async_lag, bool) or not isinstance(dx12_async_lag, int) or not 0 <= dx12_async_lag <= 32:
+            raise ValueError("nr_dx12_async_lag must be a whole number from 0 to 32")
         return cls(root=Path(values.get("root") or Path(__file__).resolve().parents[2]),
                    python=Path(values.get("python") or sys.executable),
                    game_exe=Path(values.get("game_exe") or "."),
@@ -299,7 +310,8 @@ class Profile:
                    preset=preset, upscaler=upscaler, change_metric=change_metric,
                    compute_backend=compute_backend,
                    menu_graphs=graphs, menu_counter=counter, nr_cache=cached,
-                   nr_cache_fade=faded)
+                   nr_cache_fade=faded, nr_dx12_async=dx12_async,
+                   nr_dx12_async_lag=dx12_async_lag)
 
 
 def profile_path(root):
@@ -2359,31 +2371,40 @@ def _write_proxy_environment(profile, stage, destination):
 
 
 CACHE_KEYS = ("cache", "cache_fade")
+ASYNC_KEYS = ("async", "async_max_lag")
 
 
 def _cache_lines(profile):
     """XESS_SETTINGS' lines for the experimental speed-up: the network on every other frame at
     most, or on every frame; and whether each new answer is faded in (`nr_cache_fade`)."""
-    return ["cache=2" if profile.nr_cache else "cache=0",
-            "cache_fade=1" if profile.nr_cache_fade else "cache_fade=0"]
+    return ["cache=2" if profile.nr_cache and not profile.nr_dx12_async else "cache=0",
+            "cache_fade=1" if profile.nr_cache_fade and not profile.nr_dx12_async else "cache_fade=0"]
+
+
+def _async_lines(profile):
+    """XESS_SETTINGS' lines for DX12 non-blocking shrink-async mode and bounded max-lag yield."""
+    return ["async=1" if profile.nr_dx12_async else "async=0",
+            f"async_max_lag={profile.nr_dx12_async_lag}"]
 
 
 def _write_xess_settings(profile, stage, destination):
     """XESS_SETTINGS, which NR's libxess.dll, amd_fidelityfx_dx12.dll or OptiScaler plugin reads
     beside it: NR after the upscaler, on its output, the daemon's pipe, the ENV_FILE to start the
-    daemon from, whose trigger turns NR on and off, and the experimental speed-up (`_cache_lines`)."""
+    daemon from, whose trigger turns NR on and off, and the experimental speed-up (`_cache_lines`)
+    and async mode (`_async_lines`)."""
     lines = ["# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin beside it "
              "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c); Install NR writes it.",
              "mode=after", "pipe=" + layer_environment(profile)["NR_LAYER_SOCKET"],
-             "env=" + str(destination / ENV_FILE)] + _cache_lines(profile)
+             "env=" + str(destination / ENV_FILE)] + _cache_lines(profile) + _async_lines(profile)
     (stage / XESS_SETTINGS).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def _rewrite_cache_line(profile):
-    """The speed-up's lines in XESS_SETTINGS where NR's DirectX 12 DLL reads them, beside the game's
-    upscaler, and in the installation's copy: the DLL reads the file again while the game runs, so
-    the change takes effect within a second. Every other line is kept as it was, and each file is
-    replaced whole, as `_rewrite_pacing_lines` replaces ENV_FILE. Returns how many were written.
+    """The speed-up and async lines in XESS_SETTINGS where NR's DirectX 12 DLL reads them, beside
+    the game's upscaler, and in the installation's copy: the DLL reads the file again while the
+    game runs, so the change takes effect within a second. Every other line is kept as it was, and
+    each file is replaced whole, as `_rewrite_pacing_lines` replaces ENV_FILE. Returns how many
+    were written.
 
     **The game's record follows the file beside the upscaler.** Remove NR takes away only what is
     as NR placed it, by its digest, and leaves what changed since. This rewrite is NR's own, so the
@@ -2395,13 +2416,14 @@ def _rewrite_cache_line(profile):
     entry = record["files"].get(XESS_SETTINGS)
     placed = _game_target(profile, XESS_SETTINGS, entry) if isinstance(entry, dict) else None
     written = 0
+    managed = CACHE_KEYS + ASYNC_KEYS
     for path in (folder / XESS_SETTINGS, placed):
         if path is None or not path.is_file():
             continue
         before = _sha256(path)
         kept = [line for line in path.read_text(encoding="utf-8").splitlines()
-                if line.split("=", 1)[0].strip() not in CACHE_KEYS]
-        kept += _cache_lines(profile)
+                if line.split("=", 1)[0].strip() not in managed]
+        kept += _cache_lines(profile) + _async_lines(profile)
         temporary = path.with_name(path.name + ".new")
         temporary.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
         os.replace(temporary, path)

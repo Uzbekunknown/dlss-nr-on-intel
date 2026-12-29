@@ -270,7 +270,7 @@ static struct {
 	float async_match_from;
 	float async_match_to;
 } config = { "\\\\.\\pipe\\nr-xess", 1.0f, 1.0f, 1, 0, 1, 1, 0.02f, 0.06f, 0, 0, "", AFTER, "", 0, 60.0f,
-	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 3, 0.06f, 0.18f };
+	     20.0f, 0, 0, 0.000732f, 1, 1, 1, 0, 2, 0.06f, 0.18f };
 
 static volatile LONG record_asked;      /* frames to record, set by the settings, taken by the hook */
 
@@ -714,15 +714,20 @@ static void start_daemon(void)
 	 * needs: its frames on the GPU (protocol 3), and the game's process, which it ends with. */
 	static const wchar_t *const game_side[] = { L"NR_GAME_EXE", L"NR_LAUNCH_STATE", L"NR_REAL_VULKAN",
 		L"NR_GPU_IMAGE", L"NR_GPU_TRANSPORT", L"NR_LAYER_SPAWNED", L"ENABLE_NR_LAYER" };
-	wchar_t added[3][48];
+	wchar_t added[4][48];
+	int added_count = 3;
 	swprintf(added[0], 48, L"NR_GPU_IMAGE=1");
 	swprintf(added[1], 48, L"NR_GPU_TRANSPORT=1");
 	swprintf(added[2], 48, L"NR_LAYER_SPAWNED=%lu", GetCurrentProcessId());
+	if (config.async_cadence > 0 && !env_value(L"XMX_QUEUE_PRIORITY")) {
+		swprintf(added[added_count++], 48, L"XMX_QUEUE_PRIORITY=high");
+		say("async mode active: starting daemon with XMX_QUEUE_PRIORITY=high\n");
+	}
 	wchar_t *current = GetEnvironmentStringsW();
 	size_t need = 1;
 	for (wchar_t *e = current; e && *e; e += wcslen(e) + 1) need += wcslen(e) + 1;
 	for (int i = 0; i < env_count; i++) need += wcslen(env_lines[i].name) + wcslen(env_lines[i].value) + 2;
-	for (int i = 0; i < 3; i++) need += wcslen(added[i]) + 1;
+	for (int i = 0; i < added_count; i++) need += wcslen(added[i]) + 1;
 	wchar_t *block = malloc(need * sizeof *block);
 	if (!block) {
 		if (current) FreeEnvironmentStringsW(current);
@@ -749,7 +754,7 @@ static void start_daemon(void)
 			used += (size_t)swprintf(block + used, need - used, L"%ls=%ls", env_lines[i].name,
 						 env_lines[i].value) + 1;
 	}
-	for (int i = 0; i < 3; i++) used += (size_t)swprintf(block + used, need - used, L"%ls", added[i]) + 1;
+	for (int i = 0; i < added_count; i++) used += (size_t)swprintf(block + used, need - used, L"%ls", added[i]) + 1;
 	block[used] = L'\0';
 	/* stdin NUL and the output into the daemon's log, as the layer does: inheritable, or the
 	 * child's streams are invalid and its log stays empty. Only these two are inherited, not
