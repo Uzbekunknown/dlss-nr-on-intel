@@ -512,6 +512,99 @@ inline void store_tile_rev_res(
     }
 }
 
+/* One 16-row A read feeds two consecutive 8-row DPAS fragments.
+ * Keep the original surface bounds for zero fill in the last tile. */
+inline short16 gemm_rows16_p(global half *a, int width, int rows, int pitch, int k, int row) {
+    ushort16 values;
+    intel_sub_group_2d_block_read_16b_16r16x1c(a, width, rows, pitch, (int2)(k, row), (ushort *)&values);
+    return as_short16(values);
+}
+
+inline short16 gemm_rows16(global half *a, int width, int rows, int k, int row) {
+    return gemm_rows16_p(a, width, rows, width, k, row);
+}
+
+inline void store_tile_plain_res_32(
+    float8 acc0, float8 acc1, int row0, int col0, int M, int N, int lane,
+    global uchar *C_raw, global uchar *Skip_raw, global float *Cos, uint flags)
+{
+    if (row0 >= M || col0 >= N) return;
+    bool has_res = (flags & 0x20000u) != 0u;
+    bool skip_h  = (flags & 0x40000u) != 0u;
+    uint epi     = (flags >> 8) & 0xFu;
+    bool narrow  = (flags & 0x1000u) != 0u;
+    if (narrow && col0 + 32 <= N && (N & 31) == 0) {
+        if (has_res) {
+            float c0 = Cos[col0 + lane], c1 = Cos[col0 + 16 + lane];
+            float8 sk0, sk1;
+            if (skip_h) {
+                ushort16 s16;
+                intel_sub_group_2d_block_read_16b_8r16x2c((global half *)Skip_raw, N * 2, M, N * 2, (int2)(col0, row0), (ushort *)&s16);
+                sk0 = convert_float8(as_half8(s16.lo));
+                sk1 = convert_float8(as_half8(s16.hi));
+            } else {
+                uint8 s0, s1;
+                intel_sub_group_2d_block_read_32b_8r16x1c((global float *)Skip_raw, N * 4, M, N * 4, (int2)(col0,      row0), (uint *)&s0);
+                intel_sub_group_2d_block_read_32b_8r16x1c((global float *)Skip_raw, N * 4, M, N * 4, (int2)(col0 + 16, row0), (uint *)&s1);
+                sk0 = as_float8(s0);
+                sk1 = as_float8(s1);
+            }
+            acc0 = fma(sk0, c0, acc0);
+            acc1 = fma(sk1, c1, acc1);
+        }
+        if (epi != 0u) { acc0 = apply_epi_8(epi, acc0); acc1 = apply_epi_8(epi, acc1); }
+        k_store_h32_2d((global half *)C_raw, N, M, col0, row0,
+                       as_ushort8(convert_half8_rte(acc0)), as_ushort8(convert_half8_rte(acc1)));
+        return;
+    }
+    store_tile_plain_res(acc0, row0, col0,      M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res(acc1, row0, col0 + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
+}
+
+inline void store_tile_rev_res_32(
+    float8 acc0, float8 acc1, int row0, int col0, int M, int N, int lane,
+    global uchar *C_raw, global uchar *Skip_raw, global float *Cos,
+    uint flags, int H, int W, int win_cols, int pad_top, int pad_left)
+{
+    if (row0 >= M || col0 >= N) return;
+    int win = row0 / 64;
+    int sub_y = (row0 % 64) / 8;
+    int wy = (win / win_cols) * 8 + sub_y - pad_top;
+    int wx0 = (win % win_cols) * 8 - pad_left;
+    if (wy < 0 || wy >= H) return;
+    bool skip_h = (flags & 0x40000u) != 0u;
+    uint epi    = (flags >> 8) & 0xFu;
+    bool narrow = (flags & 0x1000u) != 0u;
+    if (narrow && wx0 >= 0 && wx0 + 8 <= W && col0 + 32 <= N && (N & 31) == 0) {
+        size_t base_px = (size_t)wy * (size_t)W + (size_t)wx0;
+        float c0 = Cos[col0 + lane], c1 = Cos[col0 + 16 + lane];
+        float8 sk0, sk1;
+        if (skip_h) {
+            ushort16 s16;
+            global half *sp = ((global half *)Skip_raw) + base_px * (size_t)N;
+            intel_sub_group_2d_block_read_16b_8r16x2c(sp, N * 2, 8, N * 2, (int2)(col0, 0), (ushort *)&s16);
+            sk0 = convert_float8(as_half8(s16.lo));
+            sk1 = convert_float8(as_half8(s16.hi));
+        } else {
+            uint8 s0, s1;
+            global float *sp = ((global float *)Skip_raw) + base_px * (size_t)N;
+            intel_sub_group_2d_block_read_32b_8r16x1c(sp, N * 4, 8, N * 4, (int2)(col0,      0), (uint *)&s0);
+            intel_sub_group_2d_block_read_32b_8r16x1c(sp, N * 4, 8, N * 4, (int2)(col0 + 16, 0), (uint *)&s1);
+            sk0 = as_float8(s0);
+            sk1 = as_float8(s1);
+        }
+        acc0 = fma(sk0, c0, acc0);
+        acc1 = fma(sk1, c1, acc1);
+        if (epi != 0u) { acc0 = apply_epi_8(epi, acc0); acc1 = apply_epi_8(epi, acc1); }
+        global half *dp = ((global half *)C_raw) + base_px * (size_t)N;
+        k_store_h32_2d(dp, N, 8, col0, 0,
+                       as_ushort8(convert_half8_rte(acc0)), as_ushort8(convert_half8_rte(acc1)));
+        return;
+    }
+    store_tile_rev_res(acc0, row0, col0,      M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res(acc1, row0, col0 + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+}
+
 /* ============================================================================
  * 3. FP16 GEMMs (256-GRF): plain/batched, residual, window-reverse residual
  * ============================================================================ */
@@ -563,22 +656,19 @@ kernel void gemm_fp16(
                 intel_sub_group_2d_block_prefetch_16b_32r16x1c(Ab, wa, M, pa, (int2)(k + 32, tile_m));
                 intel_sub_group_2d_block_prefetch_16b_16r16x2c(Bb, wb, K, pb, (int2)(tile_n, k + 32));
             }
-            ushort8 a0, a1, a2, a3;
-            intel_sub_group_2d_block_read_16b_8r16x1c(Ab, wa, M, pa, (int2)(k, tile_m + 0),  (ushort *)&a0);
-            intel_sub_group_2d_block_read_16b_8r16x1c(Ab, wa, M, pa, (int2)(k, tile_m + 8),  (ushort *)&a1);
-            intel_sub_group_2d_block_read_16b_8r16x1c(Ab, wa, M, pa, (int2)(k, tile_m + 16), (ushort *)&a2);
-            intel_sub_group_2d_block_read_16b_8r16x1c(Ab, wa, M, pa, (int2)(k, tile_m + 24), (ushort *)&a3);
+            short16 a01 = gemm_rows16_p(Ab, wa, M, pa, k, tile_m + 0);
+            short16 a23 = gemm_rows16_p(Ab, wa, M, pa, k, tile_m + 16);
             uint16 b01;
             intel_sub_group_2d_block_read_transform_16b_16r16x2c(Bb, wb, K, pb, (int2)(tile_n, k), (uint *)&b01);
 
-            acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.lo), acc00);
-            acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.hi), acc01);
-            acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.lo), acc10);
-            acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.hi), acc11);
-            acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.lo), acc20);
-            acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.hi), acc21);
-            acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.lo), acc30);
-            acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.hi), acc31);
+            acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.lo), acc00);
+            acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.hi), acc01);
+            acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.lo), acc10);
+            acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.hi), acc11);
+            acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.lo), acc20);
+            acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.hi), acc21);
+            acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.lo), acc30);
+            acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.hi), acc31);
         }
     } else {
         int lane = get_sub_group_local_id();
@@ -632,16 +722,29 @@ kernel void gemm_fp16(
         global half *Cb = ((global half *)C_raw) + (size_t)off_c + (size_t)b * (size_t)sc;
         int wc = N * 2, pc = ldc * 2;
         if (!compact && (N >= 32) && (((ulong)Cb & 63ul) == 0ul) && ((pc & 15) == 0) && (tile_n + 32 <= N)) {
-            ushort8 h;
-            #define STH2D(acc, rm, cn) do { \
-                if (tile_m + (rm) < M) { \
-                    h = as_ushort8(convert_half8_rte(acc)); \
-                    intel_sub_group_2d_block_write_16b_8r16x1c(Cb, wc, M, pc, (int2)(tile_n + (cn), tile_m + (rm)), (ushort *)&h); \
-                } \
-            } while (0)
-            STH2D(acc00, 0, 0); STH2D(acc01, 0, 16); STH2D(acc10, 8, 0); STH2D(acc11, 8, 16);
-            STH2D(acc20, 16, 0); STH2D(acc21, 16, 16); STH2D(acc30, 24, 0); STH2D(acc31, 24, 16);
-            #undef STH2D
+            if (ldc == N && (N & 31) == 0) {
+                #define STH2P(a0, a1, rm) do { \
+                    if (tile_m + (rm) < M) { \
+                        k_store_h32_2d(Cb, N, M, tile_n, tile_m + (rm), \
+                                       as_ushort8(convert_half8_rte(a0)), \
+                                       as_ushort8(convert_half8_rte(a1))); \
+                    } \
+                } while (0)
+                STH2P(acc00, acc01, 0);  STH2P(acc10, acc11, 8);
+                STH2P(acc20, acc21, 16); STH2P(acc30, acc31, 24);
+                #undef STH2P
+            } else {
+                ushort8 h;
+                #define STH2D(acc, rm, cn) do { \
+                    if (tile_m + (rm) < M) { \
+                        h = as_ushort8(convert_half8_rte(acc)); \
+                        intel_sub_group_2d_block_write_16b_8r16x1c(Cb, wc, M, pc, (int2)(tile_n + (cn), tile_m + (rm)), (ushort *)&h); \
+                    } \
+                } while (0)
+                STH2D(acc00, 0, 0); STH2D(acc01, 0, 16); STH2D(acc10, 8, 0); STH2D(acc11, 8, 16);
+                STH2D(acc20, 16, 0); STH2D(acc21, 16, 16); STH2D(acc30, 24, 0); STH2D(acc31, 24, 16);
+                #undef STH2D
+            }
         } else {
             #define STH(acc, rm, cn) do { \
                 int col = tile_n + (cn) + lane; \
@@ -714,32 +817,25 @@ kernel void gemm_residual_fp16(
             intel_sub_group_2d_block_prefetch_16b_32r16x1c(A, wa, M, wa, (int2)(k + 32, tile_m));
             intel_sub_group_2d_block_prefetch_16b_16r16x2c(B, wb, K, wb, (int2)(tile_n, k + 32));
         }
-        ushort8 a0, a1, a2, a3;
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 0),  (ushort *)&a0);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 8),  (ushort *)&a1);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 16), (ushort *)&a2);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 24), (ushort *)&a3);
+        short16 a01 = gemm_rows16(A, wa, M, k, tile_m + 0);
+        short16 a23 = gemm_rows16(A, wa, M, k, tile_m + 16);
         uint16 b01;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(B, wb, K, wb, (int2)(tile_n, k), (uint *)&b01);
 
-        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.lo), acc00);
-        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.hi), acc01);
-        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.lo), acc10);
-        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.hi), acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.lo), acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.hi), acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.lo), acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.hi), acc31);
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.lo), acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.hi), acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.lo), acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.hi), acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.lo), acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.hi), acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.lo), acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.hi), acc31);
     }
     int lane = get_sub_group_local_id();
-    store_tile_plain_res(acc00, tile_m + 0,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc01, tile_m + 0,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc10, tile_m + 8,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc11, tile_m + 8,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc20, tile_m + 16, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc21, tile_m + 16, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc30, tile_m + 24, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc00, acc01, tile_m + 0,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc10, acc11, tile_m + 8,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc20, acc21, tile_m + 16, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc30, acc31, tile_m + 24, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
 }
 
 
@@ -772,32 +868,25 @@ kernel void gemm_residual_rev_fp16(
             intel_sub_group_2d_block_prefetch_16b_32r16x1c(A, wa, M, wa, (int2)(k + 32, tile_m));
             intel_sub_group_2d_block_prefetch_16b_16r16x2c(B, wb, K, wb, (int2)(tile_n, k + 32));
         }
-        ushort8 a0, a1, a2, a3;
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 0),  (ushort *)&a0);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 8),  (ushort *)&a1);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 16), (ushort *)&a2);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 24), (ushort *)&a3);
+        short16 a01 = gemm_rows16(A, wa, M, k, tile_m + 0);
+        short16 a23 = gemm_rows16(A, wa, M, k, tile_m + 16);
         uint16 b01;
         intel_sub_group_2d_block_read_transform_16b_16r16x2c(B, wb, K, wb, (int2)(tile_n, k), (uint *)&b01);
 
-        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.lo), acc00);
-        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), as_int8(b01.hi), acc01);
-        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.lo), acc10);
-        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), as_int8(b01.hi), acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.lo), acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), as_int8(b01.hi), acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.lo), acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), as_int8(b01.hi), acc31);
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.lo), acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, as_int8(b01.hi), acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.lo), acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, as_int8(b01.hi), acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.lo), acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, as_int8(b01.hi), acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.lo), acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, as_int8(b01.hi), acc31);
     }
     int lane = get_sub_group_local_id();
-    store_tile_rev_res(acc00, tile_m + 0,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc01, tile_m + 0,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc10, tile_m + 8,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc11, tile_m + 8,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc20, tile_m + 16, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc21, tile_m + 16, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc30, tile_m + 24, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc00, acc01, tile_m + 0,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc10, acc11, tile_m + 8,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc20, acc21, tile_m + 16, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc30, acc31, tile_m + 24, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
 }
 
 #endif
@@ -840,24 +929,21 @@ kernel void gemm_e4m3(
             intel_sub_group_2d_block_prefetch_16b_32r16x1c(A, wa, M, wa, (int2)(k + 32, tile_m));
             intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(tile_n, (k + 32) >> 1));
         }
-        ushort8 a0, a1, a2, a3;
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 0),  (ushort *)&a0);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 8),  (ushort *)&a1);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 16), (ushort *)&a2);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 24), (ushort *)&a3);
+        short16 a01 = gemm_rows16(A, wa, M, k, tile_m + 0);
+        short16 a23 = gemm_rows16(A, wa, M, k, tile_m + 16);
         ushort16 braw;
         intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(tile_n, k >> 1), (ushort *)&braw);
         int8 b0 = unpack_e4m3_vnni8(braw.lo);
         int8 b1 = unpack_e4m3_vnni8(braw.hi);
 
-        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b0, acc00);
-        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b1, acc01);
-        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b0, acc10);
-        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b1, acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b0, acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b1, acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b0, acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b1, acc31);
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b0, acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b1, acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b0, acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b1, acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b0, acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b1, acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b0, acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b1, acc31);
     }
 
     acc00 *= 256.0f; acc01 *= 256.0f; acc10 *= 256.0f; acc11 *= 256.0f;
@@ -880,22 +966,10 @@ kernel void gemm_e4m3(
     }
 
     int lane = get_sub_group_local_id();
-    store_tile_plain_res(acc00, tile_m + 0,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc01, tile_m + 0,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc10, tile_m + 8,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc11, tile_m + 8,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc20, tile_m + 16, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc21, tile_m + 16, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc30, tile_m + 24, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-}
-
-/* One 16-row A read feeds two consecutive 8-row DPAS fragments.
- * Keep the original surface bounds for zero fill in the last tile. */
-inline short16 gemm_rows16(global half *a, int width, int rows, int k, int row) {
-    ushort16 values;
-    intel_sub_group_2d_block_read_16b_16r16x1c(a, width, rows, width, (int2)(k, row), (ushort *)&values);
-    return as_short16(values);
+    store_tile_plain_res_32(acc00, acc01, tile_m + 0,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc10, acc11, tile_m + 8,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc20, acc21, tile_m + 16, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc30, acc31, tile_m + 24, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
 }
 
 /* 64x32 Register-Blocked E4M3 GEMM (256-GRF, 16 DPAS per B load/unpack -> 2x fewer B loads & unpacks!) */
@@ -964,22 +1038,14 @@ kernel void gemm_e4m3_64x32(
     acc60 *= 256.0f; acc61 *= 256.0f; acc70 *= 256.0f; acc71 *= 256.0f;
 
     int lane = get_sub_group_local_id();
-    store_tile_plain_res(acc00, tile_m + 0,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc01, tile_m + 0,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc10, tile_m + 8,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc11, tile_m + 8,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc20, tile_m + 16, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc21, tile_m + 16, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc30, tile_m + 24, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc40, tile_m + 32, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc41, tile_m + 32, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc50, tile_m + 40, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc51, tile_m + 40, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc60, tile_m + 48, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc61, tile_m + 48, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc70, tile_m + 56, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags);
-    store_tile_plain_res(acc71, tile_m + 56, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc00, acc01, tile_m + 0,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc10, acc11, tile_m + 8,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc20, acc21, tile_m + 16, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc30, acc31, tile_m + 24, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc40, acc41, tile_m + 32, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc50, acc51, tile_m + 40, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc60, acc61, tile_m + 48, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
+    store_tile_plain_res_32(acc70, acc71, tile_m + 56, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -1011,38 +1077,31 @@ kernel void gemm_e4m3_rev(
             intel_sub_group_2d_block_prefetch_16b_32r16x1c(A, wa, M, wa, (int2)(k + 32, tile_m));
             intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(tile_n, (k + 32) >> 1));
         }
-        ushort8 a0, a1, a2, a3;
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 0),  (ushort *)&a0);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 8),  (ushort *)&a1);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 16), (ushort *)&a2);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, tile_m + 24), (ushort *)&a3);
+        short16 a01 = gemm_rows16(A, wa, M, k, tile_m + 0);
+        short16 a23 = gemm_rows16(A, wa, M, k, tile_m + 16);
         ushort16 braw;
         intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(tile_n, k >> 1), (ushort *)&braw);
         int8 b0 = unpack_e4m3_vnni8(braw.lo);
         int8 b1 = unpack_e4m3_vnni8(braw.hi);
 
-        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b0, acc00);
-        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b1, acc01);
-        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b0, acc10);
-        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b1, acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b0, acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b1, acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b0, acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b1, acc31);
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b0, acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b1, acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b0, acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b1, acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b0, acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b1, acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b0, acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b1, acc31);
     }
 
     acc00 *= 256.0f; acc01 *= 256.0f; acc10 *= 256.0f; acc11 *= 256.0f;
     acc20 *= 256.0f; acc21 *= 256.0f; acc30 *= 256.0f; acc31 *= 256.0f;
 
     int lane = get_sub_group_local_id();
-    store_tile_rev_res(acc00, tile_m + 0,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc01, tile_m + 0,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc10, tile_m + 8,  tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc11, tile_m + 8,  tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc20, tile_m + 16, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc21, tile_m + 16, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc30, tile_m + 24, tile_n + 0,  M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
-    store_tile_rev_res(acc31, tile_m + 24, tile_n + 16, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc00, acc01, tile_m + 0,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc10, acc11, tile_m + 8,  tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc20, acc21, tile_m + 16, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
+    store_tile_rev_res_32(acc30, acc31, tile_m + 24, tile_n, M, N, lane, C_raw, Skip_raw, Cos, flags, H, W, win_cols, pad_top, pad_left);
 }
 
 #else
@@ -1173,24 +1232,21 @@ kernel void gemm_qkv_vit_e4m3(
             intel_sub_group_2d_block_prefetch_16b_32r16x1c(A, wa, M, wa, (int2)(k + 32, row0));
             intel_sub_group_2d_block_prefetch_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, (k + 32) >> 1));
         }
-        ushort8 a0, a1, a2, a3;
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, row0 + 0),  (ushort *)&a0);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, row0 + 8),  (ushort *)&a1);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, row0 + 16), (ushort *)&a2);
-        intel_sub_group_2d_block_read_16b_8r16x1c(A, wa, M, wa, (int2)(k, row0 + 24), (ushort *)&a3);
+        short16 a01 = gemm_rows16(A, wa, M, k, row0 + 0);
+        short16 a23 = gemm_rows16(A, wa, M, k, row0 + 16);
         ushort16 braw;
         intel_sub_group_2d_block_read_16b_8r16x2c(B_vnni, wb, kh, wb, (int2)(col0, k >> 1), (ushort *)&braw);
         int8 b0 = unpack_e4m3_vnni8(braw.lo);
         int8 b1 = unpack_e4m3_vnni8(braw.hi);
 
-        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b0, acc00);
-        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a0), b1, acc01);
-        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b0, acc10);
-        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a1), b1, acc11);
-        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b0, acc20);
-        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a2), b1, acc21);
-        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b0, acc30);
-        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(a3), b1, acc31);
+        acc00 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b0, acc00);
+        acc01 = intel_sub_group_f16_f16_matrix_mad_k16(a01.lo, b1, acc01);
+        acc10 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b0, acc10);
+        acc11 = intel_sub_group_f16_f16_matrix_mad_k16(a01.hi, b1, acc11);
+        acc20 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b0, acc20);
+        acc21 = intel_sub_group_f16_f16_matrix_mad_k16(a23.lo, b1, acc21);
+        acc30 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b0, acc30);
+        acc31 = intel_sub_group_f16_f16_matrix_mad_k16(a23.hi, b1, acc31);
     }
 
     acc00 *= 256.0f; acc01 *= 256.0f; acc10 *= 256.0f; acc11 *= 256.0f;
