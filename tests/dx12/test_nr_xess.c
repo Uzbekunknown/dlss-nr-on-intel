@@ -3628,6 +3628,59 @@ int main(int argc, char **argv)
 			  1u << 1, 1, FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE, 0);
 	failed += run_ffx(DXGI_FORMAT_R16G16B16A16_FLOAT, "after FSR 3.1, output in COPY_DEST", 1u << 5, 1,
 			  FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE, 0);
+	/* FSR 3.1 shrink: direct typed FP16 UAV path in both UNORDERED_ACCESS and PIXEL_COMPUTE_READ */
+	daemon_settings("{\"render_scale\": 0.5, \"min_extent\": 128}", NULL);
+	{
+		UINT texel;
+		int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel);
+		struct colour_how how = { kind, 0, 0 };
+		uint32_t states[2] = { 1u << 1, (1u << 3) | (1u << 2) };
+		const char *snames[2] = { "after FSR 3.1, shrink direct UAV (UNORDERED_ACCESS)",
+					  "after FSR 3.1, shrink direct UAV (PIXEL_COMPUTE_READ)" };
+		for (int si = 0; si < 2; si++) {
+			D3D12_RESOURCE_STATES held = ffx_state(states[si]);
+			ID3D12Resource *tex = texture(DXGI_FORMAT_R16G16B16A16_FLOAT, 384, 256, texel, fill_colour, &how);
+			ID3D12Resource *out = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, 384, 256, texel, fill_colour, &how,
+							 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, held);
+			ffxContext ctx = ffx_make(FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE);
+			nr.width = 0;
+			config.strength = 1;
+			config.shrink = 1;
+			config.shrink_texture = 1;
+			stand.decline = 0;
+			stand.shrunk_bytes = 192 * 128 * 4;
+			struct ffx_dispatch_upscale d = ffx_upscale(tex, NULL, out, states[si], 1);
+			d.render_size = (struct ffx_dimensions){ 384, 256 };
+			d.upscale_size = (struct ffx_dimensions){ 384, 256 };
+			for (int tries = 0; tries == 0 || (tries < 250 && cut.hello != 2); tries++) {
+				ffxDispatch(&ctx, &d.header);
+				if (submit()) { failed++; break; }
+				Sleep(20);
+			}
+			int before = stand.frames;
+			ffxDispatch(&ctx, &d.header);
+			if (submit()) failed++;
+			stand.shrunk_bytes = 0;
+			D3D12_FEATURE_DATA_FORMAT_SUPPORT caps = { .Format = DXGI_FORMAT_R16G16B16A16_FLOAT };
+			UINT needed = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+			int direct = SUCCEEDED(ID3D12Device_CheckFeatureSupport(gpu.device, D3D12_FEATURE_FORMAT_SUPPORT,
+										&caps, sizeof caps))
+				&& (caps.Support2 & needed) == needed;
+			if (!cut_now || stand.frames != before + 1 || nr.width != 192 || nr.height != 128
+			    || (direct && shrunk.copy != NULL)) {
+				printf("FAIL %s: cut_now=%d frames=%d nr=%ux%u direct=%d copy=%p (%s)\n",
+				       snames[si], cut_now, stand.frames - before, nr.width, nr.height,
+				       direct, (void *)shrunk.copy, cut.said);
+				failed++;
+			} else {
+				printf("ok   %s: %ux%u direct=%d\n", snames[si], nr.width, nr.height, direct);
+			}
+			ffxDestroyContext(&ctx, NULL);
+			ID3D12Resource_Release(out);
+			ID3D12Resource_Release(tex);
+		}
+	}
+	daemon_settings_gone();
 	failed += run_ffx(DXGI_FORMAT_R8G8B8A8_UNORM, "after FSR 3.1, R8G8B8A8_UNORM, non-linear colour", 1u << 1, 1,
 			  FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE, 0);
 	failed += run_ffx(DXGI_FORMAT_B8G8R8A8_UNORM, "after FSR 3.1, B8G8R8A8_UNORM, LDR told linear", 1u << 1, 1, 0, 0);

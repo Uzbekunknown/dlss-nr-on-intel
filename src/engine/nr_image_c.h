@@ -347,6 +347,10 @@ int nr_img_follow_record(struct nr_img_follow *fl, uint64_t motion_addr,
 			 int neural_buf, int previous_buf, int active_buf,
 			 int previous_inner_buf, int inner_buf, int active_pass,
 			 char *err, size_t err_cap);
+int nr_img_follow_record_direct(struct nr_img_follow *fl, uint64_t motion_addr,
+				int neural_buf, int previous_buf, int active_buf,
+				int history_inner_buf, int previous_inner_buf, int inner_buf,
+				int active_pass, char *err, size_t err_cap);
 int nr_img_follow_record_cut(const struct nr_img_follow *fl, struct nr_img_stats *stats,
 			     int inner_buf, char *err, size_t err_cap);
 int nr_img_follow_eval_cut(struct nr_img_follow *fl, struct nr_img_stats *stats,

@@ -3939,7 +3939,7 @@ static int texture_pipelines(void)
 static ID3D12DescriptorHeap *texture_view(ID3D12Resource *frame, const D3D12_RESOURCE_DESC *desc)
 {
 	static const GUID key = { 0x3ccef3ad, 0x3a18, 0x4d3b, { 0xb2, 0x58, 0x32, 0xb3, 0x69, 0xf5, 0xea, 0x28 } };
-	if (!config.shrink_texture || strcmp(upscaler, "XeSS") ||
+	if (!config.shrink_texture ||
 	    desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc->DepthOrArraySize != 1 ||
 	    desc->SampleDesc.Count != 1 || desc->Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
 	    !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !texture_pipelines()) return NULL;
@@ -3963,7 +3963,7 @@ static ID3D12DescriptorHeap *texture_view(ID3D12Resource *frame, const D3D12_RES
 	} else if (FAILED(hr) || !heap || bytes != sizeof heap) return NULL;
 	ID3D12DescriptorHeap_Release(heap);
 	if (!texture_pair.announced) {
-		say("shrink: accessing XeSS's FP16 output directly for SHRINK and SPREAD\n");
+		say("shrink: accessing %s's FP16 output directly for SHRINK and SPREAD\n", upscaler);
 		texture_pair.announced = 1;
 	}
 	return heap;
@@ -4044,8 +4044,13 @@ static void shrink_spread(ID3D12GraphicsCommandList *l, const xess_d3d12_execute
 	ks.other_scale[0] = (float)((double)k->width / shrunk.width);
 	ks.other_scale[1] = (float)((double)k->height / shrunk.height);
 	if (texture) {
+		if (at != write) {
+			add(&b, frame, at, write);
+			flush(l, &b);
+		}
 		texture_dispatch(l, texture, &ks, 1);
-		b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+		if (at != write) add(&b, frame, write, at);
+		else b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
 			.UAV = { .pResource = frame } };
 		add(&b, cut.gpu.input, read, common);
 		add(&b, cut.gpu.output, read, common);
@@ -4175,8 +4180,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	}
 	int prime = config.prime && cut.primed == 0 && !f && variant != CUT_DEFERRED;
 	char why[160];
-	ID3D12DescriptorHeap *texture = shrink && frame_at == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-		? texture_view(frame, &desc) : NULL;
+	ID3D12DescriptorHeap *texture = shrink ? texture_view(frame, &desc) : NULL;
 	if (shrink && !shrink_ready(nr.device, desc.Format, kind, out_width, out_height, texture != NULL)) {
 		cut_said("the output's buffers for shrink could not be made");
 		return NULL;
@@ -4262,10 +4266,14 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 	 * colour into a buffer. Motion offsets still follow the image in the shared input. */
 	ID3D12Resource *copied = shrink ? shrunk.copy : nr.staging;
 	if (texture) {
-		/* Order XeSS's writes before the in-place passes. Both halves use
-		 * UNORDERED_ACCESS and the queue fence orders them across the cut. */
-		b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
-			.UAV = { .pResource = frame } };
+		/* Order the upscaler's writes before the in-place passes. When the output is already
+		 * in UNORDERED_ACCESS, a UAV barrier suffices; otherwise transition in and back so
+		 * both halves leave the texture in `at`. */
+		if (at == write)
+			b.barrier[b.count++] = (D3D12_RESOURCE_BARRIER){ .Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
+				.UAV = { .pResource = frame } };
+		else
+			add(&b, frame, at, write);
 	} else {
 		add(&b, frame, at, source);
 		add(&b, copied, common, dest);
@@ -4343,6 +4351,7 @@ static ID3D12Resource *record_cut(ID3D12GraphicsCommandList *list, const xess_d3
 		bind_cut(l, &k, moving, cut.gpu.input);
 	}
 	add(&b, cut.gpu.input, write, common);
+	if (texture && at != write) add(&b, frame, write, at);
 	if (!texture) add(&b, copied, read, common);
 	if (!f && follow) add(&b, nr.motion[0], read, common);
 	flush(l, &b);

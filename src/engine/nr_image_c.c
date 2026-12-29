@@ -1797,10 +1797,10 @@ static int follow_push(const struct nr_img_follow *fl, uint32_t mode, uint64_t m
 	return 0;
 }
 
-int nr_img_follow_record(struct nr_img_follow *fl, uint64_t motion_addr,
-			 int neural_buf, int previous_buf, int active_buf,
-			 int previous_inner_buf, int inner_buf, int active_pass,
-			 char *err, size_t err_cap)
+int nr_img_follow_record_direct(struct nr_img_follow *fl, uint64_t motion_addr,
+				int neural_buf, int previous_buf, int active_buf,
+				int history_inner_buf, int previous_inner_buf, int inner_buf,
+				int active_pass, char *err, size_t err_cap)
 {
 	if (!fl || fl->pipeline_id < 0) {
 		set_err(err, err_cap, "GPUImageFollower is closed");
@@ -1822,8 +1822,18 @@ int nr_img_follow_record(struct nr_img_follow *fl, uint64_t motion_addr,
 			return -1;
 	}
 	return follow_push(fl, NR_IMG_HIST_INNER, motion_addr,
-			   fl->resampled_buf, previous_inner_buf, inner_buf,
+			   history_inner_buf >= 0 ? history_inner_buf : fl->resampled_buf,
+			   previous_inner_buf, inner_buf,
 			   fl->inner_buf, fl->moved_buf, fl->known_inner_buf, err, err_cap);
+}
+
+int nr_img_follow_record(struct nr_img_follow *fl, uint64_t motion_addr,
+			 int neural_buf, int previous_buf, int active_buf,
+			 int previous_inner_buf, int inner_buf, int active_pass,
+			 char *err, size_t err_cap)
+{
+	return nr_img_follow_record_direct(fl, motion_addr, neural_buf, previous_buf, active_buf,
+					   -1, previous_inner_buf, inner_buf, active_pass, err, err_cap);
 }
 
 static int follow_ensure_active_known(struct nr_img_follow *fl, char *err, size_t err_cap)
@@ -2451,20 +2461,27 @@ static int record_first_pass(struct nr_img_pipe *p, int raw_buf, int width, int 
 		if (nr_img_prep_record_resample(&p->decode, raw_buf, p->active_buf, err, err_cap) != 0)
 			return -1;
 	}
-	int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih && motion_addr == 0ULL) ? 1 : 0;
-	if (!raw_cut) {
+	int same_inner = (p->aw == p->iw && p->ah == p->ih);
+	int raw_cut = (p->raw_mode && same_inner && motion_addr == 0ULL) ? 1 : 0;
+	int reuse_active = (same_inner && (!p->raw_mode || p->change_metric)) ? 1 : 0;
+	if (!raw_cut && !reuse_active) {
 		if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0)
 			return -1;
 	}
 	if (motion_addr != 0ULL) {
-		if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
-						p->follower.resampled_buf, err, err_cap) != 0)
+		int hist_in = reuse_active ? p->previous_neural_buf : -1;
+		int prev_in = reuse_active ? p->previous_active_buf : p->previous_inner_buf;
+		int cur_in = reuse_active ? p->active_buf : p->inner_buf;
+		if (!reuse_active) {
+			if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
+							p->follower.resampled_buf, err, err_cap) != 0)
+				return -1;
+		}
+		if (nr_img_follow_record_direct(&p->follower, motion_addr, p->previous_neural_buf,
+						p->previous_active_buf, p->active_buf,
+						hist_in, prev_in, cur_in, 0, err, err_cap) != 0)
 			return -1;
-		if (nr_img_follow_record(&p->follower, motion_addr, p->previous_neural_buf,
-					 p->previous_active_buf, p->active_buf,
-					 p->previous_inner_buf, p->inner_buf, 0, err, err_cap) != 0)
-			return -1;
-		return nr_img_follow_record_cut(&p->follower, &p->stats, p->inner_buf, err, err_cap);
+		return nr_img_follow_record_cut(&p->follower, &p->stats, cur_in, err, err_cap);
 	}
 	if (cut) {
 		if (raw_cut) {
@@ -2472,7 +2489,9 @@ static int record_first_pass(struct nr_img_pipe *p, int raw_buf, int width, int 
 							     width, height, &p->cfg_crop, p->cfg_fmt,
 							     "cut", err, err_cap);
 		}
-		return nr_img_stats_record_delta(&p->stats, p->inner_buf, p->previous_inner_buf,
+		int cur_in = reuse_active ? p->active_buf : p->inner_buf;
+		int prev_in = reuse_active ? p->previous_active_buf : p->previous_inner_buf;
+		return nr_img_stats_record_delta(&p->stats, cur_in, prev_in,
 						 p->iw, p->ih, 3, "cut", err, err_cap);
 	}
 	return 0;
@@ -2943,28 +2962,38 @@ int nr_img_pipe_process(struct nr_img_pipe *p, int raw_buf, int width, int heigh
 				xmx_abort(); goto fail;
 			}
 		}
-		int raw_cut = (p->raw_mode && p->aw == p->iw && p->ah == p->ih && !follow) ? 1 : 0;
-		if (!raw_cut) {
+		int same_inner = (p->aw == p->iw && p->ah == p->ih);
+		int raw_cut = (p->raw_mode && same_inner && !follow) ? 1 : 0;
+		int reuse_active = (same_inner && (!p->raw_mode || p->change_metric)) ? 1 : 0;
+		if (!raw_cut && !reuse_active) {
 			if (nr_img_prep_record_resample(&p->inner_decode, raw_buf, p->inner_buf, err, err_cap) != 0) {
 				xmx_abort(); goto fail;
 			}
 		}
 		if (follow) {
-			if (nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
-							p->follower.resampled_buf, err, err_cap) != 0 ||
-			    nr_img_follow_record(&p->follower, motion_addr,
-						 p->previous_neural_buf, p->previous_active_buf,
-						 p->active_buf, p->previous_inner_buf,
-						 p->inner_buf, !p->follow_in_compose, err, err_cap) != 0 ||
-			    nr_img_follow_record_cut(&p->follower, &p->stats, p->inner_buf, err, err_cap) != 0) {
+			int hist_in = reuse_active ? p->previous_neural_buf : -1;
+			int prev_in = reuse_active ? p->previous_active_buf : p->previous_inner_buf;
+			int cur_in = reuse_active ? p->active_buf : p->inner_buf;
+			if (!reuse_active &&
+			    nr_img_prep_record_resample(&p->history_resize, p->previous_neural_buf,
+							p->follower.resampled_buf, err, err_cap) != 0) {
+				xmx_abort(); goto fail;
+			}
+			if (nr_img_follow_record_direct(&p->follower, motion_addr,
+							p->previous_neural_buf, p->previous_active_buf,
+							p->active_buf, hist_in, prev_in,
+							cur_in, !p->follow_in_compose, err, err_cap) != 0 ||
+			    nr_img_follow_record_cut(&p->follower, &p->stats, cur_in, err, err_cap) != 0) {
 				xmx_abort(); goto fail;
 			}
 		} else if (p->history_frames > 0) {
+			int cur_in = reuse_active ? p->active_buf : p->inner_buf;
+			int prev_in = reuse_active ? p->previous_active_buf : p->previous_inner_buf;
 			int drc = raw_cut
 				? nr_img_stats_record_raw_delta(&p->stats, raw_buf, p->previous_raw_buf,
 								width, height, &crop, vk_format,
 								"cut", err, err_cap)
-				: nr_img_stats_record_delta(&p->stats, p->inner_buf, p->previous_inner_buf,
+				: nr_img_stats_record_delta(&p->stats, cur_in, prev_in,
 							    p->iw, p->ih, 3, "cut", err, err_cap);
 			if (drc != 0) {
 				xmx_abort(); goto fail;

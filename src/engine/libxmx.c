@@ -4190,6 +4190,7 @@ static struct {
 	VkCommandBuffer cb[MAX_BATCH]; int cl_id_plus1[MAX_BATCH]; unsigned char owned[MAX_BATCH]; int n, passes;
 	VkCommandBuffer spare[MAX_BATCH]; int spares;
 	VkQueryPool stamps; float period;
+	double last_cl_ms;
 } batch;
 
 /* Parts that were cut and are not pending go back to the spares. */
@@ -4245,6 +4246,8 @@ int xmx_batch_graph(int id)
 	batch.passes += graphs[id].passes;
 	return 0;
 }
+
+static double frame_ms(void);
 
 static int submit_vk_slice(const VkCommandBuffer *cbs, int count,
 			   VkSemaphore wait_sem, int wait_tl, uint64_t wait_val,
@@ -4319,10 +4322,12 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 				wait_consumed = 1;
 			}
 			if (cl_sync_shadows_in()) { batch_clear(); return -1; }
+			double cl_t0 = frame_ms();
 			if (nr_cl_graph_run(batch.cl_id_plus1[i] - 1) < 0) {
 				batch_clear();
 				FAIL(nr_cl_error(), -1);
 			}
+			batch.last_cl_ms = frame_ms() - cl_t0;
 			if (cl_sync_shadows_out()) { batch_clear(); return -1; }
 			i++;
 		} else {
@@ -4561,15 +4566,20 @@ static int delta_value(const uint32_t w[3], unsigned long long elements, unsigne
 	return w[2] == 3 || (decide && fabs(v - threshold) <= bound) ? -1 : 0;
 }
 
-/* The second submission, its history decided: pre, the network and post, then the release. */
-int xmx_frame_second(const struct xmx_frame_args *f, int history, struct xmx_frame_result *out)
+/* The second submission, its history decided: pre (unless speculatively run in the first
+ * submission for an OpenCL graph), the network and post, then the release. */
+static int frame_second_impl(const struct xmx_frame_args *f, int history, int pre_done,
+			     struct xmx_frame_result *out)
 {
 	if (!f || !out) FAIL("no frame", 0);
 	if (g.recording || batch.n) FAIL("a frame cannot run inside a recording or a submission", 0);
 	out->status = out->change_exact = 0;      /* after a status 3, the caller decided the history */
 	out->change = NAN;
 	int h = out->history = history ? 1 : 0;
-	if (batch_add_graph(f->pre[h]) || batch_add_graph(f->net) || batch_add_graph(f->post[h])) return -1;
+	int skipped_pre = (pre_done == h);
+	batch.last_cl_ms = 0.0;
+	if ((!skipped_pre && batch_add_graph(f->pre[h])) || batch_add_graph(f->net) || batch_add_graph(f->post[h]))
+		return -1;
 	if (f->a >= 0 && (frame_handover(1, f) || batch_add(frame_cb[1], 0))) { batch_clear(); return -1; }
 	double t0 = frame_ms();
 	if (xmx_batch_submit(-1, 0, f->signal, f->signal_value) < 0) return -1;
@@ -4582,10 +4592,28 @@ int xmx_frame_second(const struct xmx_frame_args *f, int history, struct xmx_fra
 		if (read_words(f->change, w, 3)) return -1;
 		if (delta_value(w, f->change_elements, f->change_count, 0, 0.0, &out->change) < 0) out->change_exact = 1;
 	}
-	return xmx_timestamps(out->stamps, 4);
+	if (xmx_timestamps(out->stamps, 4)) return -1;
+	if (skipped_pre) {
+		double pre_ns = out->stamps[1] - out->stamps[0];
+		double net_ns = batch.last_cl_ms * 1e6;
+		if (pre_ns < 0.0) pre_ns = 0.0;
+		if (net_ns < 0.0) net_ns = 0.0;
+		out->stamps[1] = out->stamps[2] - net_ns;
+		out->stamps[0] = out->stamps[1] - pre_ns;
+		out->first_ms -= pre_ns / 1e6;
+		if (out->first_ms < 0.0) out->first_ms = 0.0;
+	}
+	return 0;
 }
 
-/* A whole frame: the first submission, the bars' check, the cut test's decision, the second. */
+int xmx_frame_second(const struct xmx_frame_args *f, int history, struct xmx_frame_result *out)
+{
+	return frame_second_impl(f, history, -1, out);
+}
+
+/* A whole frame: the first submission, the bars' check, the cut test's decision, the second.
+ * For OpenCL network graphs, speculatively chain the predicted `pre[h_spec]` onto the first
+ * Vulkan submission (saves one Vulkan submit + CPU fence wait on every steady frame). */
 int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 {
 	if (!f || !out) FAIL("no frame", 0);
@@ -4595,6 +4623,15 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 	if (g.prof) FAIL("a profiled frame is submitted alone", 0);
 	if (f->a >= 0 && (frame_handover(0, f) || batch_add(frame_cb[0], 0))) { batch_clear(); return -1; }
 	if (batch_add_graph(f->first)) return -1;
+	int spec_pre = -1;
+	if (f->net >= 0 && f->net < MAX_GRAPHS && graphs[f->net].cl_id_plus1 > 0 && batch.n < MAX_BATCH) {
+		int h_spec = (f->temporal && f->history_frames > 0 && f->game_reset != 1) ? 1 : 0;
+		int pid = f->pre[h_spec];
+		if (pid >= 0 && pid < MAX_GRAPHS && graphs[pid].commands != VK_NULL_HANDLE) {
+			if (batch_add_graph(pid)) return -1;
+			spec_pre = h_spec;
+		}
+	}
 	double t0 = frame_ms();
 	if (xmx_batch_submit(f->wait, f->wait_value, -1, 0) < 0) return -1;
 	out->stage = 1;
@@ -4635,7 +4672,7 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 		}
 		history = f->temporal && f->history_frames > 0 && out->cut <= f->cut_limit && f->game_reset != 1;
 	}
-	return xmx_frame_second(f, history, out);
+	return frame_second_impl(f, history, spec_pre, out);
 }
 
 /* ---- The steady frame's pipe in C (2026-11-28) ---------------------------------------------

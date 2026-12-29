@@ -1194,7 +1194,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_G
 #ifdef SPREAD_TEXTURE
     // One thread owns each output pixel. All neighbour reads are from the
     // two immutable low-resolution buffers, never from other output pixels.
-    scene_output[output_base + id.xy] = f16tof32(f32tof16(c));
+    // Skip redundant UAV writes on unchanged non-negative pixels.
+    if (changed || any(c.rgb < 0))
+        scene_output[output_base + id.xy] = f16tof32(f32tof16(c));
 #else
     store_texel(at, c);
 #endif
