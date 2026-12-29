@@ -128,6 +128,7 @@ enum {
 	K_FFN_STEM,
 	K_FFN_MERGE,
 	K_FFN_BRANCHED,
+	K_FFN_SPLIT_C512,
 	K_FFN_MIX_C64,
 	K_FFN_MIX_C128,
 	K_WB_REG,
@@ -196,7 +197,7 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"gemm_fp16", "gemm_residual_fp16", "gemm_residual_rev_fp16",
 	"gemm_e4m3", "gemm_e4m3_64x32", "gemm_e4m3_rev", "splitk_reduce",
 	"gemm_qkv_vit_e4m3", "gemm_qkv_vit_e4m3_64x32", "gemm_qkv_win_fp16", "gemm_qkv_win_e4m3",
-	"ffn_fused_c32", "ffn_fused_stem", "ffn_fused_merge", "ffn_fused_branched",
+	"ffn_fused_c32", "ffn_fused_stem", "ffn_fused_merge", "ffn_fused_branched", "ffn_split_c512",
 	"ffn_mix_c64", "ffn_mix_c128",
 	"window_block_c32_reg", "window_block_c32_pool", "window_block_c32_head",
 	"mega_stem_window_pool", "mega_merge_window_head", "mega_ffn_window_c32",
@@ -375,6 +376,7 @@ static int kernel_uses_256_grf(int kid)
 	case K_FFN_C32:
 	case K_FFN_MERGE:
 	case K_FFN_BRANCHED:
+	case K_FFN_SPLIT_C512:
 	case K_FFN_MIX_C128:
 	case K_GEMM_I8_B32X64:
 	case K_GEMM_I8_B32X64_QUP:
@@ -1280,6 +1282,7 @@ static int arg_is_write_only(int kid, int idx)
 	case K_FFN_MERGE:
 		return idx == 6;
 	case K_FFN_BRANCHED:
+	case K_FFN_SPLIT_C512:
 		return idx == 3;
 	case K_FFN_MIX_C64:
 	case K_FFN_MIX_C128:
@@ -2700,7 +2703,8 @@ static void optimize_fast_xve_graph(void)
 }
 
 /* Exact-mode pass: fuse C32->C64 downsample projection into the adjacent
- * 8-row C=32 mega_ffn_window_c32_pool kernel, avoiding the intermediate pool DRAM pass. */
+ * 8-row C=32 mega_ffn_window_c32_pool kernel, and fuse C=512 Split FFN pairs
+ * (batched 64->256 gate + 256->64 E4M3) to eliminate intermediate DRAM passes. */
 static void fuse_exact_transitions(void)
 {
 	if (cl.no_e4m3) return;
@@ -2726,6 +2730,34 @@ static void fuse_exact_transitions(void)
 				if (cl.profile)
 					snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
 						 "%dx%d ffn+wb+down", a[13].v.i32, a[14].v.i32);
+			}
+		} else if (id == K_GEMM_FP16 && cl.rec_nodes[i].gws[2] == 8 &&
+			   a[4].v.i32 == 256 && a[5].v.i32 == 64 && a[6].v.i32 == 64 &&
+			   a[7].v.i32 == 64 * 256 && a[8].v.i32 == 256 && a[9].v.i32 == 512 &&
+			   a[10].v.i32 == 256 && a[11].v.i32 == 2048 &&
+			   a[12].v.i32 == 0 && a[13].v.i32 == 0 && a[14].v.i32 == 0 &&
+			   a[15].v.u32 == 0x1200u &&
+			   !cl.rec_nodes[i + 1].is_copy &&
+			   cl.rec_nodes[i + 1].kid == K_GEMM_FP16 && cl.rec_nodes[i + 1].gws[2] == 8) {
+			int M = a[3].v.i32;
+			if (M >= 8 && b[0].buf_id == a[2].buf_id && b[3].v.i32 == M &&
+			    b[4].v.i32 == 64 && b[5].v.i32 == 256 && b[6].v.i32 == 256 &&
+			    b[7].v.i32 == 256 * 64 && b[8].v.i32 == 64 && b[9].v.i32 == 2048 &&
+			    b[10].v.i32 == 64 && b[11].v.i32 == 512 &&
+			    b[12].v.i32 == 0 && b[13].v.i32 == 0 && b[14].v.i32 == 0 &&
+			    b[15].v.u32 == 0x1100u &&
+			    buf_dead_after(i + 2, a[2].buf_id)) {
+				struct cl_arg fa[5] = { a[0], a[1], b[1], b[2], A_I32(M) };
+				cl_kernel ck = clone_with_args(K_FFN_SPLIT_C512, 5, fa);
+				if (ck) {
+					merge_nodes(i, i + 1, K_FFN_SPLIT_C512, ck,
+						    (size_t)((M + 127) / 128) * 128u, 128u, 5, fa);
+					cl.rec_nodes[i].dim = 2;
+					cl.rec_nodes[i].gws[1] = 8u;
+					if (cl.profile)
+						snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
+							 "M=%d C=512 split", M);
+				}
 			}
 		}
 	}

@@ -1859,6 +1859,71 @@ kernel void ffn_fused_branched(
     #undef STBH2
 }
 
+/* Fused C=512 Split FFN (8 independent groups of C_in=64 -> H=256 (gate only!) -> C_out=64 (E4M3)):
+ * eliminates the 2048-col FP16 hidden intermediate DRAM write+read between the two batched gemm_fp16 calls.
+ * 8 SGs/WG = 128 rows/WG per group; each SG owns 16 rows x 64 outputs. */
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void ffn_split_c512(
+    global half *X, global half *W1, global half *W2, global half *Out, int M)
+{
+    int sg = get_sub_group_id();
+    int row0 = (get_group_id(0) * 8 + sg) * 16;
+    int g = get_group_id(1);
+    if (row0 >= M) return;
+
+    int col_base = g * 64;
+    global half *W1g = W1 + (size_t)g * 64u * 256u;
+    global half *W2g = W2 + (size_t)g * 256u * 64u;
+
+    ushort16 x[4];
+    intel_sub_group_2d_block_read_16b_16r16x2c(X, 1024, M, 1024, (int2)(col_base,      row0), (ushort *)&x[0]);
+    intel_sub_group_2d_block_read_16b_16r16x2c(X, 1024, M, 1024, (int2)(col_base + 32, row0), (ushort *)&x[2]);
+
+    float8 o0[4] = {0}, o1[4] = {0};
+    for (int hc = 0; hc < 256; hc += 32) {
+        float8 h00 = 0.0f, h01 = 0.0f, h10 = 0.0f, h11 = 0.0f;
+        #pragma unroll
+        for (int k16 = 0; k16 < 4; ++k16) {
+            uint16 w1k;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W1g, 512, 64, 512, (int2)(hc, k16 * 16), (uint *)&w1k);
+            short8 a0 = as_short8(x[k16].lo);
+            short8 a1 = as_short8(x[k16].hi);
+            h00 = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(w1k.lo), h00);
+            h01 = intel_sub_group_f16_f16_matrix_mad_k16(a0, as_int8(w1k.hi), h01);
+            h10 = intel_sub_group_f16_f16_matrix_mad_k16(a1, as_int8(w1k.lo), h10);
+            h11 = intel_sub_group_f16_f16_matrix_mad_k16(a1, as_int8(w1k.hi), h11);
+        }
+        /* Node 0 has flags=0x1200 (gate only, NO E4M3). */
+        short8 g0[2] = { as_short8(gate_half8(h00)), as_short8(gate_half8(h01)) };
+        short8 g1[2] = { as_short8(gate_half8(h10)), as_short8(gate_half8(h11)) };
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            uint16 w2a, w2b;
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, 128, 256, 128, (int2)(0,  hc + p * 16), (uint *)&w2a);
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c(W2g, 128, 256, 128, (int2)(32, hc + p * 16), (uint *)&w2b);
+            o0[0] = intel_sub_group_f16_f16_matrix_mad_k16(g0[p], as_int8(w2a.lo), o0[0]);
+            o0[1] = intel_sub_group_f16_f16_matrix_mad_k16(g0[p], as_int8(w2a.hi), o0[1]);
+            o0[2] = intel_sub_group_f16_f16_matrix_mad_k16(g0[p], as_int8(w2b.lo), o0[2]);
+            o0[3] = intel_sub_group_f16_f16_matrix_mad_k16(g0[p], as_int8(w2b.hi), o0[3]);
+            o1[0] = intel_sub_group_f16_f16_matrix_mad_k16(g1[p], as_int8(w2a.lo), o1[0]);
+            o1[1] = intel_sub_group_f16_f16_matrix_mad_k16(g1[p], as_int8(w2a.hi), o1[1]);
+            o1[2] = intel_sub_group_f16_f16_matrix_mad_k16(g1[p], as_int8(w2b.lo), o1[2]);
+            o1[3] = intel_sub_group_f16_f16_matrix_mad_k16(g1[p], as_int8(w2b.hi), o1[3]);
+        }
+    }
+
+    k_store_h32_2d(Out, 512, M, col_base,      row0,
+                   as_ushort8(convert_half8_rte(e4m3_8(o0[0]))), as_ushort8(convert_half8_rte(e4m3_8(o0[1]))));
+    k_store_h32_2d(Out, 512, M, col_base + 32, row0,
+                   as_ushort8(convert_half8_rte(e4m3_8(o0[2]))), as_ushort8(convert_half8_rte(e4m3_8(o0[3]))));
+    if (row0 + 8 < M) {
+        k_store_h32_2d(Out, 512, M, col_base,      row0 + 8,
+                       as_ushort8(convert_half8_rte(e4m3_8(o1[0]))), as_ushort8(convert_half8_rte(e4m3_8(o1[1]))));
+        k_store_h32_2d(Out, 512, M, col_base + 32, row0 + 8,
+                       as_ushort8(convert_half8_rte(e4m3_8(o1[2]))), as_ushort8(convert_half8_rte(e4m3_8(o1[3]))));
+    }
+}
+
 #endif
 
 /* Exchange one strip of eight rows between the 32-channel branches in
