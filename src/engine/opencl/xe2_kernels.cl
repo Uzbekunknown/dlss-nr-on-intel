@@ -15,6 +15,22 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL FP_CONTRACT OFF
 
+#ifdef NR_HAS_M8K32
+void __builtin_IB_subgroup_block_write_flat_u16_m8k32v1(long base, int width_1, int height_1, int pitch_1, int2 at, ushort16 v);
+inline void k_store_h32_2d(global half *base, int cols, int rows, int col, int row, ushort8 lo, ushort8 hi) {
+    int wb = cols * 2 - 1;
+    __builtin_IB_subgroup_block_write_flat_u16_m8k32v1((long)base, wb, rows - 1, wb, (int2)(col, row),
+        (ushort16)(lo.s0, hi.s0, lo.s1, hi.s1, lo.s2, hi.s2, lo.s3, hi.s3,
+                   lo.s4, hi.s4, lo.s5, hi.s5, lo.s6, hi.s6, lo.s7, hi.s7));
+}
+#else
+inline void k_store_h32_2d(global half *base, int cols, int rows, int col, int row, ushort8 lo, ushort8 hi) {
+    int wb = cols * 2;
+    intel_sub_group_2d_block_write_16b_8r16x1c(base, wb, rows, wb, (int2)(col,      row), (ushort *)&lo);
+    intel_sub_group_2d_block_write_16b_8r16x1c(base, wb, rows, wb, (int2)(col + 16, row), (ushort *)&hi);
+}
+#endif
+
 #define COSINE_NORM_FLOOR 0.00006198883056640625f
 #define COSINE_NORM_FLOOR_H ((half)0.00006198883056640625h)
 #define VIT_ROOT 5.65625f
@@ -136,6 +152,30 @@ inline float8 gate_8(float8 x) {
 inline half8 publish_half8(half8 y) {
 #ifdef NO_E4M3
     return clamp(y, (half8)(-448.0h), (half8)(448.0h));
+#elif defined(NR_HAS_M8K32)
+    half8 m, r;
+    ushort8 e, o;
+#define KE_R4(L) L("0") L("1") L("2") L("3")
+#define KE_MIN(i)   "min (M1_NM, 32) %0(" i ",0)<1> (abs)%1(" i ",0)<1;1,0> 0x5f00:hf\n"
+#define KE_EXP(i)   "and (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 0x7c00:uw\n"
+#define KE_MAX(i)   "max (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x2400:uw\n"
+#define KE_MAGIC(i) "add (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x1e00:uw\n"
+#define KE_ADD(i)   "add (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> %2(" i ",0)<1;1,0>\n"
+#define KE_SUB(i)   "add (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> (-)%2(" i ",0)<1;1,0>\n"
+#define KE_SIGN(i)  "bfn.xD8 (M1_NM, 32) %0(" i ",0)<1> 0x8000:uw %2(" i ",0)<1;1,0> %1(" i ",0)<1;1,0>\n"
+    __asm__(KE_R4(KE_MIN) : "=rw"(m) : "rw"(y));
+    __asm__(KE_R4(KE_EXP) KE_R4(KE_MAX) KE_R4(KE_MAGIC) : "=rw"(e) : "rw"(as_ushort8(m)));
+    __asm__(KE_R4(KE_ADD) KE_R4(KE_SUB) : "=rw"(r) : "rw"(m), "rw"(as_half8(e)));
+    __asm__(KE_R4(KE_SIGN) : "=rw"(o) : "rw"(as_ushort8(r)), "rw"(as_ushort8(y)));
+#undef KE_R4
+#undef KE_MIN
+#undef KE_EXP
+#undef KE_MAX
+#undef KE_MAGIC
+#undef KE_ADD
+#undef KE_SUB
+#undef KE_SIGN
+    return as_half8(o);
 #else
     half8 mag = min(fabs(y), (half8)(448.0h));
     ushort8 expbits = as_ushort8(mag) & (ushort8)(0x7c00);
@@ -1071,8 +1111,7 @@ inline void qkv_epilogue_strip(
         size_t base_row = ((size_t)win * (size_t)heads + (size_t)head) * (size_t)tokens + (size_t)tok0;
         global half *dp = dst + base_row * 32u;
         ushort8 u0 = as_ushort8(out0), u1 = as_ushort8(out1);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(0,  0), (ushort *)&u0);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, 64, 8, 64, (int2)(16, 0), (ushort *)&u1);
+        k_store_h32_2d(dp, 32, 8, 0, 0, u0, u1);
     } else {
         half a0[8] = { out0.s0, out0.s1, out0.s2, out0.s3, out0.s4, out0.s5, out0.s6, out0.s7 };
         half a1[8] = { out1.s0, out1.s1, out1.s2, out1.s3, out1.s4, out1.s5, out1.s6, out1.s7 };
@@ -1739,16 +1778,16 @@ kernel void ffn_fused_branched(
     }
 
     int col_base = g * 32;
-    ushort8 h;
-    #define STBH(v, rm, cn) do { \
+    #define STBH2(va, vb, rm) do { \
         if (tile_m + (rm) < M) { \
-            h = as_ushort8(convert_half8_rte(e4m3_8(v))); \
-            intel_sub_group_2d_block_write_16b_8r16x1c(Out, wout, M, wout, (int2)(col_base + (cn), tile_m + (rm)), (ushort *)&h); \
+            ushort8 ha_ = as_ushort8(convert_half8_rte(e4m3_8(va))); \
+            ushort8 hb_ = as_ushort8(convert_half8_rte(e4m3_8(vb))); \
+            k_store_h32_2d(Out, G * 32, M, col_base, tile_m + (rm), ha_, hb_); \
         } \
     } while (0)
-    STBH(out00, 0, 0); STBH(out01, 0, 16); STBH(out10, 8, 0); STBH(out11, 8, 16);
-    STBH(out20, 16, 0); STBH(out21, 16, 16); STBH(out30, 24, 0); STBH(out31, 24, 16);
-    #undef STBH
+    STBH2(out00, out01, 0); STBH2(out10, out11, 8);
+    STBH2(out20, out21, 16); STBH2(out30, out31, 24);
+    #undef STBH2
 }
 
 #endif
@@ -1850,8 +1889,7 @@ kernel void NAME( \
         if (epi != 0u) { acc0 = apply_epi_8(epi, acc0); acc1 = apply_epi_8(epi, acc1); } \
         if ((flags & 0x1000u) != 0u) { \
             ushort8 o0 = as_ushort8(convert_half8_rte(acc0)), o1 = as_ushort8(convert_half8_rte(acc1)); \
-            intel_sub_group_2d_block_write_16b_8r16x1c((global half *)Out_raw, pitch, M, pitch, (int2)(col_base, row0), (ushort *)&o0); \
-            intel_sub_group_2d_block_write_16b_8r16x1c((global half *)Out_raw, pitch, M, pitch, (int2)(col_base + 16, row0), (ushort *)&o1); \
+            k_store_h32_2d((global half *)Out_raw, C_DIM, M, col_base, row0, o0, o1); \
         } else { \
             uint8 o0 = as_uint8(acc0), o1 = as_uint8(acc1); \
             intel_sub_group_2d_block_write_32b_8r16x1c((global float *)Out_raw, pitch * 2, M, pitch * 2, (int2)(col_base, row0), (uint *)&o0); \
@@ -2065,8 +2103,7 @@ inline void write_half_c32(global half *row, int wx0, int W, ushort8 lo, ushort8
         intel_sub_group_block_write_us8(dst, data.s08192a3b);
         intel_sub_group_block_write_us8(dst + 128, data.s4c5d6e7f);
     } else {
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, 64, W, 64, (int2)(0, wx0), (ushort *)&lo);
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, 64, W, 64, (int2)(16, wx0), (ushort *)&hi);
+        k_store_h32_2d(row, 32, W, 0, wx0, lo, hi);
     }
 }
 
@@ -2624,8 +2661,7 @@ kernel void NAME( \
     if (narrow) { \
         global half *row = ((global half *)Target_raw) + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
         ushort8 o0 = as_ushort8(convert_half8_rte(res0)), o1 = as_ushort8(convert_half8_rte(res1)); \
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q,      wx0), (ushort *)&o0); \
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q + 16, wx0), (ushort *)&o1); \
+        k_store_h32_2d(row, C_DIM, W, col_q, wx0, o0, o1); \
     } else { \
         global float *row = ((global float *)Target_raw) + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
         uint8 o0 = as_uint8(res0), o1 = as_uint8(res1); \
@@ -2646,8 +2682,7 @@ kernel void NAME( \
         global half *row = SkipOut + (size_t)wy * (size_t)W * (size_t)(C_DIM); \
         ushort8 o0 = as_ushort8(convert_half8_rte(e4m3_8(res0))); \
         ushort8 o1 = as_ushort8(convert_half8_rte(e4m3_8(res1))); \
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q,      wx0), (ushort *)&o0); \
-        intel_sub_group_2d_block_write_16b_8r16x1c(row, (C_DIM) * 2, W, (C_DIM) * 2, (int2)(col_q + 16, wx0), (ushort *)&o1); \
+        k_store_h32_2d(row, C_DIM, W, col_q, wx0, o0, o1); \
     } \
     barrier(CLK_LOCAL_MEM_FENCE); \
     int pair = sub >> 1; \
@@ -2765,8 +2800,7 @@ kernel void window_attention(
         ushort8 o0 = as_ushort8(convert_half8_rte(e4m3_8(ctx0)));
         ushort8 o1 = as_ushort8(convert_half8_rte(e4m3_8(ctx1)));
         int pitch = channels * 2;
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, pitch, 64, pitch, (int2)(head * 32,      sub * 8), (ushort *)&o0);
-        intel_sub_group_2d_block_write_16b_8r16x1c(dp, pitch, 64, pitch, (int2)(head * 32 + 16, sub * 8), (ushort *)&o1);
+        k_store_h32_2d(dp, channels, 64, head * 32, sub * 8, o0, o1);
     } else {
         global float *dp = ((global float *)Out_raw) + base;
         uint8 o0 = as_uint8(ctx0), o1 = as_uint8(ctx1);
@@ -2923,8 +2957,7 @@ kernel void global_attention(
 #endif
     int pitch = heads * 64;
     ushort8 u0 = as_ushort8(o0), u1 = as_ushort8(o1);
-    intel_sub_group_2d_block_write_16b_8r16x1c(Out, pitch, rows, pitch, (int2)(head * 32,      row0), (ushort *)&u0);
-    intel_sub_group_2d_block_write_16b_8r16x1c(Out, pitch, rows, pitch, (int2)(head * 32 + 16, row0), (ushort *)&u1);
+    k_store_h32_2d(Out, heads * 32, rows, head * 32, row0, u0, u1);
 }
 
 
