@@ -5456,7 +5456,8 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 		if (inflight_now) async.inflight_has_motion = 0;
 	}
 	int will_apply = (async.ready_valid || (do_harvest && !harvest_discard)) && config.strength > 0;
-	if (!do_launch && !do_harvest && !will_apply && !p->resetHistory) {
+	int track_inflight_needed = has_motion && async.inflight_has_motion && cut.last && !p->resetHistory;
+	if (!do_launch && !do_harvest && !will_apply && !p->resetHistory && !track_inflight_needed) {
 		async.frames_since_launch++;
 		async.carried++;
 		return 1;
@@ -5503,9 +5504,7 @@ static int record_async(ID3D12GraphicsCommandList *list, const xess_d3d12_execut
 	if (has_motion) {
 		if (async.ready_valid && async.has_motion)
 			track_opts |= NR_OPTION_ASYNC_STEP_READY;
-		if ((do_harvest && !harvest_discard && harvest_tracked)
-		    || (inflight_now && async.inflight_has_motion)
-		    || (do_launch && !do_harvest && async.inflight_has_motion && cut.last && !p->resetHistory))
+		if ((do_harvest && !harvest_discard && harvest_tracked) || track_inflight_needed)
 			track_opts |= NR_OPTION_ASYNC_STEP_INFLIGHT;
 	}
 	if (has_motion && (track_opts & (NR_OPTION_ASYNC_STEP_READY | NR_OPTION_ASYNC_STEP_INFLIGHT))) {
