@@ -64,6 +64,7 @@ inline half8 half_barrier8(float8 x) {
     return convert_half8_rte(x);
 }
 #else
+#ifdef NR_HAS_M8K32
 inline float half_round(float x) {
     return convert_float(sub_group_shuffle(convert_half_rte(x), get_sub_group_local_id()));
 }
@@ -81,6 +82,70 @@ inline half8 half_barrier8(float8 x) {
         sub_group_shuffle(h.s6, lane),
         sub_group_shuffle(h.s7, lane));
 }
+
+inline half8 k_mul_h8(half8 a, half8 b) {
+    half8 r;
+    __asm__("mul (M1_NM, 32) %0(0,0)<1> %1(0,0)<1;1,0> %2(0,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(1,0)<1> %1(1,0)<1;1,0> %2(1,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(2,0)<1> %1(2,0)<1;1,0> %2(2,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(3,0)<1> %1(3,0)<1;1,0> %2(3,0)<1;1,0>\n"
+            : "=rw"(r) : "rw"(a), "rw"(b));
+    return r;
+}
+
+inline half8 k_mul_h8_s(half8 a, half s) {
+    half8 r;
+    half2 ss;
+    __asm__("mov (M1_NM, 32) %1(0,0)<1> %3(0,0)<0;1,0>\n"
+            "mul (M1_NM, 32) %0(0,0)<1> %2(0,0)<1;1,0> %1(0,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(1,0)<1> %2(1,0)<1;1,0> %1(0,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(2,0)<1> %2(2,0)<1;1,0> %1(0,0)<1;1,0>\n"
+            "mul (M1_NM, 32) %0(3,0)<1> %2(3,0)<1;1,0> %1(0,0)<1;1,0>\n"
+            : "=rw"(r), "=rw"(ss) : "rw"(a), "rw"(s));
+    return r;
+}
+
+inline half8 k_bcast_even8(half rl) {
+    half8 r;
+    __asm__("mov (M1_NM, 32) %0(0,0)<1> %1(0,0)<2;16,0>\n"
+            "mov (M1_NM, 32) %0(1,0)<1> %1(0,4)<2;16,0>\n"
+            "mov (M1_NM, 32) %0(2,0)<1> %1(0,8)<2;16,0>\n"
+            "mov (M1_NM, 32) %0(3,0)<1> %1(0,12)<2;16,0>\n"
+            : "=rw"(r) : "rw"(rl));
+    return r;
+}
+
+inline half8 k_bcast_seq8(half rl) {
+    half8 r;
+    __asm__("mov (M1_NM, 32) %0(0,0)<1> %1(0,0)<1;16,0>\n"
+            "mov (M1_NM, 32) %0(1,0)<1> %1(0,2)<1;16,0>\n"
+            "mov (M1_NM, 32) %0(2,0)<1> %1(0,4)<1;16,0>\n"
+            "mov (M1_NM, 32) %0(3,0)<1> %1(0,6)<1;16,0>\n"
+            : "=rw"(r) : "rw"(rl));
+    return r;
+}
+#else
+inline float half_round(float x) {
+    return convert_float(sub_group_shuffle(convert_half_rte(x), get_sub_group_local_id()));
+}
+
+inline half8 half_barrier8(float8 x) {
+    uint lane = get_sub_group_local_id();
+    half8 h = convert_half8_rte(x);
+    return (half8)(
+        sub_group_shuffle(h.s0, lane),
+        sub_group_shuffle(h.s1, lane),
+        sub_group_shuffle(h.s2, lane),
+        sub_group_shuffle(h.s3, lane),
+        sub_group_shuffle(h.s4, lane),
+        sub_group_shuffle(h.s5, lane),
+        sub_group_shuffle(h.s6, lane),
+        sub_group_shuffle(h.s7, lane));
+}
+
+inline half8 k_mul_h8(half8 a, half8 b) { return a * b; }
+inline half8 k_mul_h8_s(half8 a, half s) { return a * s; }
+#endif
 #endif
 
 inline half shuf_xor_h(half x, uint mask) {
@@ -299,11 +364,15 @@ inline half8 cosine_rcp_8_h(half8 h0v, half8 h1v) {
     half t = (b2 ? t1 : t0) + shuf_xor_h(b2 ? t0 : t1, 2u);
     half nl = max(t + shuf_xor_h(t, 1u), COSINE_NORM_FLOOR_H);
     half rl = convert_half_rte(rsqrt(convert_float(nl)));
+#if !defined(NO_E4M3) && defined(NR_HAS_M8K32)
+    return k_bcast_even8(rl);
+#else
     return (half8)(
         sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 2),
         sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 6),
         sub_group_broadcast(rl, 8), sub_group_broadcast(rl, 10),
         sub_group_broadcast(rl, 12), sub_group_broadcast(rl, 14));
+#endif
 }
 
 #ifdef NO_E4M3
@@ -369,6 +438,11 @@ inline half8 inv_half_reduce_sum8(float8 v) {
     float q0 = b1 ? o1 : o0, r0 = b1 ? o0 : o1;
     float s = q0 + sub_group_shuffle_xor(r0, 1u);
     s = s + sub_group_shuffle_xor(s, 8u);
+#ifdef NR_HAS_M8K32
+    half h = sub_group_shuffle(convert_half_rte(s), lane);
+    half rl = convert_half_rte(1.0f / convert_float(h));
+    return k_bcast_seq8(rl);
+#else
     half h = sub_group_shuffle(convert_half_rte(s), lane);
     half rl = convert_half_rte(1.0f / convert_float(h));
     return (half8)(
@@ -376,6 +450,7 @@ inline half8 inv_half_reduce_sum8(float8 v) {
         sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
         sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+#endif
 }
 #endif
 
@@ -393,11 +468,15 @@ inline half8 vit_rcp_8_h(half8 h0v, half8 h1v) {
         vit_partial_h(h0v.s4, h1v.s4), vit_partial_h(h0v.s5, h1v.s5),
         vit_partial_h(h0v.s6, h1v.s6), vit_partial_h(h0v.s7, h1v.s7));
     half rl = convert_half_rte(1.0f / sqrt(convert_float(nl)));
+#if !defined(NO_E4M3) && defined(NR_HAS_M8K32)
+    return k_bcast_seq8(rl);
+#else
     return (half8)(
         sub_group_broadcast(rl, 0), sub_group_broadcast(rl, 1),
         sub_group_broadcast(rl, 2), sub_group_broadcast(rl, 3),
         sub_group_broadcast(rl, 4), sub_group_broadcast(rl, 5),
         sub_group_broadcast(rl, 6), sub_group_broadcast(rl, 7));
+#endif
 }
 
 inline half8 window_weight_h8(float8 logit) {
@@ -447,11 +526,32 @@ inline half vit_weight_h1(float logit) {
 }
 
 inline half8 vit_weight_h8(float8 logit) {
+#if !defined(NO_E4M3) && defined(NR_HAS_M8K32)
+    half8 h = convert_half8_rte(logit);
+    half8 aff;
+    ushort8 out;
+#define KV_R4(L) L("0") L("1") L("2") L("3")
+#define KV_MAD(i) "mad (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 0x2dbb:hf 0x3ed6:hf\n"
+#define KV_MAX(i) "max (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x3dc2:hf\n"
+#define KV_MIN(i) "min (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x3fe9:hf\n"
+#define KV_SHL(i) "shl (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 4:uw\n"
+#define KV_ADD(i) "add (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x4000:uw\n"
+    __asm__(KV_R4(KV_MAD) KV_R4(KV_MAX) KV_R4(KV_MIN) : "=rw"(aff) : "rw"(h));
+    __asm__(KV_R4(KV_SHL) KV_R4(KV_ADD) : "=rw"(out) : "rw"(as_ushort8(aff)));
+#undef KV_R4
+#undef KV_MAD
+#undef KV_MAX
+#undef KV_MIN
+#undef KV_SHL
+#undef KV_ADD
+    return as_half8(out);
+#else
     half8 scaled = fma(convert_half8_rte(logit), (half8)(0.08953857421875h), (half8)(1.708984375h));
     half8 affine = clamp(scaled, (half8)(1.439453125h), (half8)(1.9775390625h));
     ushort8 bits = as_ushort8(affine);
     ushort8 exp_bits = (bits << (ushort)4) + (ushort)0x4000;
     return as_half8(exp_bits);
+#endif
 }
 
 /* ============================================================================
@@ -2128,15 +2228,15 @@ inline void store_values(local uint values[32][16], half8 value, int sub) {
 #define WINDOW_NORM_K(k0, k1, kv0v, kv1v) do { \
     half8 h0v_ = half_barrier8(k0), h1v_ = half_barrier8(k1); \
     half8 rv_ = cosine_rcp_8_h(h0v_, h1v_); \
-    kv0v = publish_half8(h0v_ * rv_); \
-    kv1v = publish_half8(h1v_ * rv_); \
+    kv0v = publish_half8(k_mul_h8(h0v_, rv_)); \
+    kv1v = publish_half8(k_mul_h8(h1v_, rv_)); \
 } while (0)
 #define WINDOW_NORM_Q(q0, q1, qscale_f, qa0, qa1) do { \
     half qscale_ = convert_half_rte(qscale_f); \
     half8 h0v_ = half_barrier8(q0), h1v_ = half_barrier8(q1); \
     half8 rv_ = cosine_rcp_8_h(h0v_, h1v_); \
-    qa0 = as_short8(publish_half8((h0v_ * rv_) * qscale_)); \
-    qa1 = as_short8(publish_half8((h1v_ * rv_) * qscale_)); \
+    qa0 = as_short8(publish_half8(k_mul_h8_s(k_mul_h8(h0v_, rv_), qscale_))); \
+    qa1 = as_short8(publish_half8(k_mul_h8_s(k_mul_h8(h1v_, rv_), qscale_))); \
 } while (0)
 #define WINDOW_BIAS_PTR(Bias, head, BiasH) \
     global float *BiasH = (Bias) + (size_t)(head) * 4096u
@@ -2155,7 +2255,7 @@ inline void store_values(local uint values[32][16], half8 value, int sub) {
         row_sum_ += convert_float8((w_att)[kt]); \
     } \
     half8 inv_h = inv_half_reduce_sum8(row_sum_)
-#define WINDOW_PROB_A(w, inv_h) as_short8(publish_half8((w) * (inv_h)))
+#define WINDOW_PROB_A(w, inv_h) as_short8(publish_half8(k_mul_h8((w), (inv_h))))
 #endif
 
 #ifdef NR_GRF_256
