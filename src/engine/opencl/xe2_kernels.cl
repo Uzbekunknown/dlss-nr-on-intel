@@ -149,10 +149,30 @@ inline float gate_1(float x) {
  * the same final gate output for every finite half input (including subnormals). */
 inline half8 gate_half8(float8 x) {
     half8 wide = convert_half8_rte(x);
+#if !defined(NO_E4M3) && defined(NR_HAS_M8K32)
+    half8 cl, lin, res;
+#define KG_R4(L) L("0") L("1") L("2") L("3")
+#define KG_MAX(i)  "max (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 0xc400:hf\n"
+#define KG_MIN(i)  "min (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x4400:hf\n"
+#define KG_MAD1(i) "mad (M1_NM, 32) %0(" i ",0)<1> (abs)%1(" i ",0)<1;1,0> 0xab28:hf 0x3728:hf\n"
+#define KG_MAD2(i) "mad (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> %1(" i ",0)<1;1,0> 0x3b28:hf\n"
+#define KG_MUL(i)  "mul (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> %2(" i ",0)<1;1,0>\n"
+    __asm__(KG_R4(KG_MAX) KG_R4(KG_MIN) : "=rw"(cl) : "rw"(wide));
+    __asm__(KG_R4(KG_MAD1) KG_R4(KG_MAD2) : "=rw"(lin) : "rw"(cl));
+    __asm__(KG_R4(KG_MUL) : "=rw"(res) : "rw"(wide), "rw"(lin));
+#undef KG_R4
+#undef KG_MAX
+#undef KG_MIN
+#undef KG_MAD1
+#undef KG_MAD2
+#undef KG_MUL
+    return res;
+#else
     half8 cl = clamp(wide, (half8)(-4.0h), (half8)(4.0h));
     half8 lin = fma(fabs(cl), (half8)(-0.055908203125h), (half8)(0.447265625h));
     lin = fma(lin, cl, (half8)(0.89453125h));
     return wide * lin;
+#endif
 }
 
 inline float8 gate_8(float8 x) {
@@ -381,11 +401,32 @@ inline half8 vit_rcp_8_h(half8 h0v, half8 h1v) {
 }
 
 inline half8 window_weight_h8(float8 logit) {
+#if !defined(NO_E4M3) && defined(NR_HAS_M8K32)
+    half8 h = convert_half8_rte(logit);
+    half8 aff;
+    ushort8 out;
+#define KW_R4(L) L("0") L("1") L("2") L("3")
+#define KW_MAD(i) "mad (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 0x29c0:hf 0x3d34:hf\n"
+#define KW_MAX(i) "max (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x3c20:hf\n"
+#define KW_MIN(i) "min (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x3e47:hf\n"
+#define KW_SHL(i) "shl (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 5:uw\n"
+#define KW_ADD(i) "add (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x8000:uw\n"
+    __asm__(KW_R4(KW_MAD) KW_R4(KW_MAX) KW_R4(KW_MIN) : "=rw"(aff) : "rw"(h));
+    __asm__(KW_R4(KW_SHL) KW_R4(KW_ADD) : "=rw"(out) : "rw"(as_ushort8(aff)));
+#undef KW_R4
+#undef KW_MAD
+#undef KW_MAX
+#undef KW_MIN
+#undef KW_SHL
+#undef KW_ADD
+    return as_half8(out);
+#else
     half8 scaled = fma(convert_half8_rte(logit), (half8)(0.044921875h), (half8)(1.30078125h));
     half8 affine = clamp(scaled, (half8)(1.03125h), (half8)(1.5693359375h));
     ushort8 bits = as_ushort8(affine);
     ushort8 exp_bits = (bits << (ushort)5) + (ushort)0x8000;
     return as_half8(exp_bits);
+#endif
 }
 
 inline float vit_weight_1(float logit) {
