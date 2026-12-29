@@ -32,6 +32,7 @@
 #include "nr_opencl_xe2_src.h"
 #include "nr_opencl_xe2_fast_src.h"
 #include "nr_opencl_xe2_xve_src.h"
+#include "nr_opencl_xe2_image_src.h"
 
 /* Minimal OpenCL 3.0 ABI declarations (no build-time OpenCL headers required). */
 typedef void *cl_platform_id;
@@ -112,6 +113,7 @@ typedef cl_int (CL_API_CALL *pfn_clEnqueueCopyBuffer)(cl_command_queue, cl_mem, 
 typedef cl_int (CL_API_CALL *pfn_clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t *,
 							 const size_t *, const size_t *, cl_uint,
 							 const cl_event *, cl_event *);
+typedef cl_int (CL_API_CALL *pfn_clEnqueueMarkerWithWaitList)(cl_command_queue, cl_uint, const cl_event *, cl_event *);
 typedef cl_int (CL_API_CALL *pfn_clFinish)(cl_command_queue);
 typedef cl_int (CL_API_CALL *pfn_clGetEventProfilingInfo)(cl_event, cl_uint, size_t, void *, size_t *);
 typedef cl_int (CL_API_CALL *pfn_clReleaseEvent)(cl_event);
@@ -204,6 +206,11 @@ enum {
 	K_XVE_UP_MEGA_C128,
 	K_XVE_UP_MEGA_C256,
 	K_XVE_GATTN_8B,
+	K_IMG_PREPROCESS,
+	K_IMG_COMPOSE,
+	K_IMG_STATS,
+	K_IMG_HISTORY,
+	K_WRITE_STAMP,
 	K_COUNT
 };
 
@@ -237,6 +244,7 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"xve_mega_c64_pool", "xve_mega_c128_pool",
 	"xve_up_mega_c64", "xve_up_mega_c128", "xve_up_mega_c256",
 	"xve_global_attention_8b",
+	"cl_image_preprocess", "cl_image_compose", "cl_image_stats", "cl_image_history", "cl_write_stamp",
 };
 
 #define MAX_CL_BUFS 8192
@@ -246,8 +254,8 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 #define MAX_CL_NODES 2048
 
 struct cl_node {
-	int is_copy;
-	int kid;
+	int is_copy; /* 0 = kernel, 1 = buffer copy, 2 = timestamp marker */
+	int kid;     /* for is_copy == 2: timestamp slot (0..7) */
 	char tag[40];
 	cl_kernel kern; /* cloned kernel with all args pre-bound */
 	cl_uint dim;
@@ -272,6 +280,7 @@ struct cl_arg {
 	union {
 		int32_t i32;
 		uint32_t u32;
+		uint64_t u64;
 		float f32;
 	} v;
 };
@@ -302,6 +311,13 @@ static struct {
 	cl_program prog_256;
 	cl_program prog_auto;
 	cl_program prog_xve;   /* xe2_fast_xve.cl; NULL where the driver refused it */
+	cl_program prog_img;   /* xe2_image.cl; NULL when XMX_CL_IMAGE=0 or unavailable */
+	int img_active;
+	cl_event ts_ev[8];
+	cl_ulong ts_ns[8];
+	unsigned ts_valid_mask;
+	cl_event mark_ev[2];
+	double last_mark_ms;
 	cl_kernel kerns[K_COUNT];
 	int dummy_buf;
 	int splitk_buf;
@@ -356,6 +372,7 @@ static struct {
 	pfn_clEnqueueFillBuffer EnqueueFillBuffer;
 	pfn_clEnqueueCopyBuffer EnqueueCopyBuffer;
 	pfn_clEnqueueNDRangeKernel EnqueueNDRangeKernel;
+	pfn_clEnqueueMarkerWithWaitList EnqueueMarkerWithWaitList;
 	pfn_clFinish Finish;
 	pfn_clGetEventProfilingInfo GetEventProfilingInfo;
 	pfn_clReleaseEvent ReleaseEvent;
@@ -371,6 +388,7 @@ static void cl_set_err(const char *fmt, ...)
 
 const char *nr_cl_error(void) { return cl.err[0] ? cl.err : "unknown OpenCL error"; }
 int nr_cl_active(void) { return cl.active; }
+int nr_cl_img_active(void) { return cl.active && cl.img_active ? 1 : 0; }
 int nr_cl_fast(void) { return cl.active && cl.no_e4m3 ? 1 : 0; }
 int nr_cl_has_ext_mem(void) { return cl.ext_mem_mode; }
 
@@ -378,6 +396,7 @@ int nr_cl_has_ext_mem(void) { return cl.ext_mem_mode; }
 static inline struct cl_arg A_BUF(int id) { struct cl_arg a = {1, id, 0, {0}}; return a; }
 static inline struct cl_arg A_I32(int32_t v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.i32 = v; return a; }
 static inline struct cl_arg A_U32(uint32_t v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.u32 = v; return a; }
+static inline struct cl_arg A_U64(uint64_t v) { struct cl_arg a = {0, -1, 8, {0}}; a.v.u64 = v; return a; }
 static inline struct cl_arg A_F32(float v) { struct cl_arg a = {0, -1, 4, {0}}; a.v.f32 = v; return a; }
 
 /* Keep this list aligned with NR_GRF_256 in opencl/xe2_kernels.cl.
@@ -413,6 +432,11 @@ static int kernel_uses_256_grf(int kid)
 	default:
 		return 0;
 	}
+}
+
+static int kernel_img(int kid)
+{
+	return kid >= K_IMG_PREPROCESS && kid <= K_WRITE_STAMP;
 }
 
 static int kernel_xve(int kid)
@@ -655,6 +679,7 @@ int nr_cl_init(void)
 	LOAD_SYM(EnqueueFillBuffer, "clEnqueueFillBuffer");
 	LOAD_SYM(EnqueueCopyBuffer, "clEnqueueCopyBuffer");
 	LOAD_SYM(EnqueueNDRangeKernel, "clEnqueueNDRangeKernel");
+	LOAD_SYM_OPT(EnqueueMarkerWithWaitList, "clEnqueueMarkerWithWaitList");
 	LOAD_SYM(Finish, "clFinish");
 	LOAD_SYM(GetEventProfilingInfo, "clGetEventProfilingInfo");
 	LOAD_SYM(ReleaseEvent, "clReleaseEvent");
@@ -742,9 +767,26 @@ int nr_cl_init(void)
 		fprintf(stderr, "libxmx: clCreateContext failed (%d); using Vulkan\n", err);
 		return 0;
 	}
+	const char *img_env = getenv("XMX_CL_IMAGE");
+	int want_img = !(img_env && !strcmp(img_env, "0")) && cl.EnqueueMarkerWithWaitList != NULL;
+	int dev_fp64 = 0;
+	if (want_img) {
+		size_t esz2 = 0;
+		if (cl.GetDeviceInfo(cl.dev, CL_DEVICE_EXTENSIONS, 0, NULL, &esz2) == CL_SUCCESS && esz2 > 0) {
+			char *ebuf2 = (char *)malloc(esz2 + 1);
+			if (ebuf2) {
+				if (cl.GetDeviceInfo(cl.dev, CL_DEVICE_EXTENSIONS, esz2, ebuf2, NULL) == CL_SUCCESS) {
+					ebuf2[esz2] = '\0';
+					dev_fp64 = strstr(ebuf2, "cl_khr_fp64") != NULL;
+				}
+				free(ebuf2);
+			}
+		}
+		if (!dev_fp64) want_img = 0;
+	}
 	cl_properties qprops[5];
 	int nqp = 0;
-	if (cl.profile) {
+	if (cl.profile || want_img) {
 		qprops[nqp++] = CL_QUEUE_PROPERTIES;
 		qprops[nqp++] = CL_QUEUE_PROFILING_ENABLE;
 	}
@@ -840,7 +882,31 @@ int nr_cl_init(void)
 				"the other fast kernels stay\n", nr_cl_error());
 	}
 
+	int hit_img = 1;
+	if (want_img) {
+		const char *const img_src[1] = { NR_OPENCL_XE2_IMAGE_SRC };
+		cl.prog_img = build_or_load_program(img_src, 1, "-cl-intel-enable-auto-large-GRF-mode", "img", &hit_img);
+		if (!cl.prog_img) {
+			fprintf(stderr, "libxmx: OpenCL image pipeline build failed (%s); keeping Vulkan image passes\n",
+				nr_cl_error());
+			want_img = 0;
+			hit_img = 1;
+		}
+	}
+
+	int img_ok = want_img;
 	for (int i = 0; i < K_COUNT; ++i) {
+		if (kernel_img(i)) {
+			if (!want_img) { cl.kerns[i] = NULL; continue; }
+			cl.kerns[i] = cl.CreateKernel(cl.prog_img, KERNEL_NAMES[i], &err);
+			if (!cl.kerns[i] || err != CL_SUCCESS) {
+				fprintf(stderr, "libxmx: clCreateKernel(%s) failed (%d); keeping Vulkan image passes\n",
+					KERNEL_NAMES[i], err);
+				img_ok = 0;
+				cl.kerns[i] = NULL;
+			}
+			continue;
+		}
 		if ((!cl.no_e4m3 && kernel_fast_only(i)) || (kernel_xve(i) && !cl.prog_xve)) {
 			cl.kerns[i] = NULL;
 			continue;
@@ -854,6 +920,7 @@ int nr_cl_init(void)
 			return 0;
 		}
 	}
+	cl.img_active = img_ok;
 
 	cl.dummy_buf = nr_cl_buf_create(64);
 	if (cl.dummy_buf < 0) {
@@ -868,10 +935,11 @@ int nr_cl_init(void)
 #else
 		(cl.ext_mem_mode == 1) ? "dma-buf" : "host-shadow";
 #endif
-	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, interop=%s, cache=%s%s)\n",
+	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, interop=%s, cache=%s%s%s)\n",
 		cl.dev_name, cl.no_e4m3 ? "fast/no-e4m3" : "exact/e4m3",
-		interop_tag, (hit_256 && hit_auto && hit_xve) ? "hit" : "compiled",
-		!cl.no_e4m3 ? "" : (cl.prog_xve ? ", xve=on" : ", xve=off"));
+		interop_tag, (hit_256 && hit_auto && hit_xve && hit_img) ? "hit" : "compiled",
+		!cl.no_e4m3 ? "" : (cl.prog_xve ? ", xve=on" : ", xve=off"),
+		cl.img_active ? ", img=on" : "");
 	return 1;
 }
 
@@ -1256,15 +1324,20 @@ int nr_cl_rec_copy(int src, int dst, uint64_t src_off, uint64_t dst_off, uint64_
 	return 0;
 }
 
-static int run_nodes(const struct cl_node *nodes, int count)
+static int enqueue_nodes(const struct cl_node *nodes, int count, cl_event *evs, int prof)
 {
-	cl_event evs[MAX_CL_NODES];
-	int prof = cl.profile && count > 0 && count <= MAX_CL_NODES;
-	if (prof) memset(evs, 0, (size_t)count * sizeof evs[0]);
 	for (int i = 0; i < count; ++i) {
 		cl_int err;
-		cl_event *ep = prof ? &evs[i] : NULL;
-		if (nodes[i].is_copy) {
+		cl_event *ep = (prof && evs) ? &evs[i] : NULL;
+		if (nodes[i].is_copy == 2) {
+			int slot = nodes[i].kid;
+			if (slot >= 0 && slot < 8 && cl.EnqueueMarkerWithWaitList) {
+				if (cl.ts_ev[slot]) { cl.ReleaseEvent(cl.ts_ev[slot]); cl.ts_ev[slot] = NULL; }
+				err = cl.EnqueueMarkerWithWaitList(cl.q, 0, NULL, &cl.ts_ev[slot]);
+			} else {
+				err = CL_SUCCESS;
+			}
+		} else if (nodes[i].is_copy == 1) {
 			err = cl.EnqueueCopyBuffer(cl.q, nodes[i].c_src, nodes[i].c_dst,
 						   nodes[i].c_so, nodes[i].c_do, nodes[i].c_sz,
 						   0, NULL, ep);
@@ -1273,19 +1346,58 @@ static int run_nodes(const struct cl_node *nodes, int count)
 						      nodes[i].gws, nodes[i].lws, 0, NULL, ep);
 		}
 		if (err != CL_SUCCESS) {
-			if (prof)
+			if (prof && evs)
 				for (int j = 0; j < i; ++j)
 					if (evs[j]) cl.ReleaseEvent(evs[j]);
 			cl_set_err("OpenCL enqueue failed at node %d (%d)", i, err);
 			return -1;
 		}
 	}
+	return count;
+}
+
+int nr_cl_finish(void)
+{
 	cl_int err = cl.Finish(cl.q);
+	for (int s = 0; s < 8; ++s) {
+		if (!cl.ts_ev[s]) continue;
+		if (err == CL_SUCCESS) {
+			cl_ulong te = 0;
+			if (cl.GetEventProfilingInfo(cl.ts_ev[s], CL_PROFILING_COMMAND_END, sizeof te, &te, NULL) == CL_SUCCESS) {
+				cl.ts_ns[s] = te;
+				cl.ts_valid_mask |= (1u << s);
+			}
+		}
+		cl.ReleaseEvent(cl.ts_ev[s]);
+		cl.ts_ev[s] = NULL;
+	}
+	if (cl.mark_ev[0] && cl.mark_ev[1] && err == CL_SUCCESS) {
+		cl_ulong t0 = 0, t1 = 0;
+		if (cl.GetEventProfilingInfo(cl.mark_ev[0], CL_PROFILING_COMMAND_END, sizeof t0, &t0, NULL) == CL_SUCCESS &&
+		    cl.GetEventProfilingInfo(cl.mark_ev[1], CL_PROFILING_COMMAND_END, sizeof t1, &t1, NULL) == CL_SUCCESS &&
+		    t1 >= t0) {
+			cl.last_mark_ms = (double)(t1 - t0) * 1e-6;
+		}
+	}
+	if (cl.mark_ev[0]) { cl.ReleaseEvent(cl.mark_ev[0]); cl.mark_ev[0] = NULL; }
+	if (cl.mark_ev[1]) { cl.ReleaseEvent(cl.mark_ev[1]); cl.mark_ev[1] = NULL; }
 	if (err != CL_SUCCESS) {
+		cl_set_err("clFinish failed (%d)", err);
+		return -1;
+	}
+	return 0;
+}
+
+static int run_nodes(const struct cl_node *nodes, int count)
+{
+	cl_event evs[MAX_CL_NODES];
+	int prof = cl.profile && count > 0 && count <= MAX_CL_NODES;
+	if (prof) memset(evs, 0, (size_t)count * sizeof evs[0]);
+	if (enqueue_nodes(nodes, count, evs, prof) < 0) return -1;
+	if (nr_cl_finish() < 0) {
 		if (prof)
 			for (int j = 0; j < count; ++j)
 				if (evs[j]) cl.ReleaseEvent(evs[j]);
-		cl_set_err("clFinish failed (%d)", err);
 		return -1;
 	}
 	if (prof) {
@@ -1304,6 +1416,7 @@ static int run_nodes(const struct cl_node *nodes, int count)
 			}
 			double ms = (e >= s) ? (double)(e - s) * 1e-6 : 0.0;
 			int k = nodes[i].is_copy ? K_COUNT : nodes[i].kid;
+			if (nodes[i].is_copy == 2) continue;
 			by_k[k] += ms;
 			hits[k]++;
 			sum_ms += ms;
@@ -3063,12 +3176,17 @@ static void fuse_fast_xve_mega(void)
 int nr_cl_graph_capture(int *out_passes)
 {
 	if (!cl.recording) { cl_set_err("OpenCL not recording"); return -1; }
-	fuse_c32_graph();
-	fuse_exact_transitions();
-	fuse_fast_transitions();
-	optimize_fast_int8_graph();
-	optimize_fast_xve_graph();
-	fuse_fast_xve_mega();
+	int has_net = 0;
+	for (int i = 0; i < cl.rec_n; ++i)
+		if (!cl.rec_nodes[i].is_copy && !kernel_img(cl.rec_nodes[i].kid)) { has_net = 1; break; }
+	if (has_net) {
+		fuse_c32_graph();
+		fuse_exact_transitions();
+		fuse_fast_transitions();
+		optimize_fast_int8_graph();
+		optimize_fast_xve_graph();
+		fuse_fast_xve_mega();
+	}
 	int gid = -1;
 	for (int i = 0; i < MAX_CL_GRAPHS; ++i)
 		if (!cl.graphs[i].live) { gid = i; break; }
@@ -3085,6 +3203,161 @@ int nr_cl_graph_capture(int *out_passes)
 	drop_outgrown();
 	cl.recording = 0;
 	return gid;
+}
+
+int nr_cl_graph_enqueue(int cl_graph)
+{
+	if (cl_graph < 0 || cl_graph >= MAX_CL_GRAPHS || !cl.graphs[cl_graph].live) {
+		cl_set_err("invalid OpenCL graph %d", cl_graph);
+		return -1;
+	}
+	return enqueue_nodes(cl.graphs[cl_graph].nodes, cl.graphs[cl_graph].count, NULL, 0);
+}
+
+int nr_cl_rec_timestamp(int slot)
+{
+	if (!cl.recording) { cl_set_err("OpenCL not recording"); return -1; }
+	if (slot < 0 || slot >= 8) { cl_set_err("timestamp slot out of range"); return -1; }
+	if (cl.rec_n >= MAX_CL_NODES) { cl_set_err("OpenCL graph node limit exceeded"); return -1; }
+	int idx = cl.rec_n++;
+	struct cl_node *nd = &cl.rec_nodes[idx];
+	memset(nd, 0, sizeof *nd);
+	nd->is_copy = 2;
+	nd->kid = slot;
+	cl.rec_meta[idx].nargs = 0;
+	cl.rec_meta[idx].copy_src_id = cl.rec_meta[idx].copy_dst_id = -1;
+	return 0;
+}
+
+void nr_cl_timestamps_clear(void)
+{
+	for (int i = 0; i < 8; ++i) {
+		if (cl.ts_ev[i]) { cl.ReleaseEvent(cl.ts_ev[i]); cl.ts_ev[i] = NULL; }
+		cl.ts_ns[i] = 0;
+	}
+	cl.ts_valid_mask = 0;
+	if (cl.mark_ev[0]) { cl.ReleaseEvent(cl.mark_ev[0]); cl.mark_ev[0] = NULL; }
+	if (cl.mark_ev[1]) { cl.ReleaseEvent(cl.mark_ev[1]); cl.mark_ev[1] = NULL; }
+	cl.last_mark_ms = 0.0;
+}
+
+unsigned nr_cl_timestamps_mask(void) { return cl.ts_valid_mask; }
+
+int nr_cl_timestamps(double *out, int count)
+{
+	if (!out || count < 1 || count > 8) return -1;
+	for (int i = 0; i < count; ++i) out[i] = (double)cl.ts_ns[i];
+	return 0;
+}
+
+int nr_cl_mark_time_start(void)
+{
+	if (!cl.EnqueueMarkerWithWaitList) return -1;
+	if (cl.mark_ev[0]) { cl.ReleaseEvent(cl.mark_ev[0]); cl.mark_ev[0] = NULL; }
+	if (cl.mark_ev[1]) { cl.ReleaseEvent(cl.mark_ev[1]); cl.mark_ev[1] = NULL; }
+	cl.last_mark_ms = 0.0;
+	return cl.EnqueueMarkerWithWaitList(cl.q, 0, NULL, &cl.mark_ev[0]) == CL_SUCCESS ? 0 : -1;
+}
+
+int nr_cl_mark_time_end(void)
+{
+	if (!cl.EnqueueMarkerWithWaitList || !cl.mark_ev[0]) return -1;
+	if (cl.mark_ev[1]) { cl.ReleaseEvent(cl.mark_ev[1]); cl.mark_ev[1] = NULL; }
+	return cl.EnqueueMarkerWithWaitList(cl.q, 0, NULL, &cl.mark_ev[1]) == CL_SUCCESS ? 0 : -1;
+}
+
+double nr_cl_last_mark_ms(void) { return cl.last_mark_ms; }
+
+int nr_cl_rec_img_preprocess(int raw_buf, int hist_buf, int feat_buf, int noise_buf,
+			     const uint32_t params[18], unsigned gx, unsigned gy)
+{
+	if (!cl.img_active) { cl_set_err("OpenCL image pipeline unavailable"); return -1; }
+	struct cl_arg args[22];
+	args[0] = A_BUF(raw_buf);
+	args[1] = A_BUF(hist_buf);
+	args[2] = A_BUF(feat_buf);
+	args[3] = A_BUF(noise_buf);
+	for (int i = 0; i < 18; ++i) args[4 + i] = A_U32(params[i]);
+	return rec_dispatch(K_IMG_PREPROCESS, 2, (size_t)gx * 16u, (size_t)gy * 16u, 1, 16u, 16u, 1, 22, args);
+}
+
+int nr_cl_rec_img_compose(int a_buf, int b_buf, int c_buf, int d_buf,
+			  int e_buf, int f_buf, int g_buf, int h_buf,
+			  int motion_buf, uint64_t motion_off_f32, int mask_buf,
+			  const uint32_t params[15], unsigned gx, unsigned gy)
+{
+	if (!cl.img_active) { cl_set_err("OpenCL image pipeline unavailable"); return -1; }
+	struct cl_arg args[26];
+	args[0] = A_BUF(a_buf); args[1] = A_BUF(b_buf);
+	args[2] = A_BUF(c_buf); args[3] = A_BUF(d_buf);
+	args[4] = A_BUF(e_buf); args[5] = A_BUF(f_buf);
+	args[6] = A_BUF(g_buf); args[7] = A_BUF(h_buf);
+	args[8] = A_BUF(motion_buf); args[9] = A_U64(motion_off_f32);
+	args[10] = A_BUF(mask_buf);
+	for (int i = 0; i < 15; ++i) args[11 + i] = A_U32(params[i]);
+	return rec_dispatch(K_IMG_COMPOSE, 2, (size_t)gx * 256u, (size_t)gy, 1, 256u, 1, 1, 26, args);
+}
+
+int nr_cl_rec_img_stats(int a_buf, int b_buf, int out_buf,
+			const uint32_t params[8], unsigned gx, unsigned gy)
+{
+	if (!cl.img_active) { cl_set_err("OpenCL image pipeline unavailable"); return -1; }
+	struct cl_arg args[11];
+	args[0] = A_BUF(a_buf); args[1] = A_BUF(b_buf); args[2] = A_BUF(out_buf);
+	for (int i = 0; i < 8; ++i) args[3 + i] = A_U32(params[i]);
+	return rec_dispatch(K_IMG_STATS, 2, (size_t)gx * 256u, (size_t)gy, 1, 256u, 1, 1, 11, args);
+}
+
+int nr_cl_rec_img_history(int motion_buf, uint64_t motion_off_f32,
+			  int b_buf, int c_buf, int d_buf,
+			  int e_buf, int f_buf, int g_buf,
+			  const uint32_t params[9], unsigned gx)
+{
+	if (!cl.img_active) { cl_set_err("OpenCL image pipeline unavailable"); return -1; }
+	struct cl_arg args[17];
+	args[0] = A_BUF(motion_buf); args[1] = A_U64(motion_off_f32);
+	args[2] = A_BUF(b_buf); args[3] = A_BUF(c_buf); args[4] = A_BUF(d_buf);
+	args[5] = A_BUF(e_buf); args[6] = A_BUF(f_buf); args[7] = A_BUF(g_buf);
+	for (int i = 0; i < 9; ++i) args[8 + i] = A_U32(params[i]);
+	return rec_dispatch(K_IMG_HISTORY, 1, (size_t)gx * 256u, 1, 1, 256u, 1, 1, 17, args);
+}
+
+int nr_cl_enqueue_write_stamp(int dst_buf, uint64_t byte_offset,
+			      const void *stamp, unsigned stamp_bytes)
+{
+	if (!cl.img_active || !cl.kerns[K_WRITE_STAMP]) {
+		cl_set_err("cl_write_stamp unavailable");
+		return -1;
+	}
+	if (dst_buf < 0 || dst_buf >= MAX_CL_BUFS || !cl.buf_live[dst_buf] ||
+	    !stamp || !stamp_bytes || stamp_bytes > 16u || (stamp_bytes & 3u) || (byte_offset & 3u)) {
+		cl_set_err("invalid stamp arguments");
+		return -1;
+	}
+	uint32_t w[4] = { 0, 0, 0, 0 };
+	memcpy(w, stamp, stamp_bytes);
+	uint32_t nwords = stamp_bytes / 4u;
+	cl_int err = 0;
+	cl_kernel ck = cl.CloneKernel(cl.kerns[K_WRITE_STAMP], &err);
+	if (!ck || err != CL_SUCCESS) { cl_set_err("clCloneKernel(write_stamp) failed (%d)", err); return -1; }
+	cl_mem m = cl.bufs[dst_buf];
+	cl_ulong woff = byte_offset / 4u;
+	err |= cl.SetKernelArg(ck, 0, sizeof(cl_mem), &m);
+	err |= cl.SetKernelArg(ck, 1, sizeof(cl_ulong), &woff);
+	err |= cl.SetKernelArg(ck, 2, sizeof(cl_uint), &nwords);
+	err |= cl.SetKernelArg(ck, 3, sizeof(cl_uint), &w[0]);
+	err |= cl.SetKernelArg(ck, 4, sizeof(cl_uint), &w[1]);
+	err |= cl.SetKernelArg(ck, 5, sizeof(cl_uint), &w[2]);
+	err |= cl.SetKernelArg(ck, 6, sizeof(cl_uint), &w[3]);
+	size_t gws = nwords, lws = 1;
+	if (err == CL_SUCCESS)
+		err = cl.EnqueueNDRangeKernel(cl.q, ck, 1, NULL, &gws, &lws, 0, NULL, NULL);
+	cl.ReleaseKernel(ck);
+	if (err != CL_SUCCESS) {
+		cl_set_err("cl_write_stamp failed (%d)", err);
+		return -1;
+	}
+	return 0;
 }
 
 int nr_cl_graph_run(int cl_graph)

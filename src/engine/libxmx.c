@@ -113,6 +113,9 @@ static struct {
 	int rec_cl;
 	int cl_shadow_count;
 	int cl_fallback_logged;
+	int rec_sh_in[64], rec_n_sh_in;
+	int rec_sh_out[64], rec_n_sh_out;
+	int rec_has_ts;
 	uint64_t next_buf_gen;
 #ifdef _WIN32
 	PFN_vkGetMemoryWin32HandleKHR get_mem_win32;
@@ -130,12 +133,13 @@ static unsigned specialized_count;
 
 /* Image passes share the resident device and its recorded command stream. Their
  * push layouts are shader-specific, bounded by the same 128-byte Vulkan floor. */
+enum { IMG_UNKNOWN = 0, IMG_PREP = 1, IMG_COMPOSE = 2, IMG_STATS = 3, IMG_HISTORY = 4 };
 #define MAX_IMAGE_PIPELINES 16
-static struct { VkPipeline pipeline; char *path; } image_pipelines[MAX_IMAGE_PIPELINES];
+static struct { VkPipeline pipeline; char *path; int kind; } image_pipelines[MAX_IMAGE_PIPELINES];
 
 #define MAX_GRAPHS 128
 static struct { VkCommandBuffer commands; int passes; unsigned stamps; unsigned char *kinds;
-		int cl_id_plus1; }
+		int cl_id_plus1; int *sh_in, n_sh_in, *sh_out, n_sh_out; }
 	graphs[MAX_GRAPHS];
 
 /* A pass's kind is `family * 32 + subkind`, so a unary or row pass is attributed to the
@@ -165,7 +169,8 @@ struct rbuf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress addr;
 		 int cl_shadow;      /* 1 = OpenCL shadow synced with Vulkan buffer */
 		 int cl_shadow_in;   /* 1 = upload Vulkan -> OpenCL before OpenCL execution */
 		 int cl_shadow_out;  /* 1 = download OpenCL -> Vulkan after OpenCL execution */
-		 int cl_vnni_ready;  /* 1 = E4M3 bytes repacked to Pre-VNNI */ };
+		 int cl_vnni_ready;  /* 1 = E4M3 bytes repacked to Pre-VNNI */
+		 uint32_t head64[16]; int has_head64; };
 static struct rbuf rbufs[MAX_RBUF];
 
 static int begin_transfer(void);
@@ -236,6 +241,53 @@ static int cl_sync_shadows_out(void)
 	return 0;
 }
 
+static void rec_shadow_add(int id, int is_write)
+{
+	int *arr = is_write ? g.rec_sh_out : g.rec_sh_in;
+	int *cnt = is_write ? &g.rec_n_sh_out : &g.rec_n_sh_in;
+	for (int i = 0; i < *cnt; i++) if (arr[i] == id) return;
+	if (*cnt < 64) arr[(*cnt)++] = id;
+}
+
+static void rec_shadows_clear(void)
+{
+	g.rec_n_sh_in = 0;
+	g.rec_n_sh_out = 0;
+	g.rec_has_ts = 0;
+}
+
+static int cl_sync_id_list_in(const int *ids, int count)
+{
+	for (int i = 0; i < count; i++) {
+		int id = ids[i];
+		if (id >= 0 && id < MAX_RBUF && rbufs[id].live && rbufs[id].cl_shadow
+		    && !rbufs[id].e4m3 && rbufs[id].cl_buf_plus1 > 0) {
+			if (cl_upload_from_rbuf(id, rbufs[id].cl_buf_plus1 - 1) != 0) return -1;
+		}
+	}
+	return 0;
+}
+
+static int cl_sync_id_list_out(const int *ids, int count)
+{
+	for (int i = 0; i < count; i++) {
+		int id = ids[i];
+		if (id >= 0 && id < MAX_RBUF && rbufs[id].live && rbufs[id].cl_shadow
+		    && rbufs[id].cl_buf_plus1 > 0) {
+			if (cl_download_to_rbuf(id, rbufs[id].cl_buf_plus1 - 1) != 0) return -1;
+		}
+	}
+	return 0;
+}
+
+static void add_unique_id(int *dst, int *n, int cap, int id)
+{
+	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live || !rbufs[id].cl_shadow || rbufs[id].cl_buf_plus1 <= 0)
+		return;
+	for (int i = 0; i < *n; i++) if (dst[i] == id) return;
+	if (*n < cap) dst[(*n)++] = id;
+}
+
 static int cl_buf_of_rw(int id, int is_write)
 {
 	if (id < 0) return -1;
@@ -244,6 +296,7 @@ static int cl_buf_of_rw(int id, int is_write)
 		if (rbufs[id].cl_shadow) {
 			if (is_write) rbufs[id].cl_shadow_out = 1;
 			else rbufs[id].cl_shadow_in = 1;
+			if (g.recording) rec_shadow_add(id, is_write);
 		}
 		return rbufs[id].cl_buf_plus1 - 1;
 	}
@@ -307,6 +360,7 @@ static int cl_buf_of_rw(int id, int is_write)
 		g.cl_shadow_count++;
 		if (is_write) rbufs[id].cl_shadow_out = 1;
 		else rbufs[id].cl_shadow_in = 1;
+		if (g.recording) rec_shadow_add(id, is_write);
 		return cid;
 	}
 	return -1;
@@ -2133,6 +2187,10 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 	if (id < 0 || id >= MAX_RBUF || !rbufs[id].live) FAIL("buffer is not live", 0);
 	if (offset + bytes > rbufs[id].size) FAIL("transfer runs past the buffer", 0);
 	if (!bytes) return 0;
+	if (to_device && offset == 0 && bytes >= 64) {
+		memcpy(rbufs[id].head64, src, 64);
+		rbufs[id].has_head64 = 1;
+	}
 	if (!rbufs[id].b && rbufs[id].cl_buf_plus1 > 0) {
 		int cid = rbufs[id].cl_buf_plus1 - 1;
 		if (to_device) {
@@ -2305,6 +2363,7 @@ int xmx_begin(void)
 	g.recorded = 0;
 	g.syncing = 1;
 	g.prof_n = 0;
+	rec_shadows_clear();
 	if (g.prof && g.qpool) {
 		vkCmdResetQueryPool(g.rcb, g.qpool, 0, MAX_STAMPS);
 		stamp(PK_START, 0);       /* the zero point every later stamp is measured from */
@@ -2320,6 +2379,7 @@ int xmx_abort(void)
 	batch_clear();
 	if (!g.recording) return 0;
 	if (g.rec_cl == 1) nr_cl_rec_abort();
+	rec_shadows_clear();
 	g.rec_cl = 0;
 	VkResult r = vkResetCommandBuffer(g.rcb, 0);
 	if (r) FAIL("abort resident recording", r);
@@ -2354,6 +2414,41 @@ unsigned long long xmx_buf_generation(int id)
 	return (id >= 0 && id < MAX_RBUF && rbufs[id].live) ? (unsigned long long)rbufs[id].gen : 0ULL;
 }
 
+static int classify_img_pipeline(const char *path)
+{
+	const char *base = path;
+	for (const char *p = path; *p; p++)
+		if (*p == '/' || *p == '\\') base = p + 1;
+	if (strstr(base, "image_preprocess")) return IMG_PREP;
+	if (strstr(base, "image_compose")) return IMG_COMPOSE;
+	if (strstr(base, "image_stats")) return IMG_STATS;
+	if (strstr(base, "image_history")) return IMG_HISTORY;
+	return IMG_UNKNOWN;
+}
+
+static int rbuf_from_addr(uint64_t addr, uint64_t *out_off)
+{
+	if (!addr) { if (out_off) *out_off = 0; return -1; }
+	for (int i = 0; i < MAX_RBUF; i++) {
+		if (rbufs[i].live && rbufs[i].addr && addr >= rbufs[i].addr && addr < rbufs[i].addr + rbufs[i].size) {
+			if (out_off) *out_off = addr - rbufs[i].addr;
+			return i;
+		}
+	}
+	return -1;
+}
+
+static int cl_img_buf(uint64_t addr, int is_write, int *out_rbuf, uint64_t *out_off)
+{
+	if (!addr) { if (out_rbuf) *out_rbuf = -1; if (out_off) *out_off = 0; return -1; }
+	uint64_t off = 0;
+	int rid = rbuf_from_addr(addr, &off);
+	if (rid < 0) return -2;
+	if (out_rbuf) *out_rbuf = rid;
+	if (out_off) *out_off = off;
+	return cl_buf_of_rw(rid, is_write);
+}
+
 int xmx_image_pipeline_init(const char *path)
 {
 	if (!g.rready || !path || !*path) FAIL("image pipeline needs resident runtime and path", 0);
@@ -2368,6 +2463,7 @@ int xmx_image_pipeline_init(const char *path)
 		if (!copy) { vkDestroyPipeline(g.dev, pipeline, NULL); FAIL("image pipeline path", 0); }
 		image_pipelines[i].pipeline = pipeline;
 		image_pipelines[i].path = copy;
+		image_pipelines[i].kind = classify_img_pipeline(path);
 		return i;
 	}
 	FAIL("out of image pipeline slots", 0);
@@ -2377,11 +2473,130 @@ int xmx_rec_image_pipeline(int id, const void *push, unsigned bytes,
 			   unsigned gx, unsigned gy, unsigned gz)
 {
 	if (!g.recording) FAIL("image pass is not recording", 0);
-	if (ensure_vk_rec()) return -1;
 	if (id < 0 || id >= MAX_IMAGE_PIPELINES || !image_pipelines[id].pipeline)
 		FAIL("image pipeline is not live", 0);
 	if (!push || !bytes || bytes > sizeof(struct push) || (bytes & 3) || !gx || !gy || !gz)
 		FAIL("invalid image push constants or dispatch", 0);
+	if (g.cl_active && nr_cl_img_active() && g.rec_cl != 0 && image_pipelines[id].kind != IMG_UNKNOWN) {
+		int kind = image_pipelines[id].kind;
+		const unsigned char *pb = (const unsigned char *)push;
+		if (kind == IMG_PREP && bytes == 104) {
+			uint64_t addrs[4];
+			uint32_t params[18];
+			memcpy(addrs, pb, 32);
+			memcpy(params, pb + 32, 72);
+			uint32_t flags = params[10];
+			uint64_t off = 0;
+			int c_raw = cl_img_buf(addrs[0], 0, NULL, &off);
+			int c_hist = (flags & 2u) ? cl_img_buf(addrs[1], 0, NULL, &off) : -1;
+			int c_feat = cl_img_buf(addrs[2], 1, NULL, &off);
+			int c_noise = !(flags & 8u) ? cl_img_buf(addrs[3], 0, NULL, &off) : -1;
+			if (c_raw < 0 || c_feat < 0 || ((flags & 2u) && c_hist < 0) || (!(flags & 8u) && c_noise < 0))
+				FAIL("OpenCL image_preprocess operand unavailable", -1);
+			if (ensure_cl_rec() || nr_cl_rec_img_preprocess(c_raw, c_hist, c_feat, c_noise, params, gx, gy))
+				FAIL(nr_cl_error(), -1);
+			g.recorded++;
+			return 0;
+		} else if (kind == IMG_COMPOSE && bytes == 128) {
+			uint64_t b[8];
+			uint32_t p[16];
+			memcpy(b, pb, 64);
+			memcpy(p, pb + 64, 64);
+			uint32_t flags = p[10];
+			int r_h = -1;
+			uint64_t off = 0, mot_off = 0;
+			int ca = -1, cb = -1, cc = -1, cd = -1, ce = -1, cf = -1, cg = -1, ch = -1, cmot = -1, cmask = -1;
+			if (flags & (1024u | 2048u)) {
+				if (flags & 1024u) {
+					cc = cl_img_buf(b[2], 1, NULL, &off);
+					cf = cl_img_buf(b[5], 0, NULL, &off);
+					cg = cl_img_buf(b[6], 0, NULL, &off);
+				} else {
+					ca = cl_img_buf(b[0], 0, NULL, &off);
+					cc = cl_img_buf(b[2], 0, NULL, &off);
+					ce = cl_img_buf(b[4], 1, NULL, &off);
+					cf = cl_img_buf(b[5], 0, NULL, &off);
+					cg = cl_img_buf(b[6], 1, NULL, &off);
+					if (cg >= 0) (void)cl_img_buf(b[6], 0, NULL, &off);
+					ch = cl_img_buf(b[7], 0, &r_h, &off);
+					if (flags & 16384u) {
+						if (r_h >= 0 && rbufs[r_h].has_head64) {
+							uint64_t maddr = (uint64_t)rbufs[r_h].head64[12] | ((uint64_t)rbufs[r_h].head64[13] << 32);
+							cmask = cl_img_buf(maddr, 0, NULL, &off);
+						}
+						if (cmask < 0) FAIL("OpenCL image_compose detail mask unavailable", -1);
+					}
+				}
+			} else {
+				ca = cl_img_buf(b[0], 0, NULL, &off);
+				cb = cl_img_buf(b[1], 0, NULL, &off);
+				cc = (flags & 2u) ? cl_img_buf(b[2], 0, NULL, &off) : -1;
+				if (flags & 4u) cd = cl_img_buf(b[3], 0, NULL, &off);
+				if (flags & 32768u) {
+					int cd_w = cl_img_buf(b[3], 1, NULL, &off);
+					if (cd < 0) cd = cd_w;
+				}
+				ce = cl_img_buf(b[4], 1, NULL, &off);
+				cf = (flags & 8u) ? cl_img_buf(b[5], 1, NULL, &off) : -1;
+				cg = (flags & (32u | 4096u)) ? cl_img_buf(b[6], 1, NULL, &off) : -1;
+				ch = cl_img_buf(b[7], 0, &r_h, &off);
+				if (flags & 64u) {
+					uint64_t maddr = (uint64_t)p[12] | ((uint64_t)p[13] << 32);
+					cmot = cl_img_buf(maddr, 0, NULL, &mot_off);
+					if (cmot < 0) FAIL("OpenCL image_compose motion unavailable", -1);
+				}
+				if (flags & 16384u) {
+					if (r_h >= 0 && rbufs[r_h].has_head64) {
+						uint64_t maddr = (uint64_t)rbufs[r_h].head64[12] | ((uint64_t)rbufs[r_h].head64[13] << 32);
+						cmask = cl_img_buf(maddr, 0, NULL, &off);
+					}
+					if (cmask < 0) FAIL("OpenCL image_compose mask unavailable", -1);
+				}
+			}
+			if (ensure_cl_rec() || nr_cl_rec_img_compose(ca, cb, cc, cd, ce, cf, cg, ch,
+								     cmot, mot_off / 4u, cmask, p, gx, gy))
+				FAIL(nr_cl_error(), -1);
+			g.recorded++;
+			return 0;
+		} else if (kind == IMG_STATS && bytes == 56) {
+			uint64_t addrs[3];
+			uint32_t p[8];
+			memcpy(addrs, pb, 24);
+			memcpy(p, pb + 24, 32);
+			uint32_t mode = p[2];
+			uint64_t off = 0;
+			int ca = cl_img_buf(addrs[0], 0, NULL, &off);
+			if (mode == 6u && ca >= 0) (void)cl_img_buf(addrs[0], 1, NULL, &off);
+			int cb = (mode == 1u || mode == 7u) ? cl_img_buf(addrs[1], 0, NULL, &off) : -1;
+			int co = (mode != 6u) ? cl_img_buf(addrs[2], 1, NULL, &off) : -1;
+			if (ca < 0 || ((mode == 1u || mode == 7u) && cb < 0) || (mode != 6u && co < 0))
+				FAIL("OpenCL image_stats operand unavailable", -1);
+			if (ensure_cl_rec() || nr_cl_rec_img_stats(ca, cb, co, p, gx, gy))
+				FAIL(nr_cl_error(), -1);
+			g.recorded++;
+			return 0;
+		} else if (kind == IMG_HISTORY && bytes == 128) {
+			uint64_t b[8];
+			uint32_t p[16];
+			memcpy(b, pb, 64);
+			memcpy(p, pb + 64, 64);
+			uint64_t off = 0, mot_off = 0;
+			int cmot = cl_img_buf(b[0], 0, NULL, &mot_off);
+			int cb = cl_img_buf(b[1], 0, NULL, &off);
+			int cc = cl_img_buf(b[2], 0, NULL, &off);
+			int cd = cl_img_buf(b[3], 0, NULL, &off);
+			int ce = cl_img_buf(b[4], 1, NULL, &off);
+			int cf = cl_img_buf(b[5], 1, NULL, &off);
+			int cg = cl_img_buf(b[6], 1, NULL, &off);
+			if (cmot < 0 || cb < 0 || cc < 0 || cd < 0 || ce < 0 || cf < 0 || cg < 0)
+				FAIL("OpenCL image_history operand unavailable", -1);
+			if (ensure_cl_rec() || nr_cl_rec_img_history(cmot, mot_off / 4u, cb, cc, cd, ce, cf, cg, p, gx))
+				FAIL(nr_cl_error(), -1);
+			g.recorded++;
+			return 0;
+		}
+	}
+	if (ensure_vk_rec()) return -1;
 	VkPhysicalDeviceProperties props;
 	vkGetPhysicalDeviceProperties(g.pd, &props);
 	if (gx > props.limits.maxComputeWorkGroupCount[0] ||
@@ -3589,12 +3804,14 @@ int xmx_submit(void)
 	if (g.rec_cl == 1) {
 		g.rec_cl = 0;
 		vkResetCommandBuffer(g.rcb, 0);
-		if (cl_sync_shadows_in()) return -1;
+		if (cl_sync_id_list_in(g.rec_sh_in, g.rec_n_sh_in)) { rec_shadows_clear(); return -1; }
 		int passes = 0;
-		if (nr_cl_submit(&passes) < 0) FAIL(nr_cl_error(), -1);
-		if (cl_sync_shadows_out()) return -1;
+		if (nr_cl_submit(&passes) < 0) { rec_shadows_clear(); FAIL(nr_cl_error(), -1); }
+		if (cl_sync_id_list_out(g.rec_sh_out, g.rec_n_sh_out)) { rec_shadows_clear(); return -1; }
+		rec_shadows_clear();
 		return passes;
 	}
+	rec_shadows_clear();
 	g.rec_cl = 0;
 	VkResult r = vkEndCommandBuffer(g.rcb);
 	if (r) FAIL("end resident recording", r);
@@ -3624,8 +3841,18 @@ int xmx_graph_capture(void)
 		graphs[id].stamps = 0;
 		free(graphs[id].kinds);
 		graphs[id].kinds = NULL;
+		free(graphs[id].sh_in); free(graphs[id].sh_out);
+		graphs[id].sh_in = graphs[id].sh_out = NULL;
+		graphs[id].n_sh_in = g.rec_n_sh_in;
+		graphs[id].n_sh_out = g.rec_n_sh_out;
+		if (g.rec_n_sh_in > 0 && (graphs[id].sh_in = malloc((size_t)g.rec_n_sh_in * sizeof(int))))
+			memcpy(graphs[id].sh_in, g.rec_sh_in, (size_t)g.rec_n_sh_in * sizeof(int));
+		if (g.rec_n_sh_out > 0 && (graphs[id].sh_out = malloc((size_t)g.rec_n_sh_out * sizeof(int))))
+			memcpy(graphs[id].sh_out, g.rec_sh_out, (size_t)g.rec_n_sh_out * sizeof(int));
+		rec_shadows_clear();
 		return id;
 	}
+	rec_shadows_clear();
 	g.rec_cl = 0;
 	VkCommandBuffer replacement;
 	VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -3656,10 +3883,10 @@ int xmx_graph_run(int id)
 	if (id < 0 || id >= MAX_GRAPHS || (!graphs[id].commands && !graphs[id].cl_id_plus1))
 		FAIL("graph is not live", 0);
 	if (graphs[id].cl_id_plus1 > 0) {
-		if (cl_sync_shadows_in()) return -1;
+		if (cl_sync_id_list_in(graphs[id].sh_in, graphs[id].n_sh_in)) return -1;
 		int passes = nr_cl_graph_run(graphs[id].cl_id_plus1 - 1);
 		if (passes < 0) FAIL(nr_cl_error(), -1);
-		if (cl_sync_shadows_out()) return -1;
+		if (cl_sync_id_list_out(graphs[id].sh_out, graphs[id].n_sh_out)) return -1;
 		return passes;
 	}
 	int passes = submit_commands(graphs[id].commands, graphs[id].passes);
@@ -3833,6 +4060,14 @@ static int import_buffer(unsigned pid, unsigned long long handle, unsigned long 
 	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
 	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
 	rb->size=bytes;rb->mapped=0;rb->gen=++g.next_buf_gen;rb->live=1;
+	if (g.cl_active && nr_cl_has_ext_mem() == 1
+	    && (d3d12 || type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)) {
+		int cid = nr_cl_buf_import_win32((void *)copy, (uint64_t)bytes);
+		if (cid >= 0) {
+			rb->cl_buf_plus1 = cid + 1;
+			rb->cl_shadow = 0;
+		}
+	}
 	CloseHandle(copy);
 	return id;
 import_failed:
@@ -3925,6 +4160,13 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
 	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
 	rb->size=bytes;rb->mapped=0;rb->gen=++g.next_buf_gen;rb->live=1;
+	if (g.cl_active && nr_cl_has_ext_mem() == 1) {
+		int cid = nr_cl_buf_import_fd(fd, (uint64_t)bytes);
+		if (cid >= 0) {
+			rb->cl_buf_plus1 = cid + 1;
+			rb->cl_shadow = 0;
+		}
+	}
 	return id;
 import_failed:
 	if(fd>=0) close(fd);
@@ -4187,7 +4429,10 @@ int xmx_sem_pass(int fence, unsigned long long wait, unsigned long long signal)
 #define MAX_BATCH 8
 #define BATCH_STAMPS 8
 static struct {
-	VkCommandBuffer cb[MAX_BATCH]; int cl_id_plus1[MAX_BATCH]; unsigned char owned[MAX_BATCH]; int n, passes;
+	VkCommandBuffer cb[MAX_BATCH]; int cl_id_plus1[MAX_BATCH]; int graph_id[MAX_BATCH];
+	int *tmp_sh_in[MAX_BATCH], tmp_n_sh_in[MAX_BATCH];
+	int *tmp_sh_out[MAX_BATCH], tmp_n_sh_out[MAX_BATCH];
+	unsigned char owned[MAX_BATCH]; int n, passes;
 	VkCommandBuffer spare[MAX_BATCH]; int spares;
 	VkQueryPool stamps; float period;
 	double last_cl_ms;
@@ -4197,6 +4442,15 @@ static struct {
 static void batch_clear(void)
 {
 	for (int i = 0; i < batch.n; i++) {
+		batch.graph_id[i] = -1;
+		if (batch.owned[i] == 2) {
+			if (batch.cl_id_plus1[i] > 0) nr_cl_graph_destroy(batch.cl_id_plus1[i] - 1);
+			free(batch.tmp_sh_in[i]);
+			free(batch.tmp_sh_out[i]);
+			batch.tmp_sh_in[i] = batch.tmp_sh_out[i] = NULL;
+			batch.tmp_n_sh_in[i] = batch.tmp_n_sh_out[i] = 0;
+			continue;
+		}
 		if (!batch.owned[i]) continue;
 		if (batch.spares < MAX_BATCH) batch.spare[batch.spares++] = batch.cb[i];
 		else vkFreeCommandBuffers(g.dev, g.cpool, 1, &batch.cb[i]);
@@ -4211,6 +4465,29 @@ int xmx_batch_cut(void)
 	if (!g.recording) FAIL("no recording to cut", 0);
 	if (g.prof) FAIL("a profiled recording is submitted alone", 0);
 	if (batch.n >= MAX_BATCH) FAIL("too many parts for one submission", 0);
+	if (g.rec_cl == 1) {
+		int passes = 0;
+		int cid = nr_cl_graph_capture(&passes);
+		g.recording = 0;
+		g.rec_cl = 0;
+		vkResetCommandBuffer(g.rcb, 0);
+		if (cid < 0) { rec_shadows_clear(); FAIL(nr_cl_error(), -1); }
+		int slot = batch.n++;
+		batch.cb[slot] = VK_NULL_HANDLE;
+		batch.cl_id_plus1[slot] = cid + 1;
+		batch.graph_id[slot] = -1;
+		batch.owned[slot] = 2;
+		batch.tmp_sh_in[slot] = batch.tmp_sh_out[slot] = NULL;
+		batch.tmp_n_sh_in[slot] = g.rec_n_sh_in;
+		batch.tmp_n_sh_out[slot] = g.rec_n_sh_out;
+		if (g.rec_n_sh_in > 0 && (batch.tmp_sh_in[slot] = malloc((size_t)g.rec_n_sh_in * sizeof(int))))
+			memcpy(batch.tmp_sh_in[slot], g.rec_sh_in, (size_t)g.rec_n_sh_in * sizeof(int));
+		if (g.rec_n_sh_out > 0 && (batch.tmp_sh_out[slot] = malloc((size_t)g.rec_n_sh_out * sizeof(int))))
+			memcpy(batch.tmp_sh_out[slot], g.rec_sh_out, (size_t)g.rec_n_sh_out * sizeof(int));
+		batch.passes += passes;
+		rec_shadows_clear();
+		return 0;
+	}
 	VkCommandBuffer next;
 	VkResult r;
 	if (batch.spares) next = batch.spare[--batch.spares];
@@ -4225,11 +4502,13 @@ int xmx_batch_cut(void)
 	}
 	batch.cb[batch.n] = g.rcb;
 	batch.cl_id_plus1[batch.n] = 0;
+	batch.graph_id[batch.n] = -1;
 	batch.owned[batch.n++] = 1;
 	batch.passes += g.recorded;
 	g.rcb = next;
 	g.recording = 0;
 	g.rec_cl = 0;
+	rec_shadows_clear();
 	return 0;
 }
 
@@ -4242,6 +4521,7 @@ int xmx_batch_graph(int id)
 	if (batch.n >= MAX_BATCH) FAIL("too many parts for one submission", 0);
 	batch.cb[batch.n] = graphs[id].commands;
 	batch.cl_id_plus1[batch.n] = graphs[id].cl_id_plus1;
+	batch.graph_id[batch.n] = id;
 	batch.owned[batch.n++] = 0;
 	batch.passes += graphs[id].passes;
 	return 0;
@@ -4316,20 +4596,41 @@ int xmx_batch_submit(int wait, unsigned long long wait_value, int signal, unsign
 	while (i < batch.n) {
 		if (batch.cl_id_plus1[i] > 0) {
 			if (semaphores[0] && !wait_consumed) {
-				if (submit_vk_slice(NULL, 0, semaphores[0], timeline[0], values[0],
-						    VK_NULL_HANDLE, 0, 0))
-					return -1;
-				wait_consumed = 1;
+				if (timeline[0] && !xmx_sem_wait(ids[0], values[0], 10000000000ull)) {
+					wait_consumed = 1;
+				} else {
+					if (submit_vk_slice(NULL, 0, semaphores[0], timeline[0], values[0],
+							    VK_NULL_HANDLE, 0, 0))
+						return -1;
+					wait_consumed = 1;
+				}
 			}
-			if (cl_sync_shadows_in()) { batch_clear(); return -1; }
+			int start = i;
+			while (i < batch.n && batch.cl_id_plus1[i] > 0) i++;
+			int sh_in[128], n_in = 0, sh_out[128], n_out = 0;
+			for (int j = start; j < i; j++) {
+				int gid = batch.graph_id[j];
+				const int *pin = (gid >= 0) ? graphs[gid].sh_in : batch.tmp_sh_in[j];
+				int nin = (gid >= 0) ? graphs[gid].n_sh_in : batch.tmp_n_sh_in[j];
+				const int *pout = (gid >= 0) ? graphs[gid].sh_out : batch.tmp_sh_out[j];
+				int nout = (gid >= 0) ? graphs[gid].n_sh_out : batch.tmp_n_sh_out[j];
+				for (int k = 0; k < nin; k++) add_unique_id(sh_in, &n_in, 128, pin[k]);
+				for (int k = 0; k < nout; k++) add_unique_id(sh_out, &n_out, 128, pout[k]);
+			}
+			if (cl_sync_id_list_in(sh_in, n_in)) { batch_clear(); return -1; }
 			double cl_t0 = frame_ms();
-			if (nr_cl_graph_run(batch.cl_id_plus1[i] - 1) < 0) {
-				batch_clear();
-				FAIL(nr_cl_error(), -1);
+			for (int j = start; j < i; j++) {
+				if (i - start > 1) nr_cl_mark_time_start();
+				if (nr_cl_graph_enqueue(batch.cl_id_plus1[j] - 1) < 0) {
+					batch_clear();
+					FAIL(nr_cl_error(), -1);
+				}
+				if (i - start > 1) nr_cl_mark_time_end();
 			}
-			batch.last_cl_ms = frame_ms() - cl_t0;
-			if (cl_sync_shadows_out()) { batch_clear(); return -1; }
-			i++;
+			if (nr_cl_finish() < 0) { batch_clear(); FAIL(nr_cl_error(), -1); }
+			double mms = nr_cl_last_mark_ms();
+			batch.last_cl_ms = (mms > 0.0) ? mms : (frame_ms() - cl_t0);
+			if (cl_sync_id_list_out(sh_out, n_out)) { batch_clear(); return -1; }
 		} else {
 			int start = i;
 			while (i < batch.n && !batch.cl_id_plus1[i]) i++;
@@ -4388,6 +4689,9 @@ int xmx_rec_external(int a, int b, int release, unsigned long long stamp_offset,
 		     unsigned stamp_bytes)
 {
 	if (!g.recording) FAIL("invalid recorded external ownership", 0);
+	if (g.rec_cl == 1) {
+		if (xmx_batch_cut() || xmx_begin()) return -1;
+	}
 	if (ensure_vk_rec()) return -1;
 	return record_external(g.rcb, a, b, release, stamp_offset, stamp, stamp_bytes);
 }
@@ -4397,8 +4701,13 @@ int xmx_rec_external(int a, int b, int release, unsigned long long stamp_offset,
 int xmx_rec_timestamp(int slot)
 {
 	if (!g.recording) FAIL("timestamp outside a recording", 0);
-	if (ensure_vk_rec()) return -1;
 	if (slot < 0 || slot >= BATCH_STAMPS) FAIL("timestamp slot out of range", 0);
+	if (g.cl_active && nr_cl_img_active() && g.rec_cl != 0) {
+		if (ensure_cl_rec() || nr_cl_rec_timestamp(slot)) FAIL(nr_cl_error(), -1);
+		g.rec_has_ts = 1;
+		return 0;
+	}
+	if (ensure_vk_rec()) return -1;
 	if (!batch.stamps) {
 		VkPhysicalDeviceProperties props;
 		vkGetPhysicalDeviceProperties(g.pd, &props);
@@ -4417,7 +4726,13 @@ int xmx_rec_timestamp(int slot)
 /* The first `count` timestamps of the last submission that wrote them, in nanoseconds. */
 int xmx_timestamps(double *out, int count)
 {
-	if (!batch.stamps || !out || count < 1 || count > BATCH_STAMPS) FAIL("no timestamps to read", 0);
+	if (!out || count < 1 || count > BATCH_STAMPS) FAIL("no timestamps to read", 0);
+	if (g.cl_active && nr_cl_img_active()) {
+		unsigned need = (1u << count) - 1u;
+		if ((nr_cl_timestamps_mask() & need) == need)
+			return nr_cl_timestamps(out, count);
+	}
+	if (!batch.stamps) FAIL("no timestamps to read", 0);
 	uint64_t ticks[BATCH_STAMPS];
 	VkResult r = vkGetQueryPoolResults(g.dev, batch.stamps, 0, (uint32_t)count, sizeof ticks[0] * (size_t)count,
 					   ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
@@ -4495,6 +4810,7 @@ static int batch_add(VkCommandBuffer cb, int passes)
 	if (batch.n >= MAX_BATCH) { batch_clear(); FAIL("too many parts for one submission", 0); }
 	batch.cb[batch.n] = cb;
 	batch.cl_id_plus1[batch.n] = 0;
+	batch.graph_id[batch.n] = -1;
 	batch.owned[batch.n++] = 0;
 	batch.passes += passes;
 	return 0;
@@ -4509,6 +4825,7 @@ static int batch_add_graph(int id)
 	if (batch.n >= MAX_BATCH) { batch_clear(); FAIL("too many parts for one submission", 0); }
 	batch.cb[batch.n] = graphs[id].commands;
 	batch.cl_id_plus1[batch.n] = graphs[id].cl_id_plus1;
+	batch.graph_id[batch.n] = id;
 	batch.owned[batch.n++] = 0;
 	batch.passes += graphs[id].passes;
 	return 0;
@@ -4566,6 +4883,40 @@ static int delta_value(const uint32_t w[3], unsigned long long elements, unsigne
 	return w[2] == 3 || (decide && fabs(v - threshold) <= bound) ? -1 : 0;
 }
 
+static int frame_all_cl(const struct xmx_frame_args *f)
+{
+	if (!g.cl_active || !nr_cl_img_active() || !f) return 0;
+	if (f->a >= 0) {
+		if (f->wait < 0 || f->signal < 0 || !external_timeline[f->wait] || !external_timeline[f->signal])
+			return 0;
+		if (rbufs[f->a].cl_buf_plus1 <= 0 || rbufs[f->a].cl_shadow ||
+		    rbufs[f->b].cl_buf_plus1 <= 0 || rbufs[f->b].cl_shadow)
+			return 0;
+	}
+	if (f->first < 0 || f->net < 0 || !graphs[f->first].cl_id_plus1 || !graphs[f->net].cl_id_plus1)
+		return 0;
+	if (f->pre[0] < 0 || f->post[0] < 0 || !graphs[f->pre[0]].cl_id_plus1 || !graphs[f->post[0]].cl_id_plus1)
+		return 0;
+	if (f->temporal && (f->pre[1] < 0 || f->post[1] < 0 || !graphs[f->pre[1]].cl_id_plus1 || !graphs[f->post[1]].cl_id_plus1))
+		return 0;
+	return 1;
+}
+
+static int signal_timeline_sem(int sem_id, uint64_t value)
+{
+#ifdef _WIN32
+	VkSemaphore sem = external_semaphores[sem_id];
+	VkSemaphoreSignalInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+				     .semaphore = sem, .value = value };
+	VkResult r = vkSignalSemaphore(g.dev, &si);
+	if (r == VK_SUCCESS) return 0;
+	return submit_vk_slice(NULL, 0, VK_NULL_HANDLE, 0, 0, sem, 1, value);
+#else
+	(void)sem_id; (void)value;
+	return 0;
+#endif
+}
+
 /* The second submission, its history decided: pre (unless speculatively run in the first
  * submission for an OpenCL graph), the network and post, then the release. */
 static int frame_second_impl(const struct xmx_frame_args *f, int history, int pre_done,
@@ -4577,6 +4928,62 @@ static int frame_second_impl(const struct xmx_frame_args *f, int history, int pr
 	out->change = NAN;
 	int h = out->history = history ? 1 : 0;
 	int skipped_pre = (pre_done == h);
+	if (frame_all_cl(f)) {
+		double t0 = frame_ms();
+		int sh_in[128], n_in = 0, sh_out[128], n_out = 0;
+		int gids[3]; int ng = 0;
+		if (!skipped_pre) gids[ng++] = f->pre[h];
+		gids[ng++] = f->net;
+		gids[ng++] = f->post[h];
+		for (int i = 0; i < ng; i++) {
+			for (int k = 0; k < graphs[gids[i]].n_sh_in; k++)
+				add_unique_id(sh_in, &n_in, 128, graphs[gids[i]].sh_in[k]);
+			for (int k = 0; k < graphs[gids[i]].n_sh_out; k++)
+				add_unique_id(sh_out, &n_out, 128, graphs[gids[i]].sh_out[k]);
+		}
+		if (cl_sync_id_list_in(sh_in, n_in)) return -1;
+		if (!skipped_pre && nr_cl_graph_enqueue(graphs[f->pre[h]].cl_id_plus1 - 1) < 0)
+			FAIL(nr_cl_error(), -1);
+		nr_cl_mark_time_start();
+		if (nr_cl_graph_enqueue(graphs[f->net].cl_id_plus1 - 1) < 0)
+			FAIL(nr_cl_error(), -1);
+		nr_cl_mark_time_end();
+		if (nr_cl_graph_enqueue(graphs[f->post[h]].cl_id_plus1 - 1) < 0)
+			FAIL(nr_cl_error(), -1);
+		if (f->a >= 0 && f->stamp_bytes > 0) {
+			if (nr_cl_enqueue_write_stamp(rbufs[f->b].cl_buf_plus1 - 1, f->stamp_offset,
+						      f->stamp, f->stamp_bytes) < 0)
+				FAIL(nr_cl_error(), -1);
+		}
+		if (nr_cl_finish() < 0) FAIL(nr_cl_error(), -1);
+		if (cl_sync_id_list_out(sh_out, n_out)) return -1;
+		if (f->a >= 0 && signal_timeline_sem(f->signal, f->signal_value) != 0) return -1;
+		out->stage = 2;
+		out->second_ms = frame_ms() - t0;
+		uint32_t w[3];
+		if (read_words(f->nonfinite, w, 1)) return -1;
+		if (w[0]) out->status = 2;
+		if (f->change >= 0) {
+			if (read_words(f->change, w, 3)) return -1;
+			if (delta_value(w, f->change_elements, f->change_count, 0, 0.0, &out->change) < 0)
+				out->change_exact = 1;
+		}
+		if (nr_cl_timestamps(out->stamps, 4) != 0) return -1;
+		double net_ns = nr_cl_last_mark_ms() * 1e6;
+		if (net_ns < 0.0) net_ns = 0.0;
+		double pre_ns = out->stamps[1] - out->stamps[0];
+		if (pre_ns < 0.0) pre_ns = 0.0;
+		if (skipped_pre) {
+			out->stamps[1] = out->stamps[2] - net_ns;
+			out->stamps[0] = out->stamps[1] - pre_ns;
+			out->first_ms -= pre_ns / 1e6;
+			if (out->first_ms < 0.0) out->first_ms = 0.0;
+		} else {
+			out->stamps[1] = out->stamps[2] - net_ns;
+			out->stamps[0] = out->stamps[1] - pre_ns;
+		}
+		return 0;
+	}
 	batch.last_cl_ms = 0.0;
 	if ((!skipped_pre && batch_add_graph(f->pre[h])) || batch_add_graph(f->net) || batch_add_graph(f->post[h]))
 		return -1;
@@ -4621,13 +5028,76 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 	out->change = NAN;
 	if (g.recording || batch.n) FAIL("a frame cannot run inside a recording or a submission", 0);
 	if (g.prof) FAIL("a profiled frame is submitted alone", 0);
+	if (frame_all_cl(f)) {
+		if (f->a >= 0 && xmx_sem_wait(f->wait, f->wait_value, 10000000000ull))
+			FAIL("wait for D3D12 input fence timed out", VK_TIMEOUT);
+		nr_cl_timestamps_clear();
+		int spec_pre = -1;
+		int h_spec = (f->temporal && f->history_frames > 0 && f->game_reset != 1) ? 1 : 0;
+		int pid = f->pre[h_spec];
+		if (pid >= 0 && pid < MAX_GRAPHS && graphs[pid].cl_id_plus1 > 0)
+			spec_pre = h_spec;
+		int sh_in[128], n_in = 0, sh_out[128], n_out = 0;
+		for (int k = 0; k < graphs[f->first].n_sh_in; k++)
+			add_unique_id(sh_in, &n_in, 128, graphs[f->first].sh_in[k]);
+		for (int k = 0; k < graphs[f->first].n_sh_out; k++)
+			add_unique_id(sh_out, &n_out, 128, graphs[f->first].sh_out[k]);
+		if (spec_pre >= 0) {
+			for (int k = 0; k < graphs[pid].n_sh_in; k++)
+				add_unique_id(sh_in, &n_in, 128, graphs[pid].sh_in[k]);
+			for (int k = 0; k < graphs[pid].n_sh_out; k++)
+				add_unique_id(sh_out, &n_out, 128, graphs[pid].sh_out[k]);
+		}
+		if (cl_sync_id_list_in(sh_in, n_in)) return -1;
+		double t0 = frame_ms();
+		if (nr_cl_graph_enqueue(graphs[f->first].cl_id_plus1 - 1) < 0)
+			FAIL(nr_cl_error(), -1);
+		if (spec_pre >= 0 && nr_cl_graph_enqueue(graphs[pid].cl_id_plus1 - 1) < 0)
+			FAIL(nr_cl_error(), -1);
+		if (nr_cl_finish() < 0) FAIL(nr_cl_error(), -1);
+		if (cl_sync_id_list_out(sh_out, n_out)) return -1;
+		out->stage = 1;
+		out->first_ms = frame_ms() - t0;
+		uint32_t w[8];
+		if (f->region >= 0) {
+			if (read_words(f->region, w, 8)) return -1;
+			for (int i = 0; i < 8; i++)
+				if (w[i] != 0xffffffffu && (w[i] <= 2) != (i < 4)) { out->status = 1; return 0; }
+		}
+		int history;
+		if (f->follow) {
+			double share, apart;
+			if (read_words(f->share, w, 3)) return -1;
+			if (delta_value(w, f->share_elements, f->share_count, 0, 0.0, &share) < 0 || !(share > 0)) {
+				out->status = 3;
+				return 0;
+			}
+			if (read_words(f->cut, w, 3)) return -1;
+			if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit * share, &apart) < 0) {
+				out->status = 3;
+				return 0;
+			}
+			out->cut = apart / share;
+			history = f->game_reset != 1 && (out->cut <= f->cut_limit || f->game_reset == 0);
+		} else {
+			if (f->cut >= 0) {
+				if (read_words(f->cut, w, 3)) return -1;
+				if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit, &out->cut) < 0) {
+					out->status = 3;
+					return 0;
+				}
+			}
+			history = f->temporal && f->history_frames > 0 && out->cut <= f->cut_limit && f->game_reset != 1;
+		}
+		return frame_second_impl(f, history, spec_pre, out);
+	}
 	if (f->a >= 0 && (frame_handover(0, f) || batch_add(frame_cb[0], 0))) { batch_clear(); return -1; }
 	if (batch_add_graph(f->first)) return -1;
 	int spec_pre = -1;
 	if (f->net >= 0 && f->net < MAX_GRAPHS && graphs[f->net].cl_id_plus1 > 0 && batch.n < MAX_BATCH) {
 		int h_spec = (f->temporal && f->history_frames > 0 && f->game_reset != 1) ? 1 : 0;
 		int pid = f->pre[h_spec];
-		if (pid >= 0 && pid < MAX_GRAPHS && graphs[pid].commands != VK_NULL_HANDLE) {
+		if (pid >= 0 && pid < MAX_GRAPHS && (graphs[pid].commands != VK_NULL_HANDLE || graphs[pid].cl_id_plus1 > 0)) {
 			if (batch_add_graph(pid)) return -1;
 			spec_pre = h_spec;
 		}
@@ -4951,6 +5421,10 @@ int xmx_graph_destroy(int id)
 	}
 	free(graphs[id].kinds);
 	graphs[id].kinds = NULL;
+	free(graphs[id].sh_in);
+	free(graphs[id].sh_out);
+	graphs[id].sh_in = graphs[id].sh_out = NULL;
+	graphs[id].n_sh_in = graphs[id].n_sh_out = 0;
 	graphs[id].stamps = 0;
 	return 0;
 }

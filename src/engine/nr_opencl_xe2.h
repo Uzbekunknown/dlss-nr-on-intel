@@ -21,6 +21,7 @@ extern "C" {
 
 int nr_cl_init(void);
 int nr_cl_active(void);
+int nr_cl_img_active(void);
 int nr_cl_fast(void);
 /* External memory import mode: 0 = none (shadow fallback), 1 = primary (DMA-BUF / Win32 NT),
  * 2 = secondary (Win32 KMT). */
@@ -43,8 +44,31 @@ int nr_cl_rec_begin(void);
 void nr_cl_rec_abort(void);
 int nr_cl_graph_capture(int *out_passes);
 int nr_cl_graph_run(int cl_graph);
+int nr_cl_graph_enqueue(int cl_graph);
+int nr_cl_finish(void);
 int nr_cl_submit(int *out_passes);
 void nr_cl_graph_destroy(int cl_graph);
+int nr_cl_rec_timestamp(int slot);
+void nr_cl_timestamps_clear(void);
+unsigned nr_cl_timestamps_mask(void);
+int nr_cl_timestamps(double *out, int count);
+int nr_cl_mark_time_start(void);
+int nr_cl_mark_time_end(void);
+double nr_cl_last_mark_ms(void);
+int nr_cl_rec_img_preprocess(int raw_buf, int hist_buf, int feat_buf, int noise_buf,
+			     const uint32_t params[18], unsigned gx, unsigned gy);
+int nr_cl_rec_img_compose(int a_buf, int b_buf, int c_buf, int d_buf,
+			  int e_buf, int f_buf, int g_buf, int h_buf,
+			  int motion_buf, uint64_t motion_off_f32, int mask_buf,
+			  const uint32_t params[15], unsigned gx, unsigned gy);
+int nr_cl_rec_img_stats(int a_buf, int b_buf, int out_buf,
+			const uint32_t params[8], unsigned gx, unsigned gy);
+int nr_cl_rec_img_history(int motion_buf, uint64_t motion_off_f32,
+			  int b_buf, int c_buf, int d_buf,
+			  int e_buf, int f_buf, int g_buf,
+			  const uint32_t params[9], unsigned gx);
+int nr_cl_enqueue_write_stamp(int dst_buf, uint64_t byte_offset,
+			      const void *stamp, unsigned stamp_bytes);
 
 int nr_cl_rec_copy(int src, int dst, uint64_t src_off, uint64_t dst_off, uint64_t bytes);
 int nr_cl_rec_gemm(int a, int b, int c, int b_e4m3,
@@ -86,6 +110,7 @@ int nr_cl_rec_ffn_stem(int features, int adapter, int expand, int proj, int out,
 
 static inline int nr_cl_init(void) { return 0; }
 static inline int nr_cl_active(void) { return 0; }
+static inline int nr_cl_img_active(void) { return 0; }
 static inline int nr_cl_fast(void) { return 0; }
 static inline int nr_cl_has_ext_mem(void) { return 0; }
 static inline const char *nr_cl_error(void) { return "OpenCL Xe2 backend unsupported on this OS"; }
@@ -103,8 +128,29 @@ static inline int nr_cl_rec_begin(void) { return -1; }
 static inline void nr_cl_rec_abort(void) {}
 static inline int nr_cl_graph_capture(int *out_passes) { (void)out_passes; return -1; }
 static inline int nr_cl_graph_run(int cl_graph) { (void)cl_graph; return -1; }
+static inline int nr_cl_graph_enqueue(int cl_graph) { (void)cl_graph; return -1; }
+static inline int nr_cl_finish(void) { return -1; }
 static inline int nr_cl_submit(int *out_passes) { (void)out_passes; return -1; }
 static inline void nr_cl_graph_destroy(int cl_graph) { (void)cl_graph; }
+static inline int nr_cl_rec_timestamp(int slot) { (void)slot; return -1; }
+static inline void nr_cl_timestamps_clear(void) {}
+static inline unsigned nr_cl_timestamps_mask(void) { return 0u; }
+static inline int nr_cl_timestamps(double *out, int count) { (void)out; (void)count; return -1; }
+static inline int nr_cl_mark_time_start(void) { return -1; }
+static inline int nr_cl_mark_time_end(void) { return -1; }
+static inline double nr_cl_last_mark_ms(void) { return 0.0; }
+static inline int nr_cl_rec_img_preprocess(int r, int h, int f, int n, const uint32_t p[18], unsigned gx, unsigned gy)
+{ (void)r;(void)h;(void)f;(void)n;(void)p;(void)gx;(void)gy; return -1; }
+static inline int nr_cl_rec_img_compose(int a, int b, int c, int d, int e, int f, int g, int h,
+	int m, uint64_t mo, int mk, const uint32_t p[15], unsigned gx, unsigned gy)
+{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)m;(void)mo;(void)mk;(void)p;(void)gx;(void)gy; return -1; }
+static inline int nr_cl_rec_img_stats(int a, int b, int o, const uint32_t p[8], unsigned gx, unsigned gy)
+{ (void)a;(void)b;(void)o;(void)p;(void)gx;(void)gy; return -1; }
+static inline int nr_cl_rec_img_history(int m, uint64_t mo, int b, int c, int d, int e, int f, int g,
+	const uint32_t p[9], unsigned gx)
+{ (void)m;(void)mo;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)p;(void)gx; return -1; }
+static inline int nr_cl_enqueue_write_stamp(int dst, uint64_t off, const void *st, unsigned n)
+{ (void)dst;(void)off;(void)st;(void)n; return -1; }
 static inline int nr_cl_rec_copy(int s, int d, uint64_t so, uint64_t doff, uint64_t b)
 { (void)s; (void)d; (void)so; (void)doff; (void)b; return -1; }
 static inline int nr_cl_rec_gemm(int a, int b, int c, int be, unsigned M, unsigned N, unsigned K,

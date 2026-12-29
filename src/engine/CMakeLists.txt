@@ -4,6 +4,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
   set(NR_OPENCL_XE2_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_src.h")
   set(NR_OPENCL_XE2_FAST_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_fast_src.h")
   set(NR_OPENCL_XE2_XVE_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_xve_src.h")
+  set(NR_OPENCL_XE2_IMAGE_SRC_H "${CMAKE_CURRENT_BINARY_DIR}/nr_opencl_xe2_image_src.h")
   add_custom_command(
     OUTPUT "${NR_OPENCL_XE2_SRC_H}"
     COMMAND "${CMAKE_COMMAND}"
@@ -34,8 +35,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR WIN32)
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/opencl/xe2_fast_xve.cl"
             "${PROJECT_SOURCE_DIR}/cmake/embed_text.cmake"
     COMMENT "Embedding opencl/xe2_fast_xve.cl")
+  add_custom_command(
+    OUTPUT "${NR_OPENCL_XE2_IMAGE_SRC_H}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-DIN=${CMAKE_CURRENT_SOURCE_DIR}/opencl/xe2_image.cl"
+      "-DOUT=${NR_OPENCL_XE2_IMAGE_SRC_H}"
+      "-DSYM=NR_OPENCL_XE2_IMAGE_SRC"
+      -P "${PROJECT_SOURCE_DIR}/cmake/embed_text.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/opencl/xe2_image.cl"
+            "${PROJECT_SOURCE_DIR}/cmake/embed_text.cmake"
+    COMMENT "Embedding opencl/xe2_image.cl")
   add_library(xmx SHARED libxmx.c nr_opencl_xe2.c "${NR_OPENCL_XE2_SRC_H}" "${NR_OPENCL_XE2_FAST_SRC_H}"
-    "${NR_OPENCL_XE2_XVE_SRC_H}")
+    "${NR_OPENCL_XE2_XVE_SRC_H}" "${NR_OPENCL_XE2_IMAGE_SRC_H}")
   target_include_directories(xmx PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 else()
   add_library(xmx SHARED libxmx.c)
