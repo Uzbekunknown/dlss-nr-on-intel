@@ -143,6 +143,7 @@ enum {
 	K_MEGA_UP_FFN_WB,
 	K_WB_C64,
 	K_WB_C128,
+	K_WB_C256,
 	K_WB_C64_POOL,
 	K_WB_C128_POOL,
 	K_WATTN,
@@ -204,7 +205,7 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"mega_stem_window_pool", "mega_merge_window_head", "mega_ffn_window_c32",
 	"mega_ffn_window_c32_pool", "mega_ffn_window_c32_down",
 	"mega_upsample_ffn_window_c32",
-	"window_block_c64", "window_block_c128", "window_block_c64_pool", "window_block_c128_pool",
+	"window_block_c64", "window_block_c128", "window_block_c256", "window_block_c64_pool", "window_block_c128_pool",
 	"window_attention", "window_attention_8b", "global_attention", "global_attention_8b",
 	"unary_e4m3_half_v4", "unary_pool2_v4", "unary_publish_pool2_v4", "unary_upsample_add_v4", "unary_pad_end_v4",
 	"unary_op",
@@ -379,6 +380,7 @@ static int kernel_uses_256_grf(int kid)
 	case K_FFN_BRANCHED:
 	case K_FFN_SPLIT_C512:
 	case K_FFN_MIX_C128:
+	case K_WB_C256:
 	case K_GEMM_I8_B32X64:
 	case K_GEMM_I8_B32X64_QUP:
 	case K_GEMM_I8_B32X32_BLK:
@@ -1293,6 +1295,7 @@ static int arg_is_write_only(int kid, int idx)
 	case K_WB_HEAD:
 	case K_WB_C64:
 	case K_WB_C128:
+	case K_WB_C256:
 		return idx == 3;
 	case K_WB_POOL:
 	case K_WB_C64_POOL:
@@ -1615,7 +1618,8 @@ static void fuse_c32_graph(void)
 				int num_win = M / 64;
 				int wide_kid = (C == 64 && heads == 2) ? K_WB_C64
 					     : ((C == 128 && heads == 4) ? K_WB_C128
-					     : ((C == 256 && heads == 8 && cl.prog_xve) ? K_XVE_WB_C256 : -1));
+					     : ((C == 256 && heads == 8 && cl.prog_xve) ? K_XVE_WB_C256
+					     : ((C == 256 && heads == 8 && !cl.no_e4m3) ? K_WB_C256 : -1)));
 				if (wide_kid >= 0 && (M % 64) == 0 &&
 				    m0->args[2].buf_id == m1->args[0].buf_id &&
 				    m0->args[3].buf_id == m1->args[1].buf_id &&
@@ -1660,7 +1664,7 @@ static void fuse_c32_graph(void)
 						merged.kid = wide_kid;
 						merged.kern = ck;
 						merged.dim = 1;
-						size_t lws0 = (size_t)heads * (wide_kid == K_XVE_WB_C256 ? 64u : 128u);
+						size_t lws0 = (size_t)heads * ((wide_kid == K_XVE_WB_C256 || wide_kid == K_WB_C256) ? 64u : 128u);
 						merged.gws[0] = (size_t)num_win * lws0;
 						merged.gws[1] = 1; merged.gws[2] = 1;
 						merged.lws[0] = lws0;
