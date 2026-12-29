@@ -917,3 +917,153 @@ DEFINE_XVE_WINDOW(xve_window_c128, 128, 4)
 DEFINE_XVE_WINDOW(xve_window_c256, 256, 8)
 DEFINE_XVE_WINDOW_POOL(xve_window_c64_pool, 64, 2)
 DEFINE_XVE_WINDOW_POOL(xve_window_c128_pool, 128, 4)
+
+/* ============================================================================
+ * 7. 16-row 8-bit Attention Kernels (4 SGs/WG = 64 rows, 2x SLM K/V reuse,
+ *    32-lane vISA softmax weight, DPAS_H P*V, full cache-line m8k32v1 stores)
+ * ============================================================================ */
+
+#define VIT_ROOT 5.65625f
+
+/* ViT softmax weight: clamp(logit * 0.08953857421875 + 1.708984375, 1.439453125, 1.9775390625),
+ * shifted into the FP16 exponent/mantissa form used by vit_weight_h8. */
+inline half8 xve_vit_weight(half8 logit) {
+    half8 y;
+#define L1(i) "mad.sat (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 0x3153:hf 0x3802:hf\n"
+#define L2(i) "mad (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x384e:hf 0x3dc2:hf\n"
+    __asm__(R4(L1) R4(L2) : "=rw"(y) : "rw"(logit));
+#undef L1
+#undef L2
+    ushort8 u = as_ushort8(y), v;
+#define L1(i) "shl (M1_NM, 32) %0(" i ",0)<1> %1(" i ",0)<1;1,0> 4:uw\n"
+#define L2(i) "add (M1_NM, 32) %0(" i ",0)<1> %0(" i ",0)<1;1,0> 0x4000:uw\n"
+    __asm__(R4(L1) R4(L2) : "=rw"(v) : "rw"(u));
+#undef L1
+#undef L2
+    return as_half8(v);
+}
+
+inline uint4 xve_unpack_e4m3_vnni4(ushort4 raw) {
+    uint4 r = convert_uint4(raw);
+    uint4 x = ((r & 0x00FFu) << 7) | ((r & 0xFF00u) << 15);
+    return x + (x & 0x40004000u);
+}
+
+inline void xve_store_keys_i8(local uint keys[4][8][16], short8 k_s, int sub8, uint lane) {
+    uint4 p = as_uint4(k_s), n;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        n[i] = sub_group_shuffle_xor(p[i], 1u);
+    if ((lane & 1u) == 0u) {
+        ushort16 pair = (ushort16)(as_ushort8(k_s), as_ushort8(n));
+        vstore8(as_uint8(pair.s08192a3b4c5d6e7f), sub8 & 1, &keys[sub8 >> 1][lane >> 1][0]);
+    }
+}
+
+XVE_KERNEL xve_global_attention_8b(
+    global ushort *Q_i8, global ushort *K_i8, global ushort *V_e4,
+    global float *Scale, global half *Out,
+    int rows, int tokens, int heads)
+{
+    int head = get_group_id(1);
+    int sg = get_sub_group_id();
+    uint lane = (uint)get_sub_group_local_id();
+    int row0 = get_group_id(0) * 64 + sg * 16;
+    bool busy0 = (row0 < rows);
+    bool busy1 = (row0 + 8 < rows);
+    local uint slm_K[4][8][16];
+    local uint slm_V[2][32][16];
+
+    size_t plane_i8 = (size_t)head * (size_t)rows * 16u;
+    short8 qa0 = (short8)(0), qa1 = (short8)(0);
+    if (busy0) {
+        ushort8 qu;
+        intel_sub_group_2d_block_read_16b_8r16x1c(Q_i8 + plane_i8, 32, rows, 32, (int2)(0, row0), (ushort *)&qu);
+        qa0 = as_short8(qu);
+    }
+    if (busy1) {
+        ushort8 qu;
+        intel_sub_group_2d_block_read_16b_8r16x1c(Q_i8 + plane_i8, 32, rows, 32, (int2)(0, row0 + 8), (ushort *)&qu);
+        qa1 = as_short8(qu);
+    }
+
+    float qk_sc = Scale[head] * (VIT_ROOT / 16129.0f);
+    int blocks = (rows + 63) / 64;
+    float total_f = 0.0f;
+    half8 c00 = 0.0h, c01 = 0.0h, c10 = 0.0h, c11 = 0.0h;
+
+    for (int blk = 0; blk < blocks; ++blk) {
+        int first = blk * 64;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            int s8 = sg * 2 + r;
+            int kr = first + s8 * 8;
+            ushort8 ku = (ushort8)(0);
+            ushort4 v0 = (ushort4)(0), v1 = (ushort4)(0);
+            if (kr < rows) {
+                intel_sub_group_2d_block_read_16b_8r16x1c(K_i8 + plane_i8, 32, rows, 32, (int2)(0, kr), (ushort *)&ku);
+                intel_sub_group_2d_block_read_16b_4r16x1c(V_e4 + plane_i8, 64, rows >> 1, 64, (int2)(0,  kr >> 1), (ushort *)&v0);
+                intel_sub_group_2d_block_read_16b_4r16x1c(V_e4 + plane_i8, 64, rows >> 1, 64, (int2)(16, kr >> 1), (ushort *)&v1);
+            }
+            xve_store_keys_i8(slm_K, as_short8(ku), s8, lane);
+            intel_sub_group_block_write4(&slm_V[0][s8 * 4][0], xve_unpack_e4m3_vnni4(v0));
+            intel_sub_group_block_write4(&slm_V[1][s8 * 4][0], xve_unpack_e4m3_vnni4(v1));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (!busy0) continue;
+
+        half8 t0 = 0.0h, t1 = 0.0h;
+        if (first + 64 <= tokens) {
+            #pragma unroll
+            for (int chunk = 0; chunk < 4; ++chunk) {
+                uint8 kt = intel_sub_group_block_read8(&slm_K[chunk][0][0]);
+                uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][chunk * 8][0]);
+                uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][chunk * 8][0]);
+                int8 d0 = intel_sub_group_i8_i8_matrix_mad_k32(qa0, as_int8(kt), (int8)0);
+                int8 d1 = intel_sub_group_i8_i8_matrix_mad_k32(qa1, as_int8(kt), (int8)0);
+                half8 w0 = xve_vit_weight(convert_half8_rte(convert_float8(d0) * qk_sc));
+                half8 w1 = xve_vit_weight(convert_half8_rte(convert_float8(d1) * qk_sc));
+                t0 = chunk ? xve_add(t0, w0) : w0;
+                t1 = chunk ? xve_add(t1, w1) : w1;
+                c00 = DPAS_H(w0, vb0, c00);
+                c01 = DPAS_H(w0, vb1, c01);
+                c10 = DPAS_H(w1, vb0, c10);
+                c11 = DPAS_H(w1, vb1, c11);
+            }
+        } else {
+            #pragma unroll
+            for (int chunk = 0; chunk < 4; ++chunk) {
+                int start = first + chunk * 16;
+                int key_id = start + (int)lane;
+                half8 w0 = (half8)(0.0h), w1 = (half8)(0.0h);
+                if (start < rows) {
+                    uint8 kt = intel_sub_group_block_read8(&slm_K[chunk][0][0]);
+                    uint8 vb0 = intel_sub_group_block_read8(&slm_V[0][chunk * 8][0]);
+                    uint8 vb1 = intel_sub_group_block_read8(&slm_V[1][chunk * 8][0]);
+                    int8 d0 = intel_sub_group_i8_i8_matrix_mad_k32(qa0, as_int8(kt), (int8)0);
+                    int8 d1 = intel_sub_group_i8_i8_matrix_mad_k32(qa1, as_int8(kt), (int8)0);
+                    w0 = (key_id < tokens) ? xve_vit_weight(convert_half8_rte(convert_float8(d0) * qk_sc)) : (half8)(0.0h);
+                    w1 = (key_id < tokens) ? xve_vit_weight(convert_half8_rte(convert_float8(d1) * qk_sc)) : (half8)(0.0h);
+                    t0 = chunk ? xve_add(t0, w0) : w0;
+                    t1 = chunk ? xve_add(t1, w1) : w1;
+                    c00 = DPAS_H(w0, vb0, c00);
+                    c01 = DPAS_H(w0, vb1, c01);
+                    c10 = DPAS_H(w1, vb0, c10);
+                    c11 = DPAS_H(w1, vb1, c11);
+                }
+            }
+        }
+        total_f += xve_row_sums(t0, t1);
+    }
+    if (!busy0) return;
+
+    half n = convert_half_rte(native_recip(total_f) * 16.0f);
+    xve_mul_rows_lo(&c00, &c01, n);
+    xve_mul_rows_hi(&c10, &c11, n);
+    c00 *= (half8)(16.0h); c01 *= (half8)(16.0h);
+    c10 *= (half8)(16.0h); c11 *= (half8)(16.0h);
+    store_px8(Out, heads * 32, head * 32, 0, row0, rows, c00, c01);
+    if (busy1)
+        store_px8(Out, heads * 32, head * 32, 0, row0 + 8, rows, c10, c11);
+}

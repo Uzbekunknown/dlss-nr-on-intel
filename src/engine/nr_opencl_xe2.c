@@ -187,6 +187,7 @@ enum {
 	K_XVE_FFN_MIX_C256,
 	K_XVE_UP_FFN_MIX_C256,
 	K_XVE_WB_C256,
+	K_XVE_GATTN_8B,
 	K_COUNT
 };
 
@@ -215,6 +216,7 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"xve_window_c64", "xve_window_c128", "xve_window_c64_pool", "xve_window_c128_pool",
 	"xve_ffn_window_c32_down", "xve_project_up_ffn_window_c32", "xve_up_ffn_mix_c64", "xve_up_ffn_mix_c128",
 	"xve_ffn_mix_c256", "xve_up_ffn_mix_c256", "xve_window_c256",
+	"xve_global_attention_8b",
 };
 
 #define MAX_CL_BUFS 8192
@@ -391,7 +393,7 @@ static int kernel_uses_256_grf(int kid)
 
 static int kernel_xve(int kid)
 {
-	return kid >= K_XVE_SCALE_W && kid <= K_XVE_WB_C256;
+	return kid >= K_XVE_SCALE_W && kid <= K_XVE_GATTN_8B;
 }
 
 static int kernel_fast_only(int kid)
@@ -2298,9 +2300,17 @@ static void optimize_fast_int8_graph(void)
 				mna = 12; memcpy(ma, args, sizeof args);
 				if (main_nd.kern) {
 					red_nd = cl.rec_nodes[i + 1];
-					red_nd.kern = clone_with_args(K_GATTN_8B, 8, gargs);
-					red_nd.kid = K_GATTN_8B;
-					if (cl.profile) snprintf(red_nd.tag, sizeof red_nd.tag, "gattn8 %dx%d", M, a[8].v.i32);
+					if (cl.prog_xve && cl.kerns[K_XVE_GATTN_8B]) {
+						red_nd.kern = clone_with_args(K_XVE_GATTN_8B, 8, gargs);
+						red_nd.kid = K_XVE_GATTN_8B;
+						red_nd.lws[0] = 64u;
+						red_nd.gws[0] = (size_t)((M + 63) / 64) * 64u;
+						if (cl.profile) snprintf(red_nd.tag, sizeof red_nd.tag, "xgattn8 %dx%d", M, a[8].v.i32);
+					} else {
+						red_nd.kern = clone_with_args(K_GATTN_8B, 8, gargs);
+						red_nd.kid = K_GATTN_8B;
+						if (cl.profile) snprintf(red_nd.tag, sizeof red_nd.tag, "gattn8 %dx%d", M, a[8].v.i32);
+					}
 					rna = 8; memcpy(ra, gargs, sizeof gargs);
 					has_red = 1;
 					consumed_next = 1;
