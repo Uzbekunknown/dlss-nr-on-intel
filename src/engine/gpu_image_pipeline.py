@@ -377,10 +377,13 @@ class GPUImagePipeline:
             self.compose.record(raw,head,history=self.previous_neural,previous=self.previous_active,
                                 moved=(motion,STALE),target=output,composed=self.change_metric)
         else:
+            save_raw=bool(raw_mode and live.temporal>0 and history)
             self.compose.record(raw,head,history=self.previous_neural if history else None,
                                 previous=(self.previous_raw if raw_mode else self.previous_active) if history else None,
-                                target=output,composed=self.change_metric,previous_raw=raw_mode and history)
-        if raw_mode and live.temporal>0: self.rt.copy(raw,self.previous_raw,width*height*4)
+                                target=output,composed=self.change_metric,previous_raw=raw_mode and history,
+                                save_previous_raw=save_raw)
+        if raw_mode and live.temporal>0 and not (history and motion is None):
+            self.rt.copy(raw,self.previous_raw,width*height*4)
         if self.change_metric: self.stats.record_delta(self.compose.composed,self.active,aw,ah,slot="change")
         self.rt.rec_timestamp(3)
 
@@ -757,9 +760,12 @@ class GPUImagePipeline:
                                        previous=(self.previous_raw if raw_mode else self.previous_active)
                                        if history else None,
                                        target=output,composed=self.change_metric,
-                                       previous_raw=raw_mode and history,mask=mask is not None)
-        # The frame's bytes, for the next frame's composition: after this one has read the last.
-        if raw_mode and live.temporal>0: self.rt.copy(raw,self.previous_raw,width*height*4)
+                                       previous_raw=raw_mode and history,
+                                       save_previous_raw=bool(raw_mode and live.temporal>0 and history),
+                                       mask=mask is not None)
+        # The frame's bytes, for the next frame's composition: skipped when compose wrote them in-place.
+        if raw_mode and live.temporal>0 and not (history and not follow):
+            self.rt.copy(raw,self.previous_raw,width*height*4)
         change_of=(self.stats.record_delta(self.compose.composed,self.active,aw,ah,slot="change")
                    if self.change_metric else None)
         if graph is not None:

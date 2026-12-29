@@ -22,8 +22,8 @@ import xmxres
 
 BGRA, HISTORY, PREVIOUS, KEEP, GRADE, COMPOSED, MOVED = 1, 2, 4, 8, 16, 32, 64
 PREVIOUS_RAW = 512
-# A2B10G10R10's ten-bit channels, and the layer's interface mask (image_compose.comp).
-TEN, MASK = 8192, 16384
+# A2B10G10R10's ten-bit channels, the layer's interface mask, and in-place previous_raw update (image_compose.comp).
+TEN, MASK, SAVE_PREV_RAW = 8192, 16384, 32768
 # The formats the composition writes, and the flag each takes: what nr_daemon.decode reads.
 FORMATS = {37: 0, 43: 0, 44: BGRA, 50: BGRA, 64: TEN}
 # Detail and colour strength (image_compose.comp): the composition hands on its change, then the
@@ -218,7 +218,7 @@ class GPUImageComposer:
             raise ValueError(f"{name} buffer is missing, freed or too small")
 
     def record(self, raw, head, *, history=None, previous=None, target=None, composed=True,
-               moved=None, previous_raw=False, mask=False):
+               moved=None, previous_raw=False, save_previous_raw=False, mask=False):
         """Record one dispatch; buffers/commands must outlive submit completion.
 
         `target`: where the encoded frame goes, every pixel of it, instead of this composer's
@@ -275,7 +275,8 @@ class GPUImageComposer:
                  | (PREVIOUS if previous is not None else 0) | (KEEP if self.keep_neural else 0)
                  | (GRADE if self.has_grade else 0)
                  | (DETAIL_CHANGE if detailed else COMPOSED if composed else 0)
-                 | (MOVED if moved is not None else 0) | (PREVIOUS_RAW if previous_raw else 0))
+                 | (MOVED if moved is not None else 0) | (PREVIOUS_RAW if previous_raw else 0)
+                 | (SAVE_PREV_RAW if (previous_raw and save_previous_raw) else 0))
         operands = (raw, head, history, previous, encoded, self.neural,
                     self.composed if composed or detailed else None, self.settings)
         push = _Push()
