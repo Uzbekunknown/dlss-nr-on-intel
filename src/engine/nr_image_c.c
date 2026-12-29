@@ -584,9 +584,8 @@ int nr_img_prep_init_noise(struct nr_img_prep *p, const struct nr_rt *rt,
 static int dispatch_prep(const struct nr_img_prep *p, const struct image_preprocess_push *push,
 			 char *err, size_t err_cap)
 {
-	uint32_t wg = ((uint32_t)p->network_w * (uint32_t)p->network_h + 63u) / 64u;
-	uint32_t gx = 1u, gy = 1u;
-	nr_linear_grid(wg, &gx, &gy);
+	uint32_t gx = ((uint32_t)p->network_w + 15u) / 16u;
+	uint32_t gy = ((uint32_t)p->network_h + 15u) / 16u;
 	if (xmx_rec_image_pipeline(p->pipeline_id, push, sizeof(*push), gx, gy, 1u) != 0) {
 		set_err(err, err_cap, "xmx_rec_image_pipeline(preprocess): %s", xmx_error());
 		return -1;

@@ -127,7 +127,7 @@ class GPUImageResampler:
         flags = OUTPUT_RGB32 | (SOURCE_RGB32 if self.vk_format is None else 0)
         flags |= format_flags(self.vk_format)
         self.pipeline.record(self._push(source, target, flags=flags),
-                             *xmxres.linear_grid((self.network_w * self.network_h + 63) // 64))
+                             (self.network_w + 15) // 16, (self.network_h + 15) // 16, 1)
         self.runtime.recorded += 1
         return target
 
@@ -229,7 +229,7 @@ class GPUImagePreprocessor(GPUImageResampler):
         flags = format_flags(self.vk_format) | (HISTORY if history is not None else 0)
         self.pipeline.record(self._push(raw, target, history=history, noise=self.noise,
                                         flags=flags, controls=controls),
-                             *xmxres.linear_grid((self.network_w * self.network_h + 63) // 64))
+                             (self.network_w + 15) // 16, (self.network_h + 15) // 16, 1)
         self.runtime.recorded += 1
         return target
 

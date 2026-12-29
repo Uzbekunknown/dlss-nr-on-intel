@@ -114,7 +114,7 @@ class RecorderContract(unittest.TestCase):
             self.assertEqual((first.style, first.tone, first.structure), (1 / 128, .75, 1.5))
             # No automatic mask: its two lanes say so.
             self.assertEqual((first.skin, first.automatic), (-1, -1))
-            self.assertEqual((groups, gy, gz), (256, 1, 1))
+            self.assertEqual((groups, gy, gz), (8, 8, 1))
             self.assertEqual(prep.pipeline.calls[1][0].history, 0)
             self.assertEqual(prep.pipeline.calls[1][0].flags, BGRA)
             # Hogwarts Legacy's profile: the mask on, so the structure lane is 1 and the two
@@ -136,11 +136,11 @@ class RecorderContract(unittest.TestCase):
             source = self.rt.buffer(55 * 93 * source_bytes, np.uint8)
             target = self.rt.buffer(19 * 31 * 3)
             resample.record(source, target)
-            pc, groups, _, _ = resample.pipeline.calls[0]
+            pc, groups, gy, gz = resample.pipeline.calls[0]
             self.assertEqual(pc.flags, flags)
             self.assertEqual((pc.inner_w, pc.inner_h, pc.network_w, pc.network_h), (31, 19, 31, 19))
             self.assertEqual((pc.history, pc.noise), (0, 0))
-            self.assertEqual(groups, 10)
+            self.assertEqual((groups, gy, gz), (2, 2, 1))
 
     def test_invalid_regions_formats_and_aliases(self):
         for kwargs in ({"vk_format": 97}, {"width": 0}, {"width": 3.0},

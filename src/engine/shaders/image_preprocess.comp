@@ -15,12 +15,15 @@
 // frame index. Shader log/sin/cos do not reproduce NumPy's half bits reliably.
 #include "publish.glsl"
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 16, local_size_y = 16) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Raw {
     uint v[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer RGB {
     float v[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32RO {
+    uint v[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer Noise {
     float16_t v[];
@@ -31,6 +34,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer F
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer RGBOutput {
     float v[];
 };
+shared uint s_buf[16][128];
 
 // 104 bytes. Explicit scalar members keep the C ABI independent of vec3 padding.
 // style, tone, structure, skin and automatic are feature channels 10-14 as the host computed
@@ -163,53 +167,120 @@ float scaled_colour(float value) {
 }
 
 void main() {
-    /* The linear pixel this invocation owns, from a TWO-dimensional workgroup grid.
-     *
-     * One dimension takes 65535 groups, and a 4K frame's network is 7 million pixels - 110 000
-     * groups at 64 to a group - so `xmx_rec_image_pipeline` refused the dispatch and the whole
-     * image path was unavailable above 4 194 240 pixels, which is exactly where the old
-     * `--max-pixels` ceiling sat. With the y row folded in this way a one-row dispatch (gy == 1)
-     * computes the same index as `gl_GlobalInvocationID.x`, so nothing below the limit changes. */
-    uint pixel = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x
-               + gl_LocalInvocationID.x;
-    if (pixel >= p.network_w * p.network_h) return;
-    uint y = source_index(pixel / p.network_w, p.inner_h);
-    uint x = source_index(pixel % p.network_w, p.inner_w);
-    vec3 col = inner_rgb(y, x);
-    if ((p.flags & 8u) != 0u) {
-        RGBOutput output_colour = RGBOutput(p.features);
-        uint base = pixel * 3u;
-        output_colour.v[base] = col.x;
-        output_colour.v[base + 1u] = col.y;
-        output_colour.v[base + 2u] = col.z;
-        return;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint x0 = gl_WorkGroupID.x * 16u;
+    uint gx = x0 + lx;
+    uint gy = gl_WorkGroupID.y * 16u + ly;
+    uint row_px0 = gy * p.network_w + x0;
+    bool full_row = (gy < p.network_h) && (x0 + 16u <= p.network_w);
+    bool do_feat = ((p.flags & 8u) == 0u);
+    bool ok_noise = do_feat && full_row && ((row_px0 & 1u) == 0u) && ((p.noise & 3u) == 0u);
+    bool ok_hist = do_feat && ((p.flags & 2u) != 0u) && (gy < p.inner_h) && (x0 + 16u <= p.inner_w);
+    if (ok_noise) {
+        U32RO n32 = U32RO(p.noise + uint64_t(row_px0) * 6ul);
+        s_buf[ly][lx] = n32.v[lx];
+        if (lx < 8u) s_buf[ly][lx + 16u] = n32.v[lx + 16u];
     }
-    Noise noise = Noise(p.noise);
-    uint nb = pixel * 3u;
-    float n0 = float(noise.v[nb]);
-    float n1 = float(noise.v[nb + 1u]);
-    float n2 = float(noise.v[nb + 2u]);
-    float s0 = scaled_colour(col.x);
-    float s1 = scaled_colour(col.y);
-    float s2 = scaled_colour(col.z);
-    float o0 = s0, o1 = s1, o2 = s2;
-    if ((p.flags & 2u) != 0u) {
-        RGB hist = RGB(p.history);
-        uint hb = (y * p.inner_w + x) * 3u;
-        o0 = scaled_colour(hist.v[hb]);
-        o1 = scaled_colour(hist.v[hb + 1u]);
-        o2 = scaled_colour(hist.v[hb + 2u]);
+    if (ok_hist) {
+        U32RO h32 = U32RO(p.history + uint64_t(gy * p.inner_w + x0) * 12ul);
+        s_buf[ly][24u + lx] = h32.v[lx];
+        s_buf[ly][40u + lx] = h32.v[lx + 16u];
+        s_buf[ly][56u + lx] = h32.v[lx + 32u];
     }
+    barrier();
+
+    float n0 = 0.0, n1 = 0.0, n2 = 0.0;
+    float o0 = 0.0, o1 = 0.0, o2 = 0.0;
+    bool valid = (gx < p.network_w) && (gy < p.network_h);
+    uint pixel = gy * p.network_w + gx;
+    uint y = valid ? source_index(gy, p.inner_h) : 0u;
+    uint x = valid ? source_index(gx, p.inner_w) : 0u;
+
+    if (valid && do_feat) {
+        if (ok_noise) {
+            uint base = (lx >> 1u) * 3u;
+            if ((lx & 1u) == 0u) {
+                vec2 p01 = unpackHalf2x16(s_buf[ly][base]);
+                n0 = p01.x;
+                n1 = p01.y;
+                n2 = unpackHalf2x16(s_buf[ly][base + 1u]).x;
+            } else {
+                n0 = unpackHalf2x16(s_buf[ly][base + 1u]).y;
+                vec2 p12 = unpackHalf2x16(s_buf[ly][base + 2u]);
+                n1 = p12.x;
+                n2 = p12.y;
+            }
+        } else {
+            Noise noise = Noise(p.noise);
+            uint nb = pixel * 3u;
+            n0 = float(noise.v[nb]);
+            n1 = float(noise.v[nb + 1u]);
+            n2 = float(noise.v[nb + 2u]);
+        }
+        if ((p.flags & 2u) != 0u) {
+            if (ok_hist) {
+                uint hb = 24u + lx * 3u;
+                o0 = scaled_colour(uintBitsToFloat(s_buf[ly][hb]));
+                o1 = scaled_colour(uintBitsToFloat(s_buf[ly][hb + 1u]));
+                o2 = scaled_colour(uintBitsToFloat(s_buf[ly][hb + 2u]));
+            } else {
+                RGB hist = RGB(p.history);
+                uint hb = (y * p.inner_w + x) * 3u;
+                o0 = scaled_colour(hist.v[hb]);
+                o1 = scaled_colour(hist.v[hb + 1u]);
+                o2 = scaled_colour(hist.v[hb + 2u]);
+            }
+        }
+    }
+
+    uvec4 f0 = uvec4(0u), f1 = uvec4(0u);
+    if (valid) {
+        vec3 col = inner_rgb(y, x);
+        if (!do_feat) {
+            RGBOutput output_colour = RGBOutput(p.features);
+            uint base = pixel * 3u;
+            output_colour.v[base] = col.x;
+            output_colour.v[base + 1u] = col.y;
+            output_colour.v[base + 2u] = col.z;
+        } else {
+            float s0 = scaled_colour(col.x);
+            float s1 = scaled_colour(col.y);
+            float s2 = scaled_colour(col.z);
+            if ((p.flags & 2u) == 0u) { o0 = s0; o1 = s1; o2 = s2; }
+            f0 = uvec4(
+                packHalf2x16(vec2(n0, n1)),
+                packHalf2x16(vec2(n2, 1.0)),
+                packHalf2x16(vec2(s0, s1)),
+                packHalf2x16(vec2(s2, o0)));
+            f1 = uvec4(
+                packHalf2x16(vec2(o1, o2)),
+                packHalf2x16(vec2(p.style, p.tone)),
+                packHalf2x16(vec2(p.structure, p.skin)),
+                packHalf2x16(vec2(p.automatic, 0.0)));
+        }
+    }
+
+    barrier();
     FeaturesU4 out4 = FeaturesU4(p.features);
-    uint ob = pixel * 2u;
-    out4.v[ob] = uvec4(
-        packHalf2x16(vec2(n0, n1)),
-        packHalf2x16(vec2(n2, 1.0)),
-        packHalf2x16(vec2(s0, s1)),
-        packHalf2x16(vec2(s2, o0)));
-    out4.v[ob + 1u] = uvec4(
-        packHalf2x16(vec2(o1, o2)),
-        packHalf2x16(vec2(p.style, p.tone)),
-        packHalf2x16(vec2(p.structure, p.skin)),
-        packHalf2x16(vec2(p.automatic, 0.0)));
+    if (do_feat && full_row) {
+        uint sb = lx * 8u;
+        s_buf[ly][sb + 0u] = f0.x; s_buf[ly][sb + 1u] = f0.y;
+        s_buf[ly][sb + 2u] = f0.z; s_buf[ly][sb + 3u] = f0.w;
+        s_buf[ly][sb + 4u] = f1.x; s_buf[ly][sb + 5u] = f1.y;
+        s_buf[ly][sb + 6u] = f1.z; s_buf[ly][sb + 7u] = f1.w;
+    }
+    barrier();
+    if (do_feat) {
+        if (full_row) {
+            uint ob0 = row_px0 * 2u + lx;
+            uint s4 = lx * 4u;
+            out4.v[ob0] = uvec4(s_buf[ly][s4], s_buf[ly][s4 + 1u], s_buf[ly][s4 + 2u], s_buf[ly][s4 + 3u]);
+            out4.v[ob0 + 16u] = uvec4(s_buf[ly][s4 + 64u], s_buf[ly][s4 + 65u], s_buf[ly][s4 + 66u], s_buf[ly][s4 + 67u]);
+        } else if (valid) {
+            uint ob = pixel * 2u;
+            out4.v[ob] = f0;
+            out4.v[ob + 1u] = f1;
+        }
+    }
 }
