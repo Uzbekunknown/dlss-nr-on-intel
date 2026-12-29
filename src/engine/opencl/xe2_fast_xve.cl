@@ -919,6 +919,255 @@ DEFINE_XVE_WINDOW_POOL(xve_window_c64_pool, 64, 2)
 DEFINE_XVE_WINDOW_POOL(xve_window_c128_pool, 128, 4)
 
 /* ============================================================================
+ * 6b. Fused C = 64, 128 and 256 FFN + Mix + Window Block mega-kernels
+ *     Keeps the FFN_MIX output in SLM instead of round-tripping through DRAM.
+ *     4 strips x (C/32) heads per workgroup; shared union SLM:
+ *       C=64:  8 SGs/WG (lws=128), 16 KB SLM
+ *       C=128: 16 SGs/WG (lws=256), 32 KB SLM
+ *       C=256: 32 SGs/WG (lws=512), 64 KB SLM
+ * ============================================================================ */
+
+#define XVE_MEGA_SLM_DECL(HEADS) \
+    local union { \
+        struct { \
+            ushort x[4][(HEADS) * 2][2][8][16]; \
+            ushort ffn[4][(HEADS) * 2][2][8][16]; \
+        } s; \
+        head_slm kv[HEADS]; \
+        ushort att[4][(HEADS) * 2][2][8][16]; \
+    } slm;
+
+#define XVE_MEGA_BODY(C_DIM, HEADS) \
+    { \
+        global half *W1g = W1 + (size_t)head * (C_DIM) * 128u; \
+        global half *W2g = W2 + (size_t)head * 128u * 32u; \
+        half8 s0[2] = {0, 0}, s1[2] = {0, 0}; \
+        _Pragma("unroll 1") \
+        for (int hc = 0; hc < 128; hc += 64) { \
+            half8 h[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}}; \
+            _Pragma("unroll") \
+            for (int k = 0; k < (C_DIM); k += 32) { \
+                ushort16 x[2]; \
+                x[0] = (ushort16)(intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16][0][0][0]), \
+                                  intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16 + 1][0][0][0])); \
+                x[1] = (ushort16)(intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16][1][0][0]), \
+                                  intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16 + 1][1][0][0])); \
+                _Pragma("unroll") \
+                for (int p = 0; p < 2; ++p) { \
+                    uint16 wa, wb; \
+                    LOAD_W32(W1g, 256, (C_DIM), hc + p * 32, k, wa); \
+                    LOAD_W32(W1g, 256, (C_DIM), hc + p * 32, k + 16, wb); \
+                    h[p * 2][0]     = DPAS_H(x[0].lo, wa.lo, h[p * 2][0]); \
+                    h[p * 2][1]     = DPAS_H(x[1].lo, wa.lo, h[p * 2][1]); \
+                    h[p * 2 + 1][0] = DPAS_H(x[0].lo, wa.hi, h[p * 2 + 1][0]); \
+                    h[p * 2 + 1][1] = DPAS_H(x[1].lo, wa.hi, h[p * 2 + 1][1]); \
+                    h[p * 2][0]     = DPAS_H(x[0].hi, wb.lo, h[p * 2][0]); \
+                    h[p * 2][1]     = DPAS_H(x[1].hi, wb.lo, h[p * 2][1]); \
+                    h[p * 2 + 1][0] = DPAS_H(x[0].hi, wb.hi, h[p * 2 + 1][0]); \
+                    h[p * 2 + 1][1] = DPAS_H(x[1].hi, wb.hi, h[p * 2 + 1][1]); \
+                } \
+            } \
+            _Pragma("unroll") \
+            for (int p = 0; p < 4; ++p) { \
+                uint16 wc; \
+                LOAD_W32(W2g, 64, 128, 0, hc + p * 16, wc); \
+                half8 a = xve_gate(h[p][0]), b = xve_gate(h[p][1]); \
+                s0[0] = DPAS_H(a, wc.lo, s0[0]); \
+                s0[1] = DPAS_H(b, wc.lo, s0[1]); \
+                s1[0] = DPAS_H(a, wc.hi, s1[0]); \
+                s1[1] = DPAS_H(b, wc.hi, s1[1]); \
+            } \
+        } \
+        _Pragma("unroll") \
+        for (int r = 0; r < 2; ++r) { \
+            intel_sub_group_block_write_us8(&slm.s.ffn[strip][head * 2][r][0][0], as_ushort8(xve_e4m3(s0[r]))); \
+            intel_sub_group_block_write_us8(&slm.s.ffn[strip][head * 2 + 1][r][0][0], as_ushort8(xve_e4m3(s1[r]))); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        half fc0 = convert_half_rte(FfnCos[col + lane]), fc1 = convert_half_rte(FfnCos[col + 16 + lane]); \
+        _Pragma("unroll") \
+        for (int r = 0; r < 2; ++r) { \
+            ushort8 xl = intel_sub_group_block_read_us8(&slm.s.x[strip][head * 2][r][0][0]); \
+            ushort8 xh = intel_sub_group_block_read_us8(&slm.s.x[strip][head * 2 + 1][r][0][0]); \
+            s0[r] = xve_mul_lanes(as_half8(xl), fc0); \
+            s1[r] = xve_mul_lanes(as_half8(xh), fc1); \
+        } \
+        _Pragma("unroll") \
+        for (int k16 = 0; k16 < (C_DIM) / 16; ++k16) { \
+            uint16 wm; \
+            LOAD_W32(W_mix, (C_DIM) * 2, (C_DIM), col, k16 * 16, wm); \
+            ushort8 fa = intel_sub_group_block_read_us8(&slm.s.ffn[strip][k16][0][0][0]); \
+            ushort8 fb = intel_sub_group_block_read_us8(&slm.s.ffn[strip][k16][1][0][0]); \
+            s0[0] = DPAS_H(fa, wm.lo, s0[0]); \
+            s0[1] = DPAS_H(fb, wm.lo, s0[1]); \
+            s1[0] = DPAS_H(fa, wm.hi, s1[0]); \
+            s1[1] = DPAS_H(fb, wm.hi, s1[1]); \
+        } \
+        _Pragma("unroll") \
+        for (int r = 0; r < 2; ++r) { \
+            intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2][r][0][0], as_ushort8(xve_e4m3(s0[r]))); \
+            intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2 + 1][r][0][0], as_ushort8(xve_e4m3(s1[r]))); \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    half8 e[2], f[2], a[2], b[2], q0[2], q1[2]; \
+    { \
+        half8 o[3][2][2] = {{{0, 0}, {0, 0}}, {{0, 0}, {0, 0}}, {{0, 0}, {0, 0}}}; \
+        _Pragma("unroll") \
+        for (int k = 0; k < (C_DIM); k += 32) { \
+            ushort8 x00 = intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16][0][0][0]); \
+            ushort8 x01 = intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16][1][0][0]); \
+            ushort8 x10 = intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16 + 1][0][0][0]); \
+            ushort8 x11 = intel_sub_group_block_read_us8(&slm.s.x[strip][k / 16 + 1][1][0][0]); \
+            _Pragma("unroll") \
+            for (int p = 0; p < 3; ++p) { \
+                uint16 wa, wb; \
+                LOAD_W32(W_qkv, (C_DIM) * 6, (C_DIM), p * (C_DIM) + col, k, wa); \
+                LOAD_W32(W_qkv, (C_DIM) * 6, (C_DIM), p * (C_DIM) + col, k + 16, wb); \
+                o[p][0][0] = DPAS_H(x00, wa.lo, o[p][0][0]); \
+                o[p][0][1] = DPAS_H(x01, wa.lo, o[p][0][1]); \
+                o[p][1][0] = DPAS_H(x00, wa.hi, o[p][1][0]); \
+                o[p][1][1] = DPAS_H(x01, wa.hi, o[p][1][1]); \
+                o[p][0][0] = DPAS_H(x10, wb.lo, o[p][0][0]); \
+                o[p][0][1] = DPAS_H(x11, wb.lo, o[p][0][1]); \
+                o[p][1][0] = DPAS_H(x10, wb.hi, o[p][1][0]); \
+                o[p][1][1] = DPAS_H(x11, wb.hi, o[p][1][1]); \
+            } \
+        } \
+        half rc0 = convert_half_rte(ResCos[col + lane]), rc1 = convert_half_rte(ResCos[col + 16 + lane]); \
+        _Pragma("unroll") \
+        for (int i = 0; i < 2; ++i) { \
+            ushort8 xl = intel_sub_group_block_read_us8(&slm.s.x[strip][head * 2][i][0][0]); \
+            ushort8 xh = intel_sub_group_block_read_us8(&slm.s.x[strip][head * 2 + 1][i][0][0]); \
+            e[i] = xve_mul_lanes(as_half8(xl), rc0); \
+            f[i] = xve_mul_lanes(as_half8(xh), rc1); \
+        } \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        store_v(&slm.kv[head], strip, o[2][0], o[2][1]); \
+        normalize16(o[1][0], o[1][1], 1.0f); \
+        store_k(&slm.kv[head], strip, o[1][0], o[1][1]); \
+        q0[0] = o[0][0][0]; q0[1] = o[0][0][1]; q1[0] = o[0][1][0]; q1[1] = o[0][1][1]; \
+        normalize16(q0, q1, QkvScale[head]); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    attend16(&slm.kv[head], Bias + (size_t)head * 4096u, strip, q0, q1, a, b); \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    _Pragma("unroll") \
+    for (int i = 0; i < 2; ++i) { \
+        intel_sub_group_block_write_us8(&slm.att[strip][head * 2][i][0][0], as_ushort8(a[i])); \
+        intel_sub_group_block_write_us8(&slm.att[strip][head * 2 + 1][i][0][0], as_ushort8(b[i])); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    _Pragma("unroll") \
+    for (int c16 = 0; c16 < (C_DIM) / 16; ++c16) { \
+        uint16 wo; \
+        LOAD_W32(W_out, (C_DIM) * 2, (C_DIM), col, c16 * 16, wo); \
+        ushort8 u = intel_sub_group_block_read_us8(&slm.att[strip][c16][0][0][0]); \
+        ushort8 v = intel_sub_group_block_read_us8(&slm.att[strip][c16][1][0][0]); \
+        e[0] = DPAS_H(u, wo.lo, e[0]); \
+        e[1] = DPAS_H(v, wo.lo, e[1]); \
+        f[0] = DPAS_H(u, wo.hi, f[0]); \
+        f[1] = DPAS_H(v, wo.hi, f[1]); \
+    }
+
+#define DEFINE_XVE_MEGA(NAME, C_DIM, HEADS) \
+XVE_KERNEL NAME( \
+    global half *X, global half *W1, global half *W2, global half *W_mix, global float *FfnCos, \
+    global half *W_qkv, global half *W_out, global uchar *Target, \
+    global half *Bias, global float *ResCos, global float *QkvScale, \
+    int num_windows, int H, int W, int win_cols, int pad_top, int pad_left, uint flags) \
+{ \
+    int win = get_group_id(0); \
+    if (win >= num_windows) return; \
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id(); \
+    int head = sg >> 2, strip = sg & 3, col = head * 32; \
+    int wy = (win / win_cols) * 8 + strip * 2 - pad_top; \
+    int wx0 = (win % win_cols) * 8 - pad_left; \
+    XVE_MEGA_SLM_DECL(HEADS) \
+    _Pragma("unroll") \
+    for (int i = 0; i < 2; ++i) { \
+        half8 xl, xh; \
+        read_px8(X, (C_DIM), col, wy + i, wx0, H, W, &xl, &xh); \
+        intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2][i][0][0], as_ushort8(xl)); \
+        intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2 + 1][i][0][0], as_ushort8(xh)); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    XVE_MEGA_BODY(C_DIM, HEADS) \
+    _Pragma("unroll") \
+    for (int i = 0; i < 2; ++i) write_px8(Target, flags, (C_DIM), col, wy + i, wx0, H, W, e[i], f[i]); \
+}
+
+#define DEFINE_XVE_MEGA_POOL(NAME, C_DIM, HEADS) \
+XVE_KERNEL NAME( \
+    global half *X, global half *W1, global half *W2, global half *W_mix, global float *FfnCos, \
+    global half *W_qkv, global half *W_out, global half *SkipOut, \
+    global half *Bias, global float *ResCos, global float *QkvScale, global half *PoolOut, \
+    int num_windows, int H, int W, int win_cols, int pad_top, int pad_left) \
+{ \
+    int win = get_group_id(0); \
+    if (win >= num_windows) return; \
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id(); \
+    int head = sg >> 2, strip = sg & 3, col = head * 32; \
+    int wy = (win / win_cols) * 8 + strip * 2 - pad_top; \
+    int wx0 = (win % win_cols) * 8 - pad_left; \
+    XVE_MEGA_SLM_DECL(HEADS) \
+    _Pragma("unroll") \
+    for (int i = 0; i < 2; ++i) { \
+        half8 xl, xh; \
+        read_px8(X, (C_DIM), col, wy + i, wx0, H, W, &xl, &xh); \
+        intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2][i][0][0], as_ushort8(xl)); \
+        intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2 + 1][i][0][0], as_ushort8(xh)); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    XVE_MEGA_BODY(C_DIM, HEADS) \
+    write_skip_pool(SkipOut, PoolOut, (C_DIM), col, wy, wx0, H, W, e, f); \
+}
+
+#define DEFINE_XVE_UP_MEGA(NAME, C_DIM, HEADS) \
+XVE_KERNEL NAME( \
+    global half *Below, global half *W_up, global half *Skip, global float *Factors, \
+    global half *W1, global half *W2, global half *W_mix, global float *FfnCos, \
+    global half *W_qkv, global half *W_out, global uchar *Target, \
+    global half *Bias, global float *ResCos, global float *QkvScale, \
+    int num_windows, int H, int W, int win_cols, int pad_top, int pad_left, uint flags) \
+{ \
+    int win = get_group_id(0); \
+    if (win >= num_windows) return; \
+    int sg = get_sub_group_id(), lane = get_sub_group_local_id(); \
+    int head = sg >> 2, strip = sg & 3, col = head * 32; \
+    int wy = (win / win_cols) * 8 + strip * 2 - pad_top; \
+    int wx0 = (win % win_cols) * 8 - pad_left; \
+    XVE_MEGA_SLM_DECL(HEADS) \
+    { \
+        half4 up0 = 0.0h, up1 = 0.0h; \
+        half g0 = convert_half_rte(Factors[col + lane]), g1 = convert_half_rte(Factors[col + 16 + lane]); \
+        if (wy >= 0 && wy < H) project_px4(Below, W_up, (C_DIM), col, wy >> 1, wx0 / 2, W / 2, &up0, &up1); \
+        _Pragma("unroll") \
+        for (int i = 0; i < 2; ++i) { \
+            half8 xl, xh; \
+            read_px8(Skip, (C_DIM), col, wy + i, wx0, H, W, &xl, &xh); \
+            intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2][i][0][0], \
+                                            as_ushort8(xve_e4m3(xve_merge_up(xl, up0, g0, 1.0h)))); \
+            intel_sub_group_block_write_us8(&slm.s.x[strip][head * 2 + 1][i][0][0], \
+                                            as_ushort8(xve_e4m3(xve_merge_up(xh, up1, g1, 1.0h)))); \
+        } \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    XVE_MEGA_BODY(C_DIM, HEADS) \
+    _Pragma("unroll") \
+    for (int i = 0; i < 2; ++i) write_px8(Target, flags, (C_DIM), col, wy + i, wx0, H, W, e[i], f[i]); \
+}
+
+DEFINE_XVE_MEGA(xve_mega_c64, 64, 2)
+DEFINE_XVE_MEGA(xve_mega_c128, 128, 4)
+DEFINE_XVE_MEGA(xve_mega_c256, 256, 8)
+DEFINE_XVE_MEGA_POOL(xve_mega_c64_pool, 64, 2)
+DEFINE_XVE_MEGA_POOL(xve_mega_c128_pool, 128, 4)
+DEFINE_XVE_UP_MEGA(xve_up_mega_c64, 64, 2)
+DEFINE_XVE_UP_MEGA(xve_up_mega_c128, 128, 4)
+DEFINE_XVE_UP_MEGA(xve_up_mega_c256, 256, 8)
+
+/* ============================================================================
  * 7. 16-row 8-bit Attention Kernels (4 SGs/WG = 64 rows, 2x SLM K/V reuse,
  *    32-lane vISA softmax weight, DPAS_H P*V, full cache-line m8k32v1 stores)
  * ============================================================================ */

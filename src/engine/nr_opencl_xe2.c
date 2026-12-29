@@ -191,6 +191,14 @@ enum {
 	K_XVE_FFN_MIX_C256,
 	K_XVE_UP_FFN_MIX_C256,
 	K_XVE_WB_C256,
+	K_XVE_MEGA_C64,
+	K_XVE_MEGA_C128,
+	K_XVE_MEGA_C256,
+	K_XVE_MEGA_C64_POOL,
+	K_XVE_MEGA_C128_POOL,
+	K_XVE_UP_MEGA_C64,
+	K_XVE_UP_MEGA_C128,
+	K_XVE_UP_MEGA_C256,
 	K_XVE_GATTN_8B,
 	K_COUNT
 };
@@ -221,12 +229,15 @@ static const char *const KERNEL_NAMES[K_COUNT] = {
 	"xve_window_c64", "xve_window_c128", "xve_window_c64_pool", "xve_window_c128_pool",
 	"xve_ffn_window_c32_down", "xve_project_up_ffn_window_c32", "xve_up_ffn_mix_c64", "xve_up_ffn_mix_c128",
 	"xve_ffn_mix_c256", "xve_up_ffn_mix_c256", "xve_window_c256",
+	"xve_mega_c64", "xve_mega_c128", "xve_mega_c256",
+	"xve_mega_c64_pool", "xve_mega_c128_pool",
+	"xve_up_mega_c64", "xve_up_mega_c128", "xve_up_mega_c256",
 	"xve_global_attention_8b",
 };
 
 #define MAX_CL_BUFS 8192
 #define MAX_CL_GRAPHS 128
-#define MAX_CL_SCRATCH 6
+#define MAX_CL_SCRATCH 9
 #define MAX_CL_OUTGROWN 32
 #define MAX_CL_NODES 2048
 
@@ -295,6 +306,8 @@ static struct {
 	uint64_t i8_x_cap, i8_sx_cap, i8_y_cap, i8_sy_cap;
 	int xve_img_buf;
 	uint64_t xve_img_cap;
+	int xve_alt_buf[3];
+	uint64_t xve_alt_cap[3];
 	int outgrown[MAX_CL_OUTGROWN];  /* scratch that nodes recorded earlier may still use */
 	int n_outgrown;
 	cl_mem bufs[MAX_CL_BUFS];
@@ -569,6 +582,7 @@ int nr_cl_init(void)
 	cl.dummy_buf = -1;
 	cl.splitk_buf = -1;
 	cl.i8_x_buf = cl.i8_sx_buf = cl.i8_y_buf = cl.i8_sy_buf = cl.xve_img_buf = -1;
+	cl.xve_alt_buf[0] = cl.xve_alt_buf[1] = cl.xve_alt_buf[2] = -1;
 	for (int i = 0; i < MAX_CL_BUFS; ++i) {
 		cl.bias_h16[i] = -1;
 		cl.w_i8_blk[i] = -1;
@@ -1045,7 +1059,7 @@ static void drop_outgrown(void)
 static int is_scratch(int id)
 {
 	const int now[MAX_CL_SCRATCH] = { cl.splitk_buf, cl.i8_x_buf, cl.i8_sx_buf, cl.i8_y_buf, cl.i8_sy_buf,
-					  cl.xve_img_buf };
+					  cl.xve_img_buf, cl.xve_alt_buf[0], cl.xve_alt_buf[1], cl.xve_alt_buf[2] };
 	if (id < 0) return 0;
 	for (int i = 0; i < MAX_CL_SCRATCH; ++i)
 		if (id == now[i]) return 1;
@@ -1324,18 +1338,64 @@ static int arg_is_write_only(int kid, int idx)
 		return idx == 3 || idx == 4;
 	case K_UNARY_OP:
 		return idx == 2 || idx == 4;
+	case K_XVE_FFN_MIX_C64:
+	case K_XVE_FFN_MIX_C128:
 	case K_XVE_FFN_MIX_C256:
 		return idx == 4;
+	case K_XVE_WB_C64:
+	case K_XVE_WB_C128:
 	case K_XVE_WB_C256:
 		return idx == 3;
+	case K_XVE_WB_C64_POOL:
+	case K_XVE_WB_C128_POOL:
+		return idx == 3 || idx == 7;
+	case K_XVE_STEM_POOL:
+	case K_XVE_FFN_WB_POOL:
 	case K_XVE_FFN_WB_DOWN:
+	case K_XVE_MEGA_C64_POOL:
+	case K_XVE_MEGA_C128_POOL:
 		return idx == 7 || idx == 11;
+	case K_XVE_FFN_WB:
+	case K_XVE_MEGA_C64:
+	case K_XVE_MEGA_C128:
+	case K_XVE_MEGA_C256:
+		return idx == 7;
+	case K_XVE_MERGE_HEAD:
+	case K_XVE_UP_FFN_WB:
 	case K_XVE_PROJ_UP_FFN_WB:
 		return idx == 8;
+	case K_XVE_UP_MEGA_C64:
+	case K_XVE_UP_MEGA_C128:
+	case K_XVE_UP_MEGA_C256:
+		return idx == 10;
 	case K_XVE_UP_FFN_MIX_C64:
 	case K_XVE_UP_FFN_MIX_C128:
 	case K_XVE_UP_FFN_MIX_C256:
 		return idx == 7;
+	case K_XVE_GATTN_8B:
+	case K_GATTN_8B:
+		return idx == 4;
+	case K_WATTN_8B:
+		return idx == 5;
+	case K_PACK_ROWS_I8_SHORT:
+	case K_PACK_ROWS_I8_LONG:
+		return idx == 1 || idx == 2;
+	case K_GEMM_I8_B32X64:
+	case K_GEMM_I8_B32X32_BLK:
+	case K_GEMM_I8_B16X64_BLK:
+	case K_GEMM_I8_REV_B32X64:
+		return idx == 4;
+	case K_GEMM_I8_B32X64_QUP:
+		return idx == 4 || idx == 5;
+	case K_QKV_VIT_I8_B32X64:
+	case K_QKV_VIT_I8_8B:
+	case K_QKV_WIN_I8_B32X64:
+	case K_QKV_WIN_I8_8B:
+		return idx == 4 || idx == 5 || idx == 6;
+	case K_FFN_BRANCHED_C256_I8:
+		return idx == 5;
+	case K_FFN_SPLIT_C512_I8:
+		return idx == 4;
 	default:
 		return 0;
 	}
@@ -2771,6 +2831,179 @@ static void fuse_exact_transitions(void)
 	}
 }
 
+/* Redirect all reads of `from` in rec_nodes[start..end) to `to`, stopping when `from` is
+ * overwritten. Refuses if `to` appears anywhere in that range or `from` is copied. */
+static int rename_reads_any(int start, int from, int to)
+{
+	int end = cl.rec_n, reads = 0;
+	for (int j = start; j < end; ++j) {
+		const struct cl_rec_meta *mt = &cl.rec_meta[j];
+		if (cl.rec_nodes[j].is_copy) {
+			if (mt->copy_src_id == from || mt->copy_src_id == to || mt->copy_dst_id == to) return 0;
+			if (mt->copy_dst_id == from) end = j;
+			continue;
+		}
+		int killed = 0;
+		for (int k = 0; k < mt->nargs; ++k) {
+			if (!mt->args[k].is_buf) continue;
+			if (mt->args[k].buf_id == to) return 0;
+			if (mt->args[k].buf_id == from) {
+				if (arg_is_write_only(cl.rec_nodes[j].kid, k)) killed = 1;
+				else ++reads;
+			}
+		}
+		if (killed) end = j + 1;
+	}
+	if (!reads) return 0;
+	for (int j = start; j < end; ++j) {
+		struct cl_rec_meta *mt = &cl.rec_meta[j];
+		if (cl.rec_nodes[j].is_copy) continue;
+		for (int k = 0; k < mt->nargs; ++k) {
+			if (!mt->args[k].is_buf || mt->args[k].buf_id != from ||
+			    arg_is_write_only(cl.rec_nodes[j].kid, k)) continue;
+			mt->args[k] = A_BUF(to);
+			cl.SetKernelArg(cl.rec_nodes[j].kern, (cl_uint)k, sizeof(cl_mem), &cl.bufs[to]);
+		}
+	}
+	return 1;
+}
+
+/* Fast-mode pass: fuse adjacent XVE FFN_MIX (or UP_FFN_MIX) + WindowBlock pairs so the
+ * intermediate tensor stays in SLM instead of round-tripping through DRAM. Shifted-window
+ * in-place blocks ping-pong through a per-width scratch buffer so halo reads stay exact. */
+static void fuse_fast_xve_mega(void)
+{
+	if (!cl.prog_xve) return;
+	const char *disable = getenv("XMX_CL_NO_MEGA");
+	if (disable && *disable && strcmp(disable, "0") != 0) return;
+
+	for (int i = 0; i + 1 < cl.rec_n; ++i) {
+		if (cl.rec_nodes[i].is_copy || cl.rec_nodes[i + 1].is_copy) continue;
+		int id0 = cl.rec_nodes[i].kid;
+		int id1 = cl.rec_nodes[i + 1].kid;
+		const struct cl_arg *f = cl.rec_meta[i].args;
+		const struct cl_arg *w = cl.rec_meta[i + 1].args;
+		int C = 0, mkid = -1;
+
+		/* Case A: XVE_FFN_MIX + XVE_WB */
+		if (id0 == K_XVE_FFN_MIX_C64 && id1 == K_XVE_WB_C64) { C = 64; mkid = K_XVE_MEGA_C64; }
+		else if (id0 == K_XVE_FFN_MIX_C128 && id1 == K_XVE_WB_C128) { C = 128; mkid = K_XVE_MEGA_C128; }
+		else if (id0 == K_XVE_FFN_MIX_C256 && id1 == K_XVE_WB_C256) { C = 256; mkid = K_XVE_MEGA_C256; }
+		if (mkid >= 0) {
+			int w_out = w[3].buf_id, f_in = f[0].buf_id, f_out = f[4].buf_id;
+			int H = w[8].v.i32, W = w[9].v.i32, pt = w[11].v.i32, pl = w[12].v.i32;
+			int dead = buf_dead_after(i + 2, f_out);
+			if (w[0].buf_id == f_out &&
+			    f[6].v.i32 == H * W &&
+			    (f[7].v.u32 & 0x1F00u) == 0x1100u &&
+			    dead) {
+				int dst = w_out, need_alt = (w_out == f_in && (pt != 0 || pl != 0)), alt = -1;
+				if (need_alt) {
+					int ci = (C == 64) ? 0 : ((C == 128) ? 1 : 2);
+					alt = ensure_scratch_buf(&cl.xve_alt_buf[ci], &cl.xve_alt_cap[ci],
+								 (uint64_t)H * (uint64_t)W * (uint64_t)C * 2ull);
+					if (alt < 0 || alt == f_in) continue;
+					dst = alt;
+				}
+				struct cl_arg fa[18] = {
+					f[0], f[1], f[2], f[3], f[5],
+					w[1], w[2], A_BUF(dst), w[4], w[5], w[6],
+					w[7], w[8], w[9], w[10], w[11], w[12], w[13],
+				};
+				cl_kernel ck = clone_with_args(mkid, 18, fa);
+				if (ck && need_alt && !rename_reads_any(i + 2, w_out, alt)) {
+					cl.ReleaseKernel(ck);
+					ck = NULL;
+				}
+				if (ck) {
+					size_t lws = 64u * (size_t)(C / 32);
+					size_t gws = (size_t)w[7].v.i32 * lws;
+					merge_nodes(i, i + 1, mkid, ck, gws, lws, 18, fa);
+					if (cl.profile)
+						snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
+							 "%dx%d C=%d xmega", H, W, C);
+				}
+			}
+			continue;
+		}
+
+		/* Case B: XVE_FFN_MIX + XVE_WB_POOL */
+		if (id0 == K_XVE_FFN_MIX_C64 && id1 == K_XVE_WB_C64_POOL) { C = 64; mkid = K_XVE_MEGA_C64_POOL; }
+		else if (id0 == K_XVE_FFN_MIX_C128 && id1 == K_XVE_WB_C128_POOL) { C = 128; mkid = K_XVE_MEGA_C128_POOL; }
+		if (mkid >= 0) {
+			int w_out = w[3].buf_id, w_pool = w[7].buf_id, f_in = f[0].buf_id, f_out = f[4].buf_id;
+			int H = w[9].v.i32, W = w[10].v.i32, pt = w[12].v.i32, pl = w[13].v.i32;
+			int dead = buf_dead_after(i + 2, f_out);
+			if (w[0].buf_id == f_out &&
+			    f[6].v.i32 == H * W &&
+			    (f[7].v.u32 & 0x1F00u) == 0x1100u &&
+			    w_pool != f_in && w_pool != w_out &&
+			    dead) {
+				int dst = w_out, need_alt = (w_out == f_in && (pt != 0 || pl != 0)), alt = -1;
+				if (need_alt) {
+					int ci = (C == 64) ? 0 : 1;
+					alt = ensure_scratch_buf(&cl.xve_alt_buf[ci], &cl.xve_alt_cap[ci],
+								 (uint64_t)H * (uint64_t)W * (uint64_t)C * 2ull);
+					if (alt < 0 || alt == f_in || alt == w_pool) continue;
+					dst = alt;
+				}
+				struct cl_arg fa[18] = {
+					f[0], f[1], f[2], f[3], f[5],
+					w[1], w[2], A_BUF(dst), w[4], w[5], w[6], w[7],
+					w[8], w[9], w[10], w[11], w[12], w[13],
+				};
+				cl_kernel ck = clone_with_args(mkid, 18, fa);
+				if (ck && need_alt && !rename_reads_any(i + 2, w_out, alt)) {
+					cl.ReleaseKernel(ck);
+					ck = NULL;
+				}
+				if (ck) {
+					size_t lws = 64u * (size_t)(C / 32);
+					size_t gws = (size_t)w[8].v.i32 * lws;
+					merge_nodes(i, i + 1, mkid, ck, gws, lws, 18, fa);
+					if (cl.profile)
+						snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
+							 "%dx%d C=%d xmega+p", H, W, C);
+				}
+			}
+			continue;
+		}
+
+		/* Case C: XVE_UP_FFN_MIX + XVE_WB */
+		if (id0 == K_XVE_UP_FFN_MIX_C64 && id1 == K_XVE_WB_C64) { C = 64; mkid = K_XVE_UP_MEGA_C64; }
+		else if (id0 == K_XVE_UP_FFN_MIX_C128 && id1 == K_XVE_WB_C128) { C = 128; mkid = K_XVE_UP_MEGA_C128; }
+		else if (id0 == K_XVE_UP_FFN_MIX_C256 && id1 == K_XVE_WB_C256) { C = 256; mkid = K_XVE_UP_MEGA_C256; }
+		if (mkid >= 0) {
+			int w_out = w[3].buf_id, f_in = f[0].buf_id, f_sk = f[2].buf_id, f_out = f[7].buf_id;
+			int H = w[8].v.i32, W = w[9].v.i32, pt = w[11].v.i32, pl = w[12].v.i32;
+			int dead = buf_dead_after(i + 2, f_out);
+			if (w[0].buf_id == f_out &&
+			    f[9].v.i32 == H && f[10].v.i32 == W &&
+			    ((H | W | pt | pl) & 1) == 0 &&
+			    (f[11].v.u32 & 0x1F00u) == 0x1100u &&
+			    w_out != f_in &&
+			    (w_out != f_sk || (pt == 0 && pl == 0)) &&
+			    dead) {
+				struct cl_arg fa[21] = {
+					f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[8],
+					w[1], w[2], w[3], w[4], w[5], w[6],
+					w[7], w[8], w[9], w[10], w[11], w[12], w[13],
+				};
+				cl_kernel ck = clone_with_args(mkid, 21, fa);
+				if (ck) {
+					size_t lws = 64u * (size_t)(C / 32);
+					size_t gws = (size_t)w[7].v.i32 * lws;
+					merge_nodes(i, i + 1, mkid, ck, gws, lws, 21, fa);
+					if (cl.profile)
+						snprintf(cl.rec_nodes[i].tag, sizeof cl.rec_nodes[i].tag,
+							 "%dx%d C=%d xupmega", H, W, C);
+				}
+			}
+			continue;
+		}
+	}
+}
+
 int nr_cl_graph_capture(int *out_passes)
 {
 	if (!cl.recording) { cl_set_err("OpenCL not recording"); return -1; }
@@ -2779,6 +3012,7 @@ int nr_cl_graph_capture(int *out_passes)
 	fuse_fast_transitions();
 	optimize_fast_int8_graph();
 	optimize_fast_xve_graph();
+	fuse_fast_xve_mega();
 	int gid = -1;
 	for (int i = 0; i < MAX_CL_GRAPHS; ++i)
 		if (!cl.graphs[i].live) { gid = i; break; }
