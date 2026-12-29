@@ -98,10 +98,12 @@ OptiScaler's own menu, which carries NR's controls on an **NR** tab). Keep `Load
 upscaler. When **NR + XeSS** is picked, XeSS does not sharpen: pick **RCAS** under Sharpness in
 OptiScaler's menu for the sharpening the game asks for. Each provider loads its own copy of
 OptiScaler's upscaler DLL in `plugins\dlss-nr\`, so OptiScaler's FSR 4 patches do not apply to
-**NR + FSR** (an Arc 140V runs FSR 3.1.6). Tested in Hogwarts Legacy (OptiScaler 10.0.1-pre1,
-1920×1080, FSR 3 Quality, network B, render scale 0.4, Arc 140V): **NR + XeSS** ran at 28.8 FPS
-on Vulkan and 35.6 FPS with OpenCL `exact` (83.5 FPS with NR off), and **NR + FSR** at 28.2 FPS
-on Vulkan. **Remove NR** removes `dlss-nr.asi`, `plugins\dlss-nr\` and the copied DLLs without
+**NR + FSR** (an Arc 140V runs FSR 3.1.6). Tested on an Arc 140V with OptiScaler 10.0.1-pre1 (network B): Hogwarts Legacy (1920×1080, FSR 3
+Quality, render scale 0.4: **NR + XeSS** 28.8 FPS Vulkan / 35.6 FPS OpenCL `exact` vs 83.5 off,
+**NR + FSR** 28.2 FPS Vulkan), Cyberpunk 2077 (`-benchmark`, 1920×1080, XeSS + XeFG, render scale
+0.4: **NR + XeSS** 37.9 FPS OpenCL `exact` / 41.7 FPS OpenCL `fast`, **NR + FSR** 38.1 `exact` /
+37.4 `fast`), and Dead or Alive 6 Last Round (`d3d12.dll`, DLSS input, 1920×1080, render scale
+0.3: **NR + XeSS** 35–38 FPS OpenCL `exact`). **Remove NR** removes `dlss-nr.asi`, `plugins\dlss-nr\` and the copied DLLs without
 touching OptiScaler.
 
 **DirectX 12 games without XeSS, through OptiScaler 0.9.** Older
@@ -239,8 +241,13 @@ NR's own time for a frame in the speed test, on the Arc 140V with network B and 
 
 In Hogwarts Legacy (FSR 3.1, 1680×1050) NR went from 30 frames a second on Vulkan to 35 with
 exact and 37 with fast (2026-12-15). OpenCL has also run in Mortal Kombat 11 (DXVK) and
-Cyberpunk 2077 (DirectX 12 through XeSS). The first start with it takes some seconds longer,
-while the driver compiles its programs. No desktop Arc card has been measured with it yet.
+Cyberpunk 2077 (DirectX 12 through XeSS and OptiScaler v10's `dlss-nr.asi`, where `fast` took
+the 1080p benchmark from 37.9 to 41.7 FPS and cut median network time from 16 to 10 ms on the
+Arc 140V, 2026-12-29). The first start with it takes some seconds longer, while the driver
+compiles its programs. On a desktop **Arc B580** (issue #65, 0.0.9, driver 32.0.101.8864),
+OpenCL cut network time at 1920×1080 and render scale 0.4 from 6.2 ms (Vulkan) to 3.7 ms
+(`exact`) and 3.2 ms (`fast`) on network B, and from 12.0 ms to 7.6 and 6.8 ms on network A
+(at full scale 1.0: 29.0 → 16.2 / 14.5 ms on B and 55.2 → 31.9 / 28.1 ms on A).
 
 **Network.** `nvngx_dlssnr.dll` 310.9.16 carries two networks: **A**, the one NR has always
 run, and **B**, a smaller one NVIDIA added. With that DLL, **Install NR** takes B out of it

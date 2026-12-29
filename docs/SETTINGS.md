@@ -45,7 +45,12 @@ The network's own time a frame, in ms, from the setup window's speed test: the l
 
 | GPU | network | 640x360, 0.4 | 1280x720, 0.4 | 1920x1080, 0.4 | 1920x1080, 1.0 | fixed + per megapixel, ms | report |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| Arc B580 | A | 8 | 9 | 18 | 88 | 4 + 39 | [#17](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/17), 0.0.1.3, 2026-10-18 |
+| Arc B580 | A | 6.1 | 7.1 | 11.95 | 55.15 | 4 + 23 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-27 |
+| Arc B580 | A, OpenCL exact | 4.55 | 5.1 | 7.6 | 31.85 | 3 + 12 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-27 |
+| Arc B580 | A, OpenCL fast | 4.2 | 4.8 | 6.8 | 28.1 | 3 + 11 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-27 |
+| Arc B580 | B | 2.9 | 3.7 | 6.15 | 29 | 2 + 12 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-26 |
+| Arc B580 | B, OpenCL exact | 2.2 | 2.65 | 3.65 | 16.15 | 2 + 7 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-26 |
+| Arc B580 | B, OpenCL fast | 1.95 | 2.2 | 3.2 | 14.5 | 1 + 5 | [#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65), 0.0.9, 2026-12-26 |
 | Arc A770 | A, inferred | 32 | 35 | 55 | 229 | 22 + 91 | [#23](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/23), 0.0.2 or 0.0.3, 2026-10-31 |
 | Arc A770 | B | 16 | 19 | 29 | 120 | 11 + 51 | [#25](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/25), 0.0.3.1, 2026-11-01 |
 | Arc 140V | A | 19-20 | 24-26 | 51-52 | 279-284 | 5 + 131 | this project's laptop, Windows, 2026-11-12 |

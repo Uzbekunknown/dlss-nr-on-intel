@@ -129,12 +129,15 @@ NR runs a large neural network on every frame, on the same GPU as the game.
 - **Network B**, NVIDIA's smaller model, is up to twice as fast as A and changes the picture a
   little less. Setup chooses it when your DLL has it.
 - **OpenCL Xe2** runs the same network through Intel's OpenCL driver instead of Vulkan. On an
-  Arc 140V, with network B and render scale 0.4, NR's own frame takes 13 ms instead of 21 at
-  1920x1080 and 8 instead of 11 at 1280x720, and Hogwarts Legacy went from 30 fps to 35. Choose
-  `exact` under **Compute backend** in setup's **NR controls** or in the panel, and restart the
-  game; `fast` is a little faster still, and its picture differs slightly. On Linux:
-  `./nr-setup --backend opencl`. Vulkan stays the default. No desktop Arc card has been measured
-  with OpenCL yet: a speed test in an issue helps.
+  Arc 140V, with network B and render scale 0.4, NR's own frame takes 12 ms instead of 21 at
+  1920x1080 and 7 instead of 11 at 1280x720 (`fast`: 8 and 5 ms), and Hogwarts Legacy went from
+  30 fps to 35. On a desktop **Arc B580** ([#65](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/65),
+  0.0.9), network B at 1920x1080 and render scale 0.4 drops from 6.2 ms (Vulkan) to 3.7 ms
+  (`exact`) and 3.2 ms (`fast`), and network A from 12.0 ms to 7.6 and 6.8 ms (31.9 / 28.1 ms at
+  full scale 1.0 vs 55.2 ms on Vulkan). Choose `exact` under **Compute backend** in setup's
+  **NR controls** or in the panel, and restart the game; `fast` runs in cheaper half/INT8
+  arithmetic with E4M3 rounding so it closely matches `exact`'s picture while cutting frame time
+  further. On Linux: `./nr-setup --backend opencl`. Vulkan stays the default.
 - **A game's frame generation** adds its frames after NR, so the screen shows about twice NR's
   rate: in Hogwarts Legacy with XeSS frame generation, 51-52 fps on screen from NR's 25-26.
 - **In a DirectX 12 game**, setup's "Faster, experimental" runs the network on every other frame
@@ -158,6 +161,8 @@ date; a later release can do better or worse.
 | Hogwarts Legacy through FSR 3.1, with OpenCL | Arc 140V | Windows, DirectX 12 through the game's FSR 3.1, network B | 35 fps of NR's at 1680x1050 and render scale 0.4 with OpenCL's `exact`, 37 with its `fast`, and 30 with Vulkan, on the same save | 2026-12-15 |
 | Cyberpunk 2077 | Arc 140V | Windows, DirectX 12 through XeSS, network B, OpenCL `fast` | about 25 fps at 1920x1080 (XeSS Ultra Performance) and render scale 0.4 in the game's benchmark, against 42-51 with NR off; with XeSS frame generation x2, 45 on screen against 58 | 2026-12-19 |
 | Hogwarts Legacy through OptiScaler v10 plugin (`dlss-nr.asi`) | Arc 140V | Windows, DirectX 12, OptiScaler 10.0.1-pre1 (`NR + XeSS` / `NR + FSR`), network B | `NR + XeSS`: 28.8 fps on Vulkan, 35.6 with OpenCL `exact` (83.5 with NR off); `NR + FSR`: 28.2 on Vulkan, at 1920x1080 (FSR 3 Quality) and render scale 0.4 | 2026-12-28 |
+| Cyberpunk 2077 through OptiScaler v10 plugin (`dlss-nr.asi`) | Arc 140V | Windows, DirectX 12, OptiScaler 10.0.1-pre1 (`NR + XeSS` / `NR + FSR`), network B | 1920x1080 benchmark with XeSS + XeFG at render scale 0.4: `NR + XeSS` 37.9 fps with OpenCL `exact` (16 ms net) and 41.7 fps with OpenCL `fast` (10 ms net); `NR + FSR` 38.1 fps `exact` / 37.4 fps `fast` | 2026-12-29 |
+| Dead or Alive 6 Last Round through OptiScaler v10 plugin (`dlss-nr.asi`) | Arc 140V | Windows, DirectX 12, OptiScaler 10.0.1-pre1 as `d3d12.dll` (`NR + XeSS` taking DLSS), network B, OpenCL `exact` | 35–38 fps at 1920x1080 and render scale 0.3 in fights (10 ms net) | 2026-12-28 |
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
 | Dead or Alive 6 Last Round | Arc 140V | Windows, DirectX 12, OptiScaler 0.9.4's XeSS taking the game's DLSS, network B, OpenCL `exact` | about 34 fps at 1920x1080 and render scale 0.3, in fights: the menus have no DLSS, so no NR. The change is subtle there; a higher intensity in the panel shows more of it. OptiScaler goes in as `d3d12.dll`: as `dxgi.dll` it made the game close itself | 2026-12-22 |
 | Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |

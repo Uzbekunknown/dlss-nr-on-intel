@@ -61,13 +61,15 @@ def rates():
 
 
 def players():
-    """The latest speed test for each GPU and network, in the order the data file names them."""
+    """The latest speed test for each GPU, network and backend, in the order the data file names them."""
+    backends = ("vulkan", "opencl", "opencl-fast")
+    backend_labels = {"opencl": ", OpenCL exact", "opencl-fast": ", OpenCL fast"}
     latest = {}
     for test in player_reports.load()["speed_tests"]:
-        key = (test["gpu"], test["network"])
+        key = (test["gpu"], test["network"], test.get("backend", "vulkan"))
         if key not in latest or test["date"] >= latest[key]["date"]:
             latest[key] = test
-    order = list(dict.fromkeys(gpu for gpu, _ in latest))
+    order = list(dict.fromkeys(gpu for gpu, _, _ in latest))
     fitted = {id(row["test"]): row for row in player_reports.fits({"speed_tests": list(latest.values())})}
 
     def ms(value):
@@ -87,17 +89,19 @@ def players():
              "| --- | --- | " + " | ".join("---:" for _ in SHOWN) + " | --- | --- |"]
     for gpu in order:
         for network in ("A", "B"):
-            test = latest.get((gpu, network))
-            if test is None:
-                continue
-            row = fitted[id(test)]
-            cases = {(tuple(c["size"]), c["render_scale"]): c["network_ms"] for c in test["cases"]}
-            where = (f"[#{test['issue']}]({ISSUES}/{test['issue']}), {test['release']}"
-                     if test["issue"] else "this project's laptop, Windows")
-            told = ", inferred" if test.get("network_how", "").startswith("inferred") else ""
-            lines.append(f"| {gpu} | {network}{told} | "
-                         + " | ".join(ms(cases[case]) for case in SHOWN)
-                         + f" | {row['fixed']:.0f} + {row['slope']:.0f} | {where}, {test['date']} |")
+            for backend in backends:
+                test = latest.get((gpu, network, backend))
+                if test is None:
+                    continue
+                row = fitted[id(test)]
+                cases = {(tuple(c["size"]), c["render_scale"]): c["network_ms"] for c in test["cases"]}
+                where = (f"[#{test['issue']}]({ISSUES}/{test['issue']}), {test['release']}"
+                         if test["issue"] else "this project's laptop, Windows")
+                told = ", inferred" if test.get("network_how", "").startswith("inferred") else ""
+                btag = backend_labels.get(backend, "")
+                lines.append(f"| {gpu} | {network}{told}{btag} | "
+                             + " | ".join(ms(cases[case]) for case in SHOWN)
+                             + f" | {row['fixed']:.0f} + {row['slope']:.0f} | {where}, {test['date']} |")
     return lines + [""]
 
 
@@ -147,7 +151,7 @@ def main():
             return 1
         return 0
     if what == "--write":
-        PAGE.write_text(fresh, encoding="utf-8")
+        PAGE.write_text(fresh, encoding="utf-8", newline="\n")
         print(f"wrote the generated blocks into {PAGE}")
         return 0
     print(__doc__.strip())
