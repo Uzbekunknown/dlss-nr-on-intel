@@ -241,30 +241,6 @@ static int cl_download_to_rbuf(int id, int cid)
 	return 0;
 }
 
-static int cl_sync_shadows_in(void)
-{
-	if (!g.cl_shadow_count) return 0;
-	for (int i = 0; i < MAX_RBUF; i++) {
-		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].cl_shadow_in
-		    && !rbufs[i].e4m3 && rbufs[i].cl_buf_plus1 > 0) {
-			if (cl_upload_from_rbuf(i, rbufs[i].cl_buf_plus1 - 1) != 0) return -1;
-		}
-	}
-	return 0;
-}
-
-static int cl_sync_shadows_out(void)
-{
-	if (!g.cl_shadow_count) return 0;
-	for (int i = 0; i < MAX_RBUF; i++) {
-		if (rbufs[i].live && rbufs[i].cl_shadow && rbufs[i].cl_shadow_out
-		    && rbufs[i].cl_buf_plus1 > 0) {
-			if (cl_download_to_rbuf(i, rbufs[i].cl_buf_plus1 - 1) != 0) return -1;
-		}
-	}
-	return 0;
-}
-
 static void rec_shadow_add(int id, int is_write)
 {
 	int *arr = is_write ? g.rec_sh_out : g.rec_sh_in;
@@ -4040,7 +4016,9 @@ int xmx_device_luid(void *output)
 #define MAX_EXTERNAL_SEMAPHORES 32
 static VkSemaphore external_semaphores[MAX_EXTERNAL_SEMAPHORES];
 static unsigned char external_timeline[MAX_EXTERNAL_SEMAPHORES];   /* a D3D12 fence's, waited at a value */
+#ifdef _WIN32
 static uint64_t external_last_reached[MAX_EXTERNAL_SEMAPHORES];
+#endif
 
 #ifdef _WIN32
 static VkSemaphore fence_of(int id)
@@ -4222,6 +4200,7 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 		.pNext=&imported,.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
 	VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&flags,
 		.allocationSize=allocation_size,.memoryTypeIndex=memory_type};
+	int cl_fd = (g.cl_active && nr_cl_has_ext_mem() == 1) ? dup(fd) : -1;
 	failure="import file-descriptor GPU memory";
 	if((r=vkAllocateMemory(g.dev,&ai,NULL,&rb->m))) goto import_failed;
 	fd=-1;   /* the memory's now */
@@ -4231,8 +4210,10 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 	rb->addr=vkGetBufferDeviceAddress(g.dev,&address);
 	if(!rb->addr){failure="imported buffer has no device address";r=VK_ERROR_UNKNOWN;goto import_failed;}
 	rb->size=bytes;rb->mapped=0;rb->gen=++g.next_buf_gen;rb->live=1;
-	if (g.cl_active && nr_cl_has_ext_mem() == 1) {
-		int cid = nr_cl_buf_import_fd(fd, (uint64_t)bytes);
+	if (cl_fd >= 0) {
+		int cid = nr_cl_buf_import_fd(cl_fd, (uint64_t)bytes);
+		close(cl_fd);
+		cl_fd = -1;
 		if (cid >= 0) {
 			rb->cl_buf_plus1 = cid + 1;
 			rb->cl_shadow = 0;
@@ -4240,6 +4221,7 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 	}
 	return id;
 import_failed:
+	if(cl_fd>=0) close(cl_fd);
 	if(fd>=0) close(fd);
 	if(rb->b) vkDestroyBuffer(g.dev,rb->b,NULL);
 	if(rb->m) vkFreeMemory(g.dev,rb->m,NULL);
@@ -4273,7 +4255,6 @@ static int import_semaphore_fd(int fd)
 		external_semaphores[id]=VK_NULL_HANDLE;FAIL("import file-descriptor GPU semaphore",r);
 	}
 	external_timeline[id]=0;
-	external_last_reached[id]=0;
 	return id;
 }
 #endif
@@ -4351,7 +4332,9 @@ int xmx_sem_destroy(int id)
 	if(external_semaphores[id]) vkDestroySemaphore(g.dev,external_semaphores[id],NULL);
 	external_semaphores[id]=VK_NULL_HANDLE;
 	external_timeline[id]=0;
+#ifdef _WIN32
 	external_last_reached[id]=0;
+#endif
 	return 0;
 }
 
