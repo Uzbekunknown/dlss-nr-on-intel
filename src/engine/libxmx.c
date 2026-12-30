@@ -4180,6 +4180,7 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 	for(int i=0;i<MAX_RBUF;i++) if(!rbufs[i].live){id=i;break;}
 	if(id<0) { close(fd); FAIL("out of GPU import buffer slots",0); }
 	struct rbuf *rb=&rbufs[id];
+	int cl_fd = -1;
 	VkExternalMemoryBufferCreateInfo external={.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
 		.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT};
 	VkBufferCreateInfo bi={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.pNext=&external,.size=bytes,
@@ -4200,7 +4201,7 @@ static int import_buffer_fd(int fd, unsigned long long bytes, unsigned long long
 		.pNext=&imported,.flags=VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
 	VkMemoryAllocateInfo ai={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&flags,
 		.allocationSize=allocation_size,.memoryTypeIndex=memory_type};
-	int cl_fd = (g.cl_active && nr_cl_has_ext_mem() == 1) ? dup(fd) : -1;
+	cl_fd = (g.cl_active && nr_cl_has_ext_mem() == 1) ? dup(fd) : -1;
 	failure="import file-descriptor GPU memory";
 	if((r=vkAllocateMemory(g.dev,&ai,NULL,&rb->m))) goto import_failed;
 	fd=-1;   /* the memory's now */
