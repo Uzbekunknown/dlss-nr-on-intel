@@ -37,7 +37,9 @@ int nr_cl_buf_import_fd(int fd, uint64_t bytes);
 void nr_cl_buf_destroy(int cl_buf);
 int nr_cl_buf_zero(int cl_buf, uint64_t bytes);
 int nr_cl_buf_upload(int cl_buf, const void *src, uint64_t off, uint64_t bytes);
+int nr_cl_buf_upload_async(int cl_buf, const void *src, uint64_t off, uint64_t bytes);
 int nr_cl_buf_download(int cl_buf, void *dst, uint64_t off, uint64_t bytes);
+int nr_cl_buf_download_async(int cl_buf, void *dst, uint64_t off, uint64_t bytes);
 int nr_cl_repack_e4m3_to_vnni(int cl_buf, uint32_t K, uint32_t N);
 
 int nr_cl_rec_begin(void);
@@ -120,7 +122,11 @@ static inline void nr_cl_buf_destroy(int cl_buf) { (void)cl_buf; }
 static inline int nr_cl_buf_zero(int cl_buf, uint64_t bytes) { (void)cl_buf; (void)bytes; return -1; }
 static inline int nr_cl_buf_upload(int cl_buf, const void *src, uint64_t off, uint64_t bytes)
 { (void)cl_buf; (void)src; (void)off; (void)bytes; return -1; }
+static inline int nr_cl_buf_upload_async(int cl_buf, const void *src, uint64_t off, uint64_t bytes)
+{ (void)cl_buf; (void)src; (void)off; (void)bytes; return -1; }
 static inline int nr_cl_buf_download(int cl_buf, void *dst, uint64_t off, uint64_t bytes)
+{ (void)cl_buf; (void)dst; (void)off; (void)bytes; return -1; }
+static inline int nr_cl_buf_download_async(int cl_buf, void *dst, uint64_t off, uint64_t bytes)
 { (void)cl_buf; (void)dst; (void)off; (void)bytes; return -1; }
 static inline int nr_cl_repack_e4m3_to_vnni(int cl_buf, uint32_t K, uint32_t N)
 { (void)cl_buf; (void)K; (void)N; return -1; }

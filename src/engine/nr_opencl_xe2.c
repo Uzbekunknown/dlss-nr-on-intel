@@ -1101,6 +1101,23 @@ int nr_cl_buf_upload(int cl_buf, const void *src, uint64_t off, uint64_t bytes)
 	return 0;
 }
 
+int nr_cl_buf_upload_async(int cl_buf, const void *src, uint64_t off, uint64_t bytes)
+{
+	if (cl_buf < 0 || cl_buf >= MAX_CL_BUFS || !cl.buf_live[cl_buf]) {
+		cl_set_err("nr_cl_buf_upload_async: invalid buffer");
+		return -1;
+	}
+	drop_cached_buf_views(cl_buf);
+	if (!bytes) return 0;
+	cl_int err = cl.EnqueueWriteBuffer(cl.q, cl.bufs[cl_buf], 0, (size_t)off, (size_t)bytes,
+					   src, 0, NULL, NULL);
+	if (err != CL_SUCCESS) {
+		cl_set_err("clEnqueueWriteBuffer(async) failed (%d)", err);
+		return -1;
+	}
+	return 0;
+}
+
 int nr_cl_buf_download(int cl_buf, void *dst, uint64_t off, uint64_t bytes)
 {
 	if (cl_buf < 0 || cl_buf >= MAX_CL_BUFS || !cl.buf_live[cl_buf]) {
@@ -1112,6 +1129,22 @@ int nr_cl_buf_download(int cl_buf, void *dst, uint64_t off, uint64_t bytes)
 					  dst, 0, NULL, NULL);
 	if (err != CL_SUCCESS) {
 		cl_set_err("clEnqueueReadBuffer failed (%d)", err);
+		return -1;
+	}
+	return 0;
+}
+
+int nr_cl_buf_download_async(int cl_buf, void *dst, uint64_t off, uint64_t bytes)
+{
+	if (cl_buf < 0 || cl_buf >= MAX_CL_BUFS || !cl.buf_live[cl_buf]) {
+		cl_set_err("nr_cl_buf_download_async: invalid buffer");
+		return -1;
+	}
+	if (!bytes) return 0;
+	cl_int err = cl.EnqueueReadBuffer(cl.q, cl.bufs[cl_buf], 0, (size_t)off, (size_t)bytes,
+					  dst, 0, NULL, NULL);
+	if (err != CL_SUCCESS) {
+		cl_set_err("clEnqueueReadBuffer(async) failed (%d)", err);
 		return -1;
 	}
 	return 0;
@@ -3337,9 +3370,8 @@ int nr_cl_enqueue_write_stamp(int dst_buf, uint64_t byte_offset,
 	uint32_t w[4] = { 0, 0, 0, 0 };
 	memcpy(w, stamp, stamp_bytes);
 	uint32_t nwords = stamp_bytes / 4u;
+	cl_kernel ck = cl.kerns[K_WRITE_STAMP];
 	cl_int err = 0;
-	cl_kernel ck = cl.CloneKernel(cl.kerns[K_WRITE_STAMP], &err);
-	if (!ck || err != CL_SUCCESS) { cl_set_err("clCloneKernel(write_stamp) failed (%d)", err); return -1; }
 	cl_mem m = cl.bufs[dst_buf];
 	cl_ulong woff = byte_offset / 4u;
 	err |= cl.SetKernelArg(ck, 0, sizeof(cl_mem), &m);
@@ -3352,7 +3384,6 @@ int nr_cl_enqueue_write_stamp(int dst_buf, uint64_t byte_offset,
 	size_t gws = nwords, lws = 1;
 	if (err == CL_SUCCESS)
 		err = cl.EnqueueNDRangeKernel(cl.q, ck, 1, NULL, &gws, &lws, 0, NULL, NULL);
-	cl.ReleaseKernel(ck);
 	if (err != CL_SUCCESS) {
 		cl_set_err("cl_write_stamp failed (%d)", err);
 		return -1;

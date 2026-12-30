@@ -55,7 +55,7 @@ class ReleaseTests(unittest.TestCase):
                      "work/mlx-dlss/python/mlxdlss/tools/extract_dlssnr_weights.py",
                      "work/mlx-dlss/python/mlxdlss/tools/unpack_dlssnr_weights.py"):
             self.write(name, "fixture\n")
-        for name in ("nr_layer.dll", "libxmx.dll", "libnr_image.dll", "libnr_alloc.dll",
+        for name in ("nr_layer.dll", "libxmx.dll", "libnr_image.dll", "libnr_alloc.dll", "nr_inproc.dll",
                      "libnr_layer.so", "libnr_layer32.so", "libxmx.so", "libnr_image.so",
                      release.LINUX_DAEMON, release.WINDOWS_DAEMON):
             self.write("work/" + name, name)
@@ -114,6 +114,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(metadata["python"], "3.14.10")
         self.assertEqual(metadata["python_packages"], {"numpy": "2.5.4", "safetensors": "0.8.0"})
         self.assertEqual((self.target / "work/libnr_alloc.dll").read_text(), "libnr_alloc.dll")
+        self.assertEqual((self.target / "work/nr_inproc.dll").read_text(), "nr_inproc.dll")
         self.assertEqual((self.target / "work/nr_daemon.exe").read_text(), "nr_daemon.exe")
         self.assertTrue((self.target / "src/daemon/nr_daemon.py").is_file())
         self.assertTrue((self.target / "nr_layer.dll").is_file())
@@ -174,6 +175,7 @@ class ReleaseTests(unittest.TestCase):
         for gone in ("setup.sh", "setup.bat", "nr_layer.so", "VkLayer_dlss_nr.json"):
             self.assertFalse((self.target / gone).exists(), gone)
         self.assertFalse((self.target / "work/libnr_alloc.dll").exists())
+        self.assertFalse((self.target / "work/nr_inproc.dll").exists())
         # Linux users run their own Python; nr-setup gives it NumPy and safetensors.
         self.assertFalse((self.target / "python").exists())
         self.assertIsNone(json.loads((self.target / "release-metadata.json").read_text())["python"])

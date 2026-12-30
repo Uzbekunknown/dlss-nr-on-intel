@@ -83,7 +83,7 @@ for %%F in ("%REPO%\work\*.dll") do (
 echo   work\*.spv and work\*.dll (the runtime setup.bat installs into the game)
 
 rem A shader the layer asks for by name and the release does not carry is a menu that never draws.
-for %%F in (menu.spv menu_rgb10a2.spv libxmx.dll) do (
+for %%F in (menu.spv menu_rgb10a2.spv libxmx.dll nr_inproc.dll) do (
   if not exist "%REL%\work\%%F" (
     echo   ERROR: work\%%F is missing from the release - the game will not get it
     set "MISSING=1"

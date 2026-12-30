@@ -169,6 +169,8 @@ struct rbuf { VkBuffer b; VkDeviceMemory m; void *p; VkDeviceAddress addr;
 		 int cl_shadow;      /* 1 = OpenCL shadow synced with Vulkan buffer */
 		 int cl_shadow_in;   /* 1 = upload Vulkan -> OpenCL before OpenCL execution */
 		 int cl_shadow_out;  /* 1 = download OpenCL -> Vulkan after OpenCL execution */
+		 int cl_dirty;       /* 1 = host/Vulkan wrote buffer since last OpenCL upload */
+		 int cl_host_direct; /* 1 = caller took raw mapped pointer via xmx_buf_ptr */
 		 int cl_vnni_ready;  /* 1 = E4M3 bytes repacked to Pre-VNNI */
 		 uint32_t head64[16]; int has_head64; };
 static struct rbuf rbufs[MAX_RBUF];
@@ -177,11 +179,20 @@ static int begin_transfer(void);
 static int submit_transfer(void);
 static int ensure_stage(VkDeviceSize size);
 
+static void cl_mark_all_shadows_dirty(void)
+{
+	if (!g.cl_shadow_count) return;
+	for (int i = 0; i < MAX_RBUF; i++)
+		if (rbufs[i].live && rbufs[i].cl_shadow)
+			rbufs[i].cl_dirty = 1;
+}
+
 static int cl_upload_from_rbuf(int id, int cid)
 {
 	if (rbufs[id].mapped && rbufs[id].p) {
 		if (nr_cl_buf_upload(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size) != 0)
 			FAIL(nr_cl_error(), -1);
+		rbufs[id].cl_dirty = 0;
 		return 0;
 	}
 	if (rbufs[id].b) {
@@ -192,9 +203,22 @@ static int cl_upload_from_rbuf(int id, int cid)
 		if (submit_transfer()) return -1;
 		if (nr_cl_buf_upload(cid, g.stage.p, 0, (uint64_t)rbufs[id].size) != 0)
 			FAIL(nr_cl_error(), -1);
+		rbufs[id].cl_dirty = 0;
 		return 0;
 	}
 	return 0;
+}
+
+static int cl_upload_from_rbuf_async(int id, int cid)
+{
+	if (!rbufs[id].cl_dirty && !rbufs[id].cl_host_direct) return 0;
+	if (rbufs[id].mapped && rbufs[id].p) {
+		if (nr_cl_buf_upload_async(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size) != 0)
+			FAIL(nr_cl_error(), -1);
+		rbufs[id].cl_dirty = 0;
+		return 0;
+	}
+	return cl_upload_from_rbuf(id, cid);
 }
 
 static int cl_download_to_rbuf(int id, int cid)
@@ -262,7 +286,28 @@ static int cl_sync_id_list_in(const int *ids, int count)
 		int id = ids[i];
 		if (id >= 0 && id < MAX_RBUF && rbufs[id].live && rbufs[id].cl_shadow
 		    && !rbufs[id].e4m3 && rbufs[id].cl_buf_plus1 > 0) {
-			if (cl_upload_from_rbuf(id, rbufs[id].cl_buf_plus1 - 1) != 0) return -1;
+			if (cl_upload_from_rbuf_async(id, rbufs[id].cl_buf_plus1 - 1) != 0) return -1;
+		}
+	}
+	return 0;
+}
+
+static int cl_enqueue_shadow_outs(const int *ids, int count, int region_id,
+				  int *deferred, int *n_deferred, int deferred_cap)
+{
+	*n_deferred = 0;
+	for (int i = 0; i < count; i++) {
+		int id = ids[i];
+		if (id < 0 || id >= MAX_RBUF || !rbufs[id].live || !rbufs[id].cl_shadow
+		    || rbufs[id].cl_buf_plus1 <= 0)
+			continue;
+		if (rbufs[id].mapped && rbufs[id].p) {
+			uint64_t sz = (uint64_t)rbufs[id].size;
+			if (id == region_id && sz > 32ull) sz = 32ull;
+			if (nr_cl_buf_download_async(rbufs[id].cl_buf_plus1 - 1, rbufs[id].p, 0, sz) != 0)
+				FAIL(nr_cl_error(), -1);
+		} else if (*n_deferred < deferred_cap) {
+			deferred[(*n_deferred)++] = id;
 		}
 	}
 	return 0;
@@ -357,6 +402,7 @@ static int cl_buf_of_rw(int id, int is_write)
 			nr_cl_buf_upload(cid, rbufs[id].p, 0, (uint64_t)rbufs[id].size);
 		rbufs[id].cl_buf_plus1 = cid + 1;
 		rbufs[id].cl_shadow = 1;
+		rbufs[id].cl_dirty = 1;
 		g.cl_shadow_count++;
 		if (is_write) rbufs[id].cl_shadow_out = 1;
 		else rbufs[id].cl_shadow_in = 1;
@@ -2206,6 +2252,7 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 		unsigned char *p = (unsigned char *)rbufs[id].p + offset;
 		if (to_device) {
 			rbufs[id].cl_vnni_ready = 0;
+			rbufs[id].cl_dirty = 1;
 			memcpy(p, src, (size_t)bytes);
 		} else {
 			memcpy(dst, p, (size_t)bytes);
@@ -2220,7 +2267,12 @@ static int stage_copy(int to_device, int id, const void *src, void *dst,
 	if (to_device) vkCmdCopyBuffer(g.tcb, g.stage.b, rbufs[id].b, 1, &region);
 	else vkCmdCopyBuffer(g.tcb, rbufs[id].b, g.stage.b, 1, &region);
 	if (submit_transfer()) return -1;
-	if (!to_device) memcpy(dst, g.stage.p, (size_t)bytes);
+	if (to_device) {
+		rbufs[id].cl_vnni_ready = 0;
+		rbufs[id].cl_dirty = 1;
+	} else {
+		memcpy(dst, g.stage.p, (size_t)bytes);
+	}
 	return 0;
 }
 
@@ -2243,7 +2295,9 @@ int xmx_buf_zero(int id)
 		rbufs[id].cl_vnni_ready = 0;
 		memset(rbufs[id].p, 0, (size_t)rbufs[id].size);
 		if (rbufs[id].cl_shadow && rbufs[id].cl_buf_plus1 > 0)
-			nr_cl_buf_zero(rbufs[id].cl_buf_plus1 - 1, (uint64_t)rbufs[id].size);
+			rbufs[id].cl_dirty = nr_cl_buf_zero(rbufs[id].cl_buf_plus1 - 1, (uint64_t)rbufs[id].size) != 0;
+		else
+			rbufs[id].cl_dirty = 1;
 		return 0;
 	}
 	/* Never into the graph, even while one is being recorded: a recorded fill runs again
@@ -2262,7 +2316,10 @@ int xmx_buf_zero(int id)
 	}
 	if (begin_transfer()) return -1;
 	vkCmdFillBuffer(g.tcb, rbufs[id].b, 0, rbufs[id].size, 0);
-	return submit_transfer();
+	if (submit_transfer()) return -1;
+	rbufs[id].cl_vnni_ready = 0;
+	rbufs[id].cl_dirty = 1;
+	return 0;
 }
 
 int xmx_buf_upload(int id, const void *src, unsigned long long offset, unsigned long long bytes)
@@ -2286,7 +2343,11 @@ unsigned long long xmx_buf_total_bytes(void)
 
 void *xmx_buf_ptr(int id)
 {
-	return (id >= 0 && id < MAX_RBUF && rbufs[id].live) ? rbufs[id].p : NULL;
+	if (id >= 0 && id < MAX_RBUF && rbufs[id].live && rbufs[id].p) {
+		rbufs[id].cl_host_direct = 1;
+		return rbufs[id].p;
+	}
+	return NULL;
 }
 
 unsigned long long xmx_buf_bytes(int id)
@@ -3795,6 +3856,7 @@ static int submit_commands(VkCommandBuffer commands, int passes)
 		FAIL("resident fence wait", r);
 	}
 	g.resident_pending = 0;
+	cl_mark_all_shadows_dirty();
 	return passes;
 }
 
@@ -3978,6 +4040,7 @@ int xmx_device_luid(void *output)
 #define MAX_EXTERNAL_SEMAPHORES 32
 static VkSemaphore external_semaphores[MAX_EXTERNAL_SEMAPHORES];
 static unsigned char external_timeline[MAX_EXTERNAL_SEMAPHORES];   /* a D3D12 fence's, waited at a value */
+static uint64_t external_last_reached[MAX_EXTERNAL_SEMAPHORES];
 
 #ifdef _WIN32
 static VkSemaphore fence_of(int id)
@@ -4115,6 +4178,7 @@ static int import_semaphore(unsigned pid, unsigned long long handle, int timelin
 		external_semaphores[id]=VK_NULL_HANDLE;FAIL(timeline?"import D3D12 fence":"import Win32 GPU semaphore",r);
 	}
 	external_timeline[id]=(unsigned char)timeline;
+	external_last_reached[id]=0;
 	return id;
 }
 #else
@@ -4209,6 +4273,7 @@ static int import_semaphore_fd(int fd)
 		external_semaphores[id]=VK_NULL_HANDLE;FAIL("import file-descriptor GPU semaphore",r);
 	}
 	external_timeline[id]=0;
+	external_last_reached[id]=0;
 	return id;
 }
 #endif
@@ -4286,6 +4351,7 @@ int xmx_sem_destroy(int id)
 	if(external_semaphores[id]) vkDestroySemaphore(g.dev,external_semaphores[id],NULL);
 	external_semaphores[id]=VK_NULL_HANDLE;
 	external_timeline[id]=0;
+	external_last_reached[id]=0;
 	return 0;
 }
 
@@ -4297,12 +4363,14 @@ int xmx_sem_wait(int fence, unsigned long long value, unsigned long long timeout
 #ifdef _WIN32
 	VkSemaphore sem=fence_of(fence);
 	if(!sem || g.lost) FAIL("not an imported D3D12 fence",0);
+	if(value <= external_last_reached[fence]) return 0;
 	uint64_t at=value;
 	VkSemaphoreWaitInfo wait={.sType=VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,.semaphoreCount=1,
 		.pSemaphores=&sem,.pValues=&at};
 	VkResult r=vkWaitSemaphores(g.dev,&wait,timeout_ns);
 	if(r==VK_TIMEOUT) return 1;
 	if(r) FAIL("wait for a D3D12 fence",r);
+	if(value > external_last_reached[fence]) external_last_reached[fence]=value;
 	return 0;
 #else
 	(void)fence;(void)value;(void)timeout_ns;FAIL("D3D12 fences are unavailable",0);
@@ -4318,6 +4386,7 @@ int xmx_sem_value(int fence, unsigned long long *value)
 	uint64_t now=0;
 	VkResult r=vkGetSemaphoreCounterValue(g.dev,sem,&now);
 	if(r) FAIL("read a D3D12 fence",r);
+	if(now > external_last_reached[fence]) external_last_reached[fence]=now;
 	*value=now;
 	return 0;
 #else
@@ -4380,6 +4449,7 @@ static int external_ownership(int a,int b,int semaphore,int release,uint64_t val
 	r=vkWaitForFences(g.dev,1,&g.tfence,VK_TRUE,10000000000ull);
 	if(r) { g.lost=1; FAIL("external ownership wait failed; resources pinned",r); }
 	g.external_pending=0;
+	cl_mark_all_shadows_dirty();
 	return 0;
 }
 
@@ -4557,6 +4627,7 @@ static int submit_vk_slice(const VkCommandBuffer *cbs, int count,
 	r = vkWaitForFences(g.dev, 1, &g.rfence, VK_TRUE, wait_sem ? 10000000000ull : 60ull * 1000000000ull);
 	if (r) { g.lost = 1; batch.n = batch.passes = 0; FAIL("wait for one submission failed; resources pinned", r); }
 	g.resident_pending = 0;
+	if (count > 0) cl_mark_all_shadows_dirty();
 	return 0;
 }
 
@@ -4962,8 +5033,10 @@ static int frame_second_impl(const struct xmx_frame_args *f, int history, int pr
 						      f->stamp, f->stamp_bytes) < 0)
 				FAIL(nr_cl_error(), -1);
 		}
+		int deferred[128], n_deferred = 0;
+		if (cl_enqueue_shadow_outs(sh_out, n_out, -1, deferred, &n_deferred, 128)) return -1;
 		if (nr_cl_finish() < 0) FAIL(nr_cl_error(), -1);
-		if (cl_sync_id_list_out(sh_out, n_out)) return -1;
+		if (n_deferred > 0 && cl_sync_id_list_out(deferred, n_deferred)) return -1;
 		if (f->a >= 0 && signal_timeline_sem(f->signal, f->signal_value) != 0) return -1;
 		out->stage = 2;
 		out->second_ms = frame_ms() - t0;
@@ -5036,6 +5109,11 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 	if (g.recording || batch.n) FAIL("a frame cannot run inside a recording or a submission", 0);
 	if (g.prof) FAIL("a profiled frame is submitted alone", 0);
 	if (frame_all_cl(f)) {
+		static int single_submit = -1;
+		if (single_submit < 0) {
+			const char *e = getenv("XMX_CL_SINGLE_SUBMIT");
+			single_submit = !(e && !strcmp(e, "0"));
+		}
 		if (f->a >= 0 && xmx_sem_wait(f->wait, f->wait_value, 10000000000ull))
 			FAIL("wait for D3D12 input fence timed out", VK_TIMEOUT);
 		nr_cl_timestamps_clear();
@@ -5044,6 +5122,95 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 		int pid = f->pre[h_spec];
 		if (pid >= 0 && pid < MAX_GRAPHS && graphs[pid].cl_id_plus1 > 0)
 			spec_pre = h_spec;
+		int post_id = (spec_pre >= 0) ? f->post[spec_pre] : -1;
+		if (single_submit && f->follow && spec_pre >= 0 &&
+		    post_id >= 0 && post_id < MAX_GRAPHS && graphs[post_id].cl_id_plus1 > 0) {
+			int sh_in[128], n_in = 0, sh_out[128], n_out = 0;
+			int gids[4] = { f->first, pid, f->net, post_id };
+			for (int i = 0; i < 4; i++) {
+				for (int k = 0; k < graphs[gids[i]].n_sh_in; k++)
+					add_unique_id(sh_in, &n_in, 128, graphs[gids[i]].sh_in[k]);
+				for (int k = 0; k < graphs[gids[i]].n_sh_out; k++)
+					add_unique_id(sh_out, &n_out, 128, graphs[gids[i]].sh_out[k]);
+			}
+			if (cl_sync_id_list_in(sh_in, n_in)) return -1;
+			double t0 = frame_ms();
+			if (nr_cl_graph_enqueue(graphs[f->first].cl_id_plus1 - 1) < 0)
+				FAIL(nr_cl_error(), -1);
+			if (nr_cl_graph_enqueue(graphs[pid].cl_id_plus1 - 1) < 0)
+				FAIL(nr_cl_error(), -1);
+			nr_cl_mark_time_start();
+			if (nr_cl_graph_enqueue(graphs[f->net].cl_id_plus1 - 1) < 0)
+				FAIL(nr_cl_error(), -1);
+			nr_cl_mark_time_end();
+			if (nr_cl_graph_enqueue(graphs[post_id].cl_id_plus1 - 1) < 0)
+				FAIL(nr_cl_error(), -1);
+			if (f->a >= 0 && f->stamp_bytes > 0) {
+				if (nr_cl_enqueue_write_stamp(rbufs[f->b].cl_buf_plus1 - 1, f->stamp_offset,
+							      f->stamp, f->stamp_bytes) < 0)
+					FAIL(nr_cl_error(), -1);
+			}
+			int deferred[128], n_deferred = 0;
+			if (cl_enqueue_shadow_outs(sh_out, n_out, f->region, deferred, &n_deferred, 128)) return -1;
+			if (nr_cl_finish() < 0) FAIL(nr_cl_error(), -1);
+			if (n_deferred > 0 && cl_sync_id_list_out(deferred, n_deferred)) return -1;
+			double total_ms = frame_ms() - t0;
+			uint32_t w[8];
+			if (f->region >= 0) {
+				if (read_words(f->region, w, 8)) return -1;
+				for (int i = 0; i < 8; i++)
+					if (w[i] != 0xffffffffu && (w[i] <= 2) != (i < 4)) {
+						out->stage = 1;
+						out->first_ms = total_ms;
+						out->status = 1;
+						return 0;
+					}
+			}
+			double share, apart;
+			if (read_words(f->share, w, 3)) return -1;
+			if (delta_value(w, f->share_elements, f->share_count, 0, 0.0, &share) < 0 || !(share > 0)) {
+				out->stage = 1;
+				out->first_ms = total_ms;
+				out->status = 3;
+				return 0;
+			}
+			if (read_words(f->cut, w, 3)) return -1;
+			if (delta_value(w, f->cut_elements, f->cut_count, 1, f->cut_limit * share, &apart) < 0) {
+				out->stage = 1;
+				out->first_ms = total_ms;
+				out->status = 3;
+				return 0;
+			}
+			out->cut = apart / share;
+			int history = f->game_reset != 1 && (out->cut <= f->cut_limit || f->game_reset == 0);
+			if (history != h_spec) {
+				out->stage = 1;
+				out->first_ms = total_ms;
+				nr_cl_timestamps_clear();
+				return frame_second_impl(f, history, -1, out);
+			}
+			if (f->a >= 0 && signal_timeline_sem(f->signal, f->signal_value) != 0) return -1;
+			out->stage = 2;
+			out->history = h_spec;
+			if (read_words(f->nonfinite, w, 1)) return -1;
+			if (w[0]) out->status = 2;
+			if (f->change >= 0) {
+				if (read_words(f->change, w, 3)) return -1;
+				if (delta_value(w, f->change_elements, f->change_count, 0, 0.0, &out->change) < 0)
+					out->change_exact = 1;
+			}
+			if (nr_cl_timestamps(out->stamps, 4) != 0) return -1;
+			double net_ns = nr_cl_last_mark_ms() * 1e6;
+			if (net_ns < 0.0) net_ns = 0.0;
+			double pre_ns = out->stamps[1] - out->stamps[0];
+			if (pre_ns < 0.0) pre_ns = 0.0;
+			out->stamps[1] = out->stamps[2] - net_ns;
+			out->stamps[0] = out->stamps[1] - pre_ns;
+			double tail_ms = (out->stamps[3] >= out->stamps[0]) ? (out->stamps[3] - out->stamps[0]) / 1e6 : 0.0;
+			out->first_ms = total_ms > tail_ms ? total_ms - tail_ms : 0.0;
+			out->second_ms = (out->stamps[3] >= out->stamps[1]) ? (out->stamps[3] - out->stamps[1]) / 1e6 : 0.0;
+			return 0;
+		}
 		int sh_in[128], n_in = 0, sh_out[128], n_out = 0;
 		for (int k = 0; k < graphs[f->first].n_sh_in; k++)
 			add_unique_id(sh_in, &n_in, 128, graphs[f->first].sh_in[k]);
@@ -5061,8 +5228,10 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 			FAIL(nr_cl_error(), -1);
 		if (spec_pre >= 0 && nr_cl_graph_enqueue(graphs[pid].cl_id_plus1 - 1) < 0)
 			FAIL(nr_cl_error(), -1);
+		int deferred[128], n_deferred = 0;
+		if (cl_enqueue_shadow_outs(sh_out, n_out, f->region, deferred, &n_deferred, 128)) return -1;
 		if (nr_cl_finish() < 0) FAIL(nr_cl_error(), -1);
-		if (cl_sync_id_list_out(sh_out, n_out)) return -1;
+		if (n_deferred > 0 && cl_sync_id_list_out(deferred, n_deferred)) return -1;
 		out->stage = 1;
 		out->first_ms = frame_ms() - t0;
 		uint32_t w[8];
