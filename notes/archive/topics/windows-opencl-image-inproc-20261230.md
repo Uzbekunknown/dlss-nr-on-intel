@@ -52,3 +52,43 @@ All 5 runs exited cleanly (`exit=0`, `0 declined`, `0 failed`, `nr_daemon` count
 | **`inproc_lag2_fast`** | **inproc** (`xve=on`, auto `high`) | **`48.10`** | **`28.19`** | **`70.95`** | **`85.07`** | **`159/1591`** | **`8.40`** | **`11.0`** | `21.30` | `0.50` | **`33.49`** |
 
 Moving execution in-process removed cross-process IPC hand-off and dramatically reduced Windows WDDM scheduling starvation on the first OpenCL slice (`prep 91.75 → 21.05 ms` under `async_max_lag=2`, cutting sync `p99` by `36.6%` and raising sync FPS `+12.5%`).
+
+## Stage 3 — OpenCL Frame Sync & Occupancy Investigation (`9981c52`)
+
+### Changes kept
+- **Dirty-tracked non-blocking OpenCL shadow sync** (`src/engine/nr_opencl_xe2.{h,c}`, `src/engine/libxmx.c`): added `nr_cl_buf_upload_async` / `nr_cl_buf_download_async`, tracked `cl_dirty` / `cl_host_direct` (plus `cl_mark_all_shadows_dirty()` on non-empty Vulkan submits) so static buffers (`settings_buf`, `weights_buf`) skip per-frame re-uploads, and queued non-blocking `cl_enqueue_shadow_outs()` before `nr_cl_finish()` (capping `region_id` readback to 32 bytes and deferring unmapped `host-shadow` buffers).
+- **Overhead removal**: reused `cl.kerns[K_WRITE_STAMP]` directly in `nr_cl_enqueue_write_stamp()` (eliminating per-frame `clCloneKernel`/`clReleaseKernel`) and cached `external_last_reached[]` in `xmx_sem_wait()` / `xmx_sem_value()` to skip duplicate `vkWaitSemaphores`.
+- **Opt-in single-submit OpenCL frame (`XMX_CL_SINGLE_SUBMIT=0|1`, default `0`)**: implemented `frame_all_cl_single` for `f->follow == 1` (`first + pre[h_spec] + net + post[h_spec] + stamp + async readbacks -> one nr_cl_finish()`). Kept default `0` after live Cyberpunk 2077 A/B showed WDDM contention under async `lag=2` (details below).
+- **Packaging / CI hygiene**: added `nr_inproc.dll` fixture and Windows/Linux assertions to `tests/packaging/test_release.py` and missing-file check to `packaging/windows/sync_release.bat`.
+
+### `speed_test.py --preset B --path gpu` (after Stage 3)
+
+| Case | Exact `img=0 → img=1` (round trip) | Fast `img=1` (`xve=on`, default `s=0`) |
+| --- | --- | --- |
+| `640×360@0.4` | `6.1 → 4.8 ms` (`-21.3%`, net `5.3→4.3`) | `4.4 ms` (net `3.8`, prep `0.37`, comp `0.09`) |
+| `800×450@0.4` | `6.1 → 4.9 ms` (`-19.7%`, net `5.3→4.3`) | `4.4 ms` (net `3.7`, prep `0.36`, comp `0.12`) |
+| `1280×720@0.4` | `7.4 → 6.1 ms` (`-17.6%`, net `6.1→5.1`) | `5.2 ms` (net `4.3`, prep `0.52`, comp `0.33`) |
+| `1920×1080@0.4` | `11.5 → 10.2 ms` (`-11.3%`, net `9.3→8.3`) | `7.9 ms` (net `6.1`, prep `0.97`, comp `0.74`) |
+| `640×360@1.0` | `8.6 → 7.5 ms` (`-12.8%`) | `5.9 ms` (net `5.2`) |
+| `800×450@1.0` | `11.8 → 10.8 ms` (`-8.5%`) | `8.3 ms` (net `7.4`) |
+| `1280×720@1.0` | `24.9 → 23.1 ms` (`-7.2%`) | `17.2 ms` (net `15.0`) |
+| `1920×1080@1.0` | `49.4 → 48.9 ms` | `31.6 ms` (net `27.5`) |
+
+Hogwarts Legacy 200-frame offline replay (`1920×1080`, `B@0.4`, `inproc`, `settings_04.json`, `XMX_CL_IMAGE=1`): `exact_s0` `med=14.918 ms` / `p95=15.795 ms` (**20/20 SHA-256 exact vs `s1_out`**), `exact_s1` `med=14.929 ms` / `p95=15.693 ms` (**20/20 SHA-256 exact vs `s1_out`**), `fast_s0` `med=13.101 ms`, `fast_s1` `med=13.046 ms`.
+
+### Small-`M` ViT WG / Split-K investigation (reverted — below acceptance gate)
+Pure-GPU `ResidentFrame.run_device()` baselines: Fast `768×448=5.565 ms`, `512×320=3.762 ms`, `1920×1152=26.025 ms`; Exact `768×448=7.424 ms`, `1920×1152=43.775 ms`. Warm `XMX_CL_PROFILE=35` on `768×448` Fast confirmed `xve_mega_c64` was only a cold-clock spike (`2 calls = 0.230 ms`, `4.1%`) and ViT INT8 GEMMs (`M=96`) totaled `1.597 ms` (`28.5%`). Interleaved ABBA tuning of odd-`tm` `sg_m`, `FFN_down` `sk_new`/WG, standalone `gemm_i8_b32x64` `SK`, and Exact `choose_gemm_wg` yielded at best `-0.067 ms` (`-1.2%`) on Fast `768×448` (`5.560 → 5.493 ms`, below the `0.15 ms` gate) and slightly regressed Exact (`7.442 → 7.845 ms`). All temporary tuning hooks were reverted cleanly.
+
+### Live Cyberpunk 2077 same-session A/B (`XMX_CL_SINGLE_SUBMIT=0` vs `1`)
+
+All 5 runs exited cleanly (`exit=0`, `0 declined`, `0 failed`, `0 nr_daemon`, original game folder restored & SHA-256 verified):
+
+| Run | Mode | Avg FPS | Min FPS | p95 ms | p99 ms | `>66.7ms` | NR/s | `net` ms | `prep` ms | `comp` ms | `work` ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inproc_sync_exact_s0` | inproc, `s=0` | `38.77` | `30.49` | `65.76` | `95.71` | `61/1269` | `20.40` | `12.0` | `1.50` | `0.49` | `14.49` |
+| `inproc_sync_exact_s1` | inproc, `s=1` | `39.63` (`+2.2%`) | `30.75` | `65.04` | `91.36` (`-4.5%`) | `57/1292` | `20.60` | `12.0` | `1.66` | `0.49` | `14.61` |
+| **`inproc_lag2_exact_s0`** | **inproc, `s=0`** | **`48.55`** | **`27.21`** | **`73.51`** | **`89.61`** | **`189/1615`** | **`8.24`** | **`14.0`** | `19.50` | `0.51` | **`34.85`** |
+| `inproc_lag2_exact_s1` | inproc, `s=1` | `47.00` (`-3.2%`) | `25.96` | `77.03` | `98.79` (`+10.2%`) | `239/1589` | `6.80` (`-17.5%`) | `18.0` | `16.45` | `0.51` | `35.98` |
+| `inproc_lag2_fast_s1` | inproc (`xve=on`), `s=1` | `46.32` | `26.36` | `75.86` | `91.79` | `197/1552` | `7.65` | `16.0` | `15.56` | `0.51` | `32.89` |
+
+`XMX_CL_SINGLE_SUBMIT=1` slightly helped sync (`+2.2%` FPS, `-4.5%` p99) but regressed async `lag=2` (`-3.2%` FPS, `+10.2%` p99, `-17.5%` NR/s, `net 14 → 18 ms`; Fast `lag=2` `net 11 → 16 ms`) because a longer single OpenCL slice competes worse with game/XeFG work on WDDM. Default is therefore `XMX_CL_SINGLE_SUBMIT=0` (`=1` opt-in), keeping all universally winning async shadow/clone/semaphore optimizations active.

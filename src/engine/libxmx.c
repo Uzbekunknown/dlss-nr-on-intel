@@ -5111,8 +5111,9 @@ int xmx_frame_run(const struct xmx_frame_args *f, struct xmx_frame_result *out)
 	if (frame_all_cl(f)) {
 		static int single_submit = -1;
 		if (single_submit < 0) {
+			/* Default 0 avoids longer WDDM slices under async lag=2; set =1 to opt in. */
 			const char *e = getenv("XMX_CL_SINGLE_SUBMIT");
-			single_submit = !(e && !strcmp(e, "0"));
+			single_submit = (e && !strcmp(e, "1"));
 		}
 		if (f->a >= 0 && xmx_sem_wait(f->wait, f->wait_value, 10000000000ull))
 			FAIL("wait for D3D12 input fence timed out", VK_TIMEOUT);
