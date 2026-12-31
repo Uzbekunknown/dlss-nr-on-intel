@@ -1169,6 +1169,18 @@ static void run_stand_in(void)
 	draw(&plugin, NOTHING, NULL, 0);
 	check(strstr(text_of(xess_cfg), "async=0") != NULL && !strstr(shown, "Async max lag") && strstr(shown, "On: "),
 	      "Async off writes async=0, hides Async max lag, and restores plain status");
+	char kept[4096];
+	snprintf(kept, sizeof kept, "%s", text_of(xess_cfg));
+	check(strstr(kept, "mode=after\npipe=") == kept && strstr(kept, daemon.name) && strstr(kept, "nr-env.txt\n"),
+	      "and the file's other lines are as they were");
+	/* an editor or a scanner holding the file: nothing of it is lost, and OptiScaler's log says so */
+	HANDLE held = CreateFileW(xess_cfg, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+	draw(&plugin, CLICK, "Async (low latency)", 0);
+	int whole_file = held != INVALID_HANDLE_VALUE && CloseHandle(held) && !strcmp(text_of(xess_cfg), kept);
+	check(whole_file && strstr(plugin.log, "nr-xess.txt could not be updated for async=1"),
+	      "a file another program holds stays whole, and OptiScaler's log says it was not written");
+	draw(&plugin, CLICK, "Async (low latency)", 0);
+	draw(&plugin, NOTHING, NULL, 0);
 
 	/* the game stops upscaling, in a menu of its own say; the tab looks once a second */
 	for (int i = 0; i < 2; i++) {

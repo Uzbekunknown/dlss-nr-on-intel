@@ -102,7 +102,7 @@ def main() -> int:
 
     try:
         if args.action == 'discover':
-            profile = core.load_profile(args.root)
+            profile = core.load_profile(args.root, adopt=True)
             result = {'ok': True, 'candidates': core.discover_python(args.root),
                       'profile': profile.to_dict() if profile else None}
         elif args.action == 'games':

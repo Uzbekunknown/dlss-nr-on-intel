@@ -752,49 +752,53 @@ static void draw_choice(const char *knob)
 	tooltip(nr_menu_bridge_row_hint(tab.bridge, row, TAB_LANGUAGE));
 }
 
+/* One line of nr-xess.txt changed and every other as it was, setup's and a player's own. The file is
+ * replaced whole or not at all: one that is there and cannot be read stays, since written with this
+ * line alone it would name no daemon any more. Setup takes the change over (windows_wizard_core.py,
+ * _follow_game). */
 static int write_xess_setting(const char *key, const char *value)
 {
+	enum { LIMIT = 1 << 16 };
 	wchar_t path[MAX_PATH + 16], tmp[MAX_PATH + 24];
 	_snwprintf(path, MAX_PATH + 16, L"%lsnr-xess.txt", here);
 	_snwprintf(tmp, MAX_PATH + 24, L"%lsnr-xess.txt.tmp", here);
-	char content[4096];
-	size_t out = 0;
+	char line[128];
+	const int length = snprintf(line, sizeof line, "%s=%s\n", key, value);
+	char *text = malloc(LIMIT + 1), *content = malloc(LIMIT + sizeof line + 1);
+	const size_t name = strlen(key);
+	size_t size = 0, used = 0;
 	int found = 0;
-	size_t klen = strlen(key);
-	FILE *in = _wfopen(path, L"r");
-	if (in) {
-		char line[512];
-		while (fgets(line, sizeof line, in)) {
-			if (!strncmp(line, key, klen) && line[klen] == '=') {
-				if (!found) {
-					int w = snprintf(content + out, sizeof content - out, "%s=%s\n", key, value);
-					if (w > 0 && (size_t)w < sizeof content - out) out += (size_t)w;
-					found = 1;
-				}
-				continue;
-			}
-			size_t len = strlen(line);
-			if (len < sizeof content - out) {
-				memcpy(content + out, line, len);
-				out += len;
-			}
-		}
-		fclose(in);
+	FILE *in = _wfopen(path, L"rb");
+	int ok = text && content && length > 0 && (size_t)length < sizeof line
+		 && (in || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+	if (ok && in) {
+		size = fread(text, 1, LIMIT + 1, in);
+		ok = !ferror(in) && size <= LIMIT;
 	}
-	if (!found) {
-		if (out && content[out - 1] != '\n' && out + 1 < sizeof content) content[out++] = '\n';
-		int w = snprintf(content + out, sizeof content - out, "%s=%s\n", key, value);
-		if (w > 0 && (size_t)w < sizeof content - out) out += (size_t)w;
+	if (in) fclose(in);
+	for (size_t at = 0, next; ok && at < size; at = next) {
+		for (next = at; next < size && text[next] != '\n';) next++;
+		if (next < size) next++;
+		const int same = next - at > name && !memcmp(text + at, key, name) && text[at + name] == '=';
+		if (same && found++) continue;
+		memcpy(content + used, same ? line : text + at, same ? (size_t)length : next - at);
+		used += same ? (size_t)length : next - at;
 	}
-	FILE *f = _wfopen(tmp, L"wb");
-	if (!f) return 0;
-	size_t wrote = fwrite(content, 1, out, f);
-	int closed = fclose(f);
-	if (wrote != out || closed != 0) {
-		DeleteFileW(tmp);
-		return 0;
+	if (ok && !found) {
+		if (used && content[used - 1] != '\n') content[used++] = '\n';
+		memcpy(content + used, line, (size_t)length);
+		used += (size_t)length;
 	}
-	return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+	FILE *out = ok ? _wfopen(tmp, L"wb") : NULL;
+	if (out) {
+		ok = fwrite(content, 1, used, out) == used;
+		ok = fclose(out) == 0 && ok;
+		ok = ok && MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+		if (!ok) DeleteFileW(tmp);
+	}
+	free(text);
+	free(content);
+	return ok && out;
 }
 
 static void draw_tab(void *user)

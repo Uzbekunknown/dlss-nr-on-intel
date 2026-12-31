@@ -591,21 +591,22 @@ class WizardFixture(unittest.TestCase):
             core.Profile.from_dict(dict(values, nr_cache="yes"))
 
     def test_d3d12_speed_ups_fade_is_a_choice_of_its_own_and_remove_takes_the_rewritten_file(self):
+        CACHE_KEYS = ("cache", "cache_fade")
         profile, xess = self.unreal_game()
         self.assertTrue(core.install(profile)["ok"])
         placed, copy = xess / core.XESS_SETTINGS, core.installed_path(profile) / core.XESS_SETTINGS
         # Off unless chosen, and written either way, so the proxy reads the choice and not its default.
         self.assertIn("cache_fade=0", placed.read_text(encoding="utf-8").splitlines())
         others = [line for line in placed.read_text(encoding="utf-8").splitlines()
-                  if line.split("=", 1)[0] not in core.CACHE_KEYS]
+                  if line.split("=", 1)[0] not in CACHE_KEYS]
         for cache, fade in ((True, False), (True, True), (False, True), (False, False)):
             core.set_pacing(replace(profile, nr_cache=cache, nr_cache_fade=fade))
             for path in (placed, copy):
                 lines = path.read_text(encoding="utf-8").splitlines()
-                self.assertEqual([line for line in lines if line.split("=", 1)[0] in core.CACHE_KEYS],
+                self.assertEqual([line for line in lines if line.split("=", 1)[0] in CACHE_KEYS],
                                  ["cache=2" if cache else "cache=0", "cache_fade=1" if fade else "cache_fade=0"],
                                  (path, cache, fade))
-                self.assertEqual([line for line in lines if line.split("=", 1)[0] not in core.CACHE_KEYS],
+                self.assertEqual([line for line in lines if line.split("=", 1)[0] not in CACHE_KEYS],
                                  others, path)
             self.assertEqual(core.load_profile(self.root).nr_cache_fade, fade)
         # The checkbox clicked after Install NR rewrote the file beside the upscaler: Remove NR
@@ -615,14 +616,30 @@ class WizardFixture(unittest.TestCase):
         self.assertTrue(removed["ok"], removed)
         self.assertFalse(placed.exists())
         self.assertFalse(core.installed_path(profile).exists())
-        # A hand edit is still the player's, and stays.
+        # A hand edit is the player's: it stays through the window's changes and Update NR. Remove NR
+        # takes the file all the same: it is NR's own, and one line changed in it kept all of NR in the
+        # game (as `mode=before` would have in Shadow of the Tomb Raider, #66).
         self.assertTrue(core.install(profile)["ok"])
-        placed.write_text(placed.read_text(encoding="utf-8") + "strength=0.5\n", encoding="utf-8")
-        core.set_pacing(replace(profile, nr_cache=True))
-        self.assertIn("strength=0.5", placed.read_text(encoding="utf-8").splitlines())
+        text = placed.read_text(encoding="utf-8").replace("mode=after", "mode=before")
+        placed.write_text(text + "strength=0.5\n", encoding="utf-8")
+        self.assertTrue(core.set_pacing(replace(profile, nr_cache=True))["applied"])
+        for step in range(4):
+            self.assertEqual({key: value for key, value in core._xess_values(placed).items()
+                              if key in ("mode", "strength", "cache")},
+                             {"mode": "before", "strength": "0.5", "cache": "2"}, step)
+            self.assertEqual(core._xess_values(copy)["mode"], "after")
+            events = []
+            updated = core.install(replace(profile, nr_cache=True), emit=events.append)
+            self.assertTrue(updated["ok"], updated)
+            self.assertTrue(any("mode=before, strength=0.5" in line for line in events), events)
+            self.assertFalse((core.installed_path(profile) / core.GAME_BACKUP / core.XESS_SETTINGS).exists())
         removed = core.uninstall(profile)
-        self.assertFalse(removed["ok"])
-        self.assertEqual(removed.get("kept"), [core.XESS_SETTINGS], removed)
+        self.assertTrue(removed["ok"], removed)
+        self.assertFalse(placed.exists())
+        self.assertFalse(core.installed_path(profile).exists())
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertIn("mode=after", placed.read_text(encoding="utf-8").splitlines())
+        self.assertTrue(core.uninstall(profile)["ok"])
         # A profile from before it fades nothing in; one that is not a boolean is refused.
         values = profile.to_dict()
         del values["nr_cache_fade"]
@@ -667,6 +684,120 @@ class WizardFixture(unittest.TestCase):
                 core.Profile.from_dict(dict(values, nr_dx12_async_lag=bad))
         with self.assertRaises(ValueError):
             core.Profile.from_dict(dict(values, nr_dx12_async="yes"))
+
+    def in_the_tab(self, path, **values):
+        """OptiScaler's NR tab changes async mode: nr_opti.c, write_xess_setting."""
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for key, value in values.items():
+            self.assertTrue(any(line.startswith(key + "=") for line in lines))
+            lines = [f"{key}={value}" if line.startswith(key + "=") else line for line in lines]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+    def said(self, path):
+        return {key: value for key, value in core._xess_values(path).items() if key in core.CHOICE_KEYS}
+
+    def test_d3d12_async_mode_changed_in_the_game_stays_and_never_blocks_setup(self):
+        profile, own = self.opti_plugin_game()
+        nr_dir = own / "plugins" / core.OPTI_PLUGIN_DIR
+        placed, copy = nr_dir / core.XESS_SETTINGS, core.installed_path(profile) / core.XESS_SETTINGS
+        self.assertTrue(core.install(profile)["ok"])
+        for name in core.OPTI_PLUGIN_COPIES:
+            (nr_dir / name).write_bytes(b"a copy nr_opti.c made")
+        # The window opens on what the game runs, not on what it saved last.
+        self.in_the_tab(placed, **{"async": 1, "async_max_lag": 3})
+        before = placed.read_bytes()
+        opened = core.load_profile(self.root, adopt=True)
+        self.assertEqual((opened.nr_dx12_async, opened.nr_dx12_async_lag), (True, 3))
+        self.assertEqual(placed.read_bytes(), before)
+        self.assertEqual(self.said(copy), self.said(placed))
+        # Shown on, it is turned off by one click, and on again by the next.
+        for wanted in (False, True):
+            result = core.set_pacing(replace(opened, nr_dx12_async=wanted))
+            self.assertEqual((result["profile"]["nr_dx12_async"], self.said(placed)["async"]), (wanted, str(int(wanted))))
+        core.set_pacing(replace(opened, nr_dx12_async=False, nr_dx12_async_lag=2))
+        self.in_the_tab(placed, **{"async": 1, "async_max_lag": 3})
+        # A window open since before the change shows it off and saves something else: it stays on.
+        result = core.set_pacing(replace(profile, change_metric=True))
+        self.assertTrue(result["applied"] and result["profile"]["nr_dx12_async"], result)
+        self.assertEqual(result["profile"]["nr_dx12_async_lag"], 3)
+        self.assertEqual(self.said(placed), self.said(copy))
+        self.assertEqual((self.said(placed)["async"], self.said(placed)["async_max_lag"]), ("1", "3"))
+        # Update NR, twice, from that same window: neither fails, and nothing of NR's is "the game's".
+        for lag in (1, 4):
+            self.in_the_tab(placed, async_max_lag=lag)
+            self.assertEqual(core.validate(profile)["plan"]["aside"], [])
+            result = core.install(replace(core.load_profile(self.root), nr_dx12_async_lag=3))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual((result["profile"]["nr_dx12_async"], result["profile"]["nr_dx12_async_lag"]), (True, lag))
+            self.assertEqual((self.said(placed)["async"], self.said(placed)["async_max_lag"]), ("1", str(lag)))
+            self.assertFalse((core.installed_path(profile) / core.GAME_BACKUP).exists())
+            profile = replace(profile, nr_dx12_async=True, nr_dx12_async_lag=lag)
+            core.set_pacing(replace(profile, nr_dx12_async_lag=3))
+        # What the window changes is the later choice, whatever the tab said before it.
+        self.in_the_tab(placed, async_max_lag=2)
+        core.set_pacing(replace(profile, nr_dx12_async=False, nr_dx12_async_lag=3))
+        self.assertEqual((self.said(placed)["async"], self.said(placed)["async_max_lag"]), ("0", "2"))
+        self.in_the_tab(placed, **{"async": 1})
+        result = core.set_pacing(replace(profile, nr_dx12_async=False, nr_cache=True))
+        self.assertEqual((self.said(placed)["async"], self.said(placed)["cache"]), ("0", "2"))
+        self.assertFalse(result["profile"]["nr_dx12_async"])
+        # The tab turns async on over the speed-up, and says cache=0 with it.
+        self.in_the_tab(placed, **{"cache": 0, "async": 1})
+        loaded = core.load_profile(self.root)
+        self.assertEqual((loaded.nr_dx12_async, loaded.nr_cache), (True, False))
+        # Remove NR takes all of it: the plugin, its settings, its log and the DLL copies.
+        removed = core.uninstall(profile)
+        self.assertTrue(removed["ok"], removed)
+        self.assertEqual(sorted(path.name for path in own.rglob("*") if path.is_file()),
+                         sorted([core.XESS_NAME, core.FFX_CUSTOM_NAME]))
+        self.assertFalse(nr_dir.exists() or core.installed_path(profile).exists())
+
+    def test_d3d12_nrs_settings_set_aside_as_the_games_by_an_earlier_setup_go_with_nr(self):
+        profile, xess = self.unreal_game()
+        placed = xess / core.XESS_SETTINGS
+        self.assertTrue(core.install(profile)["ok"])
+        folder = core.installed_path(profile)
+        # As 0.0.9 left them after Update NR over a hand edit.
+        (folder / core.GAME_BACKUP).mkdir(exist_ok=True)
+        shutil.copy2(placed, folder / core.GAME_BACKUP / core.XESS_SETTINGS)
+        record = core._game_record(folder)
+        record["files"][core.XESS_SETTINGS]["backup"] = True
+        core._atomic_json(folder / core.GAME_FILES, record)
+        self.in_the_tab(placed, mode="before")
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertIn("mode=before", placed.read_text(encoding="utf-8").splitlines())
+        removed = core.uninstall(profile)
+        self.assertTrue(removed["ok"] and "missing_originals" not in removed, removed)
+        self.assertEqual(sorted(path.name for path in xess.iterdir()), [core.XESS_NAME])
+        # Left beside the game with no record of it, setup's own file is not the game's either ...
+        placed.write_text(core.XESS_HEADER + "an earlier release\nmode=after\n", encoding="utf-8")
+        self.assertNotIn(core.XESS_SETTINGS, core.validate(profile)["plan"]["aside"])
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertTrue(core.uninstall(profile)["ok"])
+        self.assertFalse(placed.exists())
+        # ... and one setup never wrote is set aside, and comes back.
+        placed.write_text("mode=carry\n", encoding="utf-8")
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertTrue((folder / core.GAME_BACKUP / core.XESS_SETTINGS).is_file())
+        self.assertTrue(core.uninstall(profile)["ok"])
+        self.assertEqual(placed.read_text(encoding="utf-8"), "mode=carry\n")
+
+    def test_d3d12_where_the_network_runs_is_a_choice(self):
+        profile, xess = self.unreal_game()
+        placed, copy = xess / core.XESS_SETTINGS, core.installed_path(profile) / core.XESS_SETTINGS
+        self.assertTrue(core.install(profile)["ok"])
+        self.assertEqual(self.said(placed)["inproc"], "1")
+        for inside in (False, True):
+            result = core.set_pacing(replace(profile, nr_dx12_inproc=inside))
+            self.assertTrue(result["applied"], result)
+            for path in (placed, copy):
+                self.assertEqual(self.said(path)["inproc"], "1" if inside else "0")
+            self.assertEqual(core.load_profile(self.root).nr_dx12_inproc, inside)
+        self.in_the_tab(placed, inproc=0)
+        self.assertFalse(core.load_profile(self.root).nr_dx12_inproc)
+        self.assertFalse(core.install(profile)["profile"]["nr_dx12_inproc"])
+        self.assertEqual(self.said(placed)["inproc"], "0")
+        self.assertTrue(core.uninstall(profile)["ok"])
 
     def test_d3d12_takes_only_an_xess_nrs_libxess_can_stand_in_front_of(self):
         profile, xess = self.unreal_game()

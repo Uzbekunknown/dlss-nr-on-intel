@@ -549,14 +549,24 @@ def save_panel_preferences(root, changes):
     return {"ok": True, "error": None, "path": str(path), "panel": dict(changes)}
 
 
-def load_profile(root):
+def load_profile(root, adopt=False):
+    """The saved profile, with what was changed in a DirectX 12 game since (`_follow_game`). `adopt`,
+    for the window as it opens, saves that as setup's own word: what the window shows is what its next
+    change is measured against, and a choice it moves back is a change. The game's file stays as it is."""
     path = profile_path(root)
     if not path.exists():
         return None
     profile = Profile.from_dict(_read_json(path))
     if _canonical(profile.root) != _canonical(root):
         raise ValueError("Saved profile belongs to a different release root")
-    return profile
+    followed, edits = _follow_game(profile)
+    if adopt and followed != profile:
+        try:
+            save_profile(followed)
+            _rewrite_choice_lines(followed, edits, game=False)
+        except (OSError, ValueError):
+            pass   # said again at the next look
+    return followed
 
 
 def save_profile(profile):
@@ -2291,7 +2301,8 @@ def _game_files_plan(profile, arch):
             who = "The game has" if _custom_upscaler(folder) is None else "A new copy of the custom upscaler has"
             return False, f"{who} replaced NR's {name}, in an update most likely: Remove NR, then Install NR again", []
         if target.is_file() and not entry.get("placed") and source.is_file() \
-                and _sha256(target) != _sha256(source):
+                and _sha256(target) != _sha256(source) \
+                and not (name == XESS_SETTINGS and _wrote_by_setup(target)):
             aside.append(name)
     return True, ("Set aside, and put back by Remove NR: " + ", ".join(aside) if aside
                   else "No file of the game's is replaced"), aside
@@ -2331,8 +2342,10 @@ def _place_game_files(profile, arch, folder):
                         files[name] = {"placed": False, "sha256": ours}
                         _atomic_json(folder / GAME_FILES, record)
                     continue
-                if entry.get("placed") and current == entry.get("sha256"):
-                    # NR's own copy from an earlier release: kept aside until this one commits.
+                if (entry.get("placed") and current == entry.get("sha256")) or \
+                        (name == XESS_SETTINGS and (entry.get("placed") or _wrote_by_setup(target))):
+                    # NR's own copy from an earlier release: kept aside until this one commits. Its
+                    # settings are NR's own whatever was changed in them (`_follow_game`).
                     undo = folder / ".undo"
                     undo.mkdir(exist_ok=True)
                     os.replace(target, undo / name)
@@ -2367,7 +2380,7 @@ def _write_proxy_environment(profile, stage, destination):
     lines = ["# Read by vulkan-1.dll beside the game (nr_vulkan_proxy.c) in the game's own process."
              if profile.api != "d3d12" else
              "# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin "
-             "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c), in the game's process.",
+             "(src/dx12/nr_xess.c, nr_ffx.c, nr_opti.c), in the game's process.",
              "NR_GAME_EXE=" + str(profile.game_exe),
              "NR_LAUNCH_STATE=" + str(profile.root / "work/windows-wizard/launch-state.json")]
     if _game_record(stage)["files"].get(PROXY_NAME, {}).get("backup"):
@@ -2376,8 +2389,11 @@ def _write_proxy_environment(profile, stage, destination):
     (stage / ENV_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-CACHE_KEYS = ("cache", "cache_fade")
-ASYNC_KEYS = ("async", "async_max_lag")
+# XESS_SETTINGS' lines that follow a choice in the window.
+CHOICE_KEYS = ("inproc", "cache", "cache_fade", "async", "async_max_lag")
+# ... and those that say where the release and its daemon are: setup's alone.
+PLACE_KEYS = ("pipe", "env")
+XESS_HEADER = "# Read by NR's "
 
 
 def _cache_lines(profile):
@@ -2393,49 +2409,114 @@ def _async_lines(profile):
             f"async_max_lag={profile.nr_dx12_async_lag}"]
 
 
-def _write_xess_settings(profile, stage, destination):
+def _choice_lines(profile):
+    """XESS_SETTINGS' lines for the window's choices: whether the network runs in the game's own
+    process, the speed-up and async mode."""
+    return [f"inproc={1 if profile.nr_dx12_inproc else 0}"] + _cache_lines(profile) + _async_lines(profile)
+
+
+def _write_xess_settings(profile, stage, destination, edits=None):
     """XESS_SETTINGS, which NR's libxess.dll, amd_fidelityfx_dx12.dll or OptiScaler plugin reads
     beside it: NR after the upscaler, on its output, the daemon's pipe, the ENV_FILE to start the
-    daemon from, whose trigger turns NR on and off, and the experimental speed-up (`_cache_lines`)
-    and async mode (`_async_lines`)."""
-    lines = ["# Read by NR's libxess.dll, FidelityFX DLL or OptiScaler plugin beside it "
-             "(src/xess/nr_xess.c, nr_ffx.c, nr_opti.c); Install NR writes it.",
+    daemon from, whose trigger turns NR on and off, and the window's choices (`_choice_lines`).
+    `edits`, the lines changed in the game since setup wrote them (`_follow_game`), stay changed."""
+    lines = [XESS_HEADER + "libxess.dll, FidelityFX DLL or OptiScaler plugin beside it "
+             "(src/dx12/nr_xess.c, nr_ffx.c, nr_opti.c); Install NR writes it.",
              "mode=after", "pipe=" + layer_environment(profile)["NR_LAYER_SOCKET"],
-             "env=" + str(destination / ENV_FILE),
-             f"inproc={1 if profile.nr_dx12_inproc else 0}"] + _cache_lines(profile) + _async_lines(profile)
+             "env=" + str(destination / ENV_FILE)] + _choice_lines(profile)
+    edits = dict(edits or {})
+    lines = [f"{key}={edits.pop(key)}" if equals and not line.startswith("#") and key in edits else line
+             for line in lines for key, equals, _ in [line.partition("=")]]
+    lines += [f"{key}={value}" for key, value in edits.items()]
     (stage / XESS_SETTINGS).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-def _rewrite_cache_line(profile):
-    """The speed-up and async lines in XESS_SETTINGS where NR's DirectX 12 DLL reads them, beside
-    the game's upscaler, and in the installation's copy: the DLL reads the file again while the
-    game runs, so the change takes effect within a second. Every other line is kept as it was, and
-    each file is replaced whole, as `_rewrite_pacing_lines` replaces ENV_FILE. Returns how many
-    were written.
+def _xess_values(path):
+    """An XESS_SETTINGS' keys and values as the proxy reads them (nr_xess.c, read_settings): the last
+    line of a key counts."""
+    values = {}
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        key, equals, value = line.partition("=")
+        if equals and not line.startswith("#"):
+            values[key] = value
+    return values
 
-    **The game's record follows the file beside the upscaler.** Remove NR takes away only what is
-    as NR placed it, by its digest, and leaves what changed since. This rewrite is NR's own, so the
-    digest it leaves is the record's: before, a click on the checkbox after Install NR left
-    `nr-xess.txt` and the dlss-nr folder in the game when it was removed ("Changed since NR put
-    them there"), as a hand edit of the file does still."""
+
+def _wrote_by_setup(path):
+    """Whether an XESS_SETTINGS is setup's, of this release or an earlier one, by its first line."""
+    try:
+        with Path(path).open("rb") as handle:
+            return handle.read(256).startswith(XESS_HEADER.encode("utf-8"))
+    except OSError:
+        return False
+
+
+def _whole(text):
+    """A setting's number as the proxy takes it, atoi's."""
+    found = re.match(r"\s*[+-]?\d+", text or "")
+    return int(found.group()) if found else 0
+
+
+def _follow_game(profile):
+    """The profile with what was changed in the game since setup wrote it, and the changed lines.
+
+    OptiScaler's NR tab keeps async mode in the game's XESS_SETTINGS, and players edit it by hand, as
+    one did to run Shadow of the Tomb Raider (`mode=before`, #66). Setup took neither for its own file:
+    Update NR put async mode off again and set the changed file aside as the game's, the next update
+    found one set aside already and failed, and Remove NR refused.
+
+    What setup wrote is the installation's copy. A line changed in the game since is kept, unless the
+    window's choice for it has moved too, which is the later of the two."""
+    if profile.api != "d3d12":
+        return profile, {}
+    folder = installed_path(profile)
+    try:
+        entry = _game_record(folder)["files"].get(XESS_SETTINGS)
+        if not isinstance(entry, dict) or not entry.get("placed"):
+            return profile, {}
+        wrote, now = _xess_values(folder / XESS_SETTINGS), _xess_values(_game_target(profile, XESS_SETTINGS, entry))
+    except (OSError, ValueError):
+        return profile, {}
+    asked = dict(line.split("=", 1) for line in _choice_lines(profile))
+    moved = {key for key in asked if key in wrote and asked[key] != wrote[key]}
+    edits = {key: value for key, value in now.items()
+             if key not in PLACE_KEYS and key not in moved and wrote.get(key) != value}
+    # The two modes that exclude each other: the one the window has just turned on stands.
+    if "cache" in moved and _whole(asked["cache"]) >= 2:
+        edits.pop("async", None)
+    if "async" in moved and _whole(asked["async"]) >= 1:
+        edits.pop("cache", None)
+    values = {**asked, **edits}
+    return replace(profile, nr_dx12_inproc=_whole(values["inproc"]) != 0,
+                   nr_cache=_whole(values["cache"]) >= 2, nr_cache_fade=_whole(values["cache_fade"]) != 0,
+                   nr_dx12_async=_whole(values["async"]) >= 1,
+                   nr_dx12_async_lag=min(max(_whole(values["async_max_lag"]), 0), 32)), edits
+
+
+def _rewrite_choice_lines(profile, edits=None, game=True):
+    """The window's choices in XESS_SETTINGS where NR's DirectX 12 DLL reads them, beside the game's
+    upscaler, and in the installation's copy: the DLL reads the file again while the game runs, so the
+    speed-up and async mode change within a second, and where the network runs at the next start.
+    Every other line is kept as it was, and each file is replaced whole, as `_rewrite_pacing_lines`
+    replaces ENV_FILE. `edits` as `_write_xess_settings` takes them; without `game`, the installation's
+    copy alone. Returns how many were written."""
     folder = installed_path(profile)
     record = _game_record(folder)
     entry = record["files"].get(XESS_SETTINGS)
     placed = _game_target(profile, XESS_SETTINGS, entry) if isinstance(entry, dict) else None
+    lines = [f"{key}={(edits or {}).get(key, value)}" for key, value in
+             (line.split("=", 1) for line in _choice_lines(profile))]
     written = 0
-    managed = CACHE_KEYS + ASYNC_KEYS
-    for path in (folder / XESS_SETTINGS, placed):
+    for path in (folder / XESS_SETTINGS, placed if game else None):
         if path is None or not path.is_file():
             continue
-        before = _sha256(path)
         kept = [line for line in path.read_text(encoding="utf-8").splitlines()
-                if line.split("=", 1)[0].strip() not in managed]
-        kept += _cache_lines(profile) + _async_lines(profile)
+                if line.split("=", 1)[0].strip() not in CHOICE_KEYS]
         temporary = path.with_name(path.name + ".new")
-        temporary.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
+        temporary.write_text("\n".join(kept + lines) + "\n", encoding="utf-8", newline="\n")
         os.replace(temporary, path)
         written += 1
-        if path == placed and entry.get("placed") and entry.get("sha256") == before:
+        if path == placed and entry.get("placed"):
             entry["sha256"] = _sha256(path)
             _atomic_json(folder / GAME_FILES, record)
     return written
@@ -2458,7 +2539,7 @@ def _undo_game_files(profile, folder, done):
     try:
         record = _game_record(folder)
         for name, kind, entry, _ in done:
-            if kind == "replaced":
+            if kind == "replaced" and entry:
                 record["files"][name] = entry
             else:
                 record["files"].pop(name, None)
@@ -2506,12 +2587,15 @@ def uninstall(profile, emit=None):
                     del record["files"][name]
                     _atomic_json(destination / GAME_FILES, record)
                     continue
-                if target.is_file() and _sha256(target) != entry.get("sha256"):
+                if name != XESS_SETTINGS and target.is_file() and _sha256(target) != entry.get("sha256"):
                     kept.append(name)
                     continue
+                # NR's settings go whatever was changed in them, in OptiScaler's NR tab or by hand.
                 target.unlink(missing_ok=True)
                 backup = destination / GAME_BACKUP / name
-                if entry.get("backup") and backup.is_file():
+                if name == XESS_SETTINGS and _wrote_by_setup(backup):
+                    pass   # an earlier setup took NR's own changed settings for the game's
+                elif entry.get("backup") and backup.is_file():
                     os.replace(backup, target)
                     if emit:
                         emit(f"Put back the game's own {name}\n")
@@ -2525,7 +2609,7 @@ def uninstall(profile, emit=None):
             (upscaler[0] / XESS_LOG).unlink(missing_ok=True)
         if opti_plugin and not kept:
             nr_dir = opti_plugin / OPTI_PLUGIN_DIR
-            for leftover in (XESS_LOG, *OPTI_PLUGIN_COPIES):
+            for leftover in (XESS_LOG, XESS_SETTINGS + ".tmp", *OPTI_PLUGIN_COPIES):
                 (nr_dir / leftover).unlink(missing_ok=True)
             try:
                 nr_dir.rmdir()
@@ -2794,6 +2878,11 @@ def install(profile, emit=None):
     allowed, detail = _install_process_guard(profile)
     if not allowed:
         return {"ok": False, "error": detail}
+    # What was changed in the game stays: this writes the file it was changed in anew.
+    profile, edits = _follow_game(profile)
+    if edits and emit:
+        emit(f"Kept as changed in the game's {XESS_SETTINGS}: "
+             + ", ".join(f"{key}={value}" for key, value in sorted(edits.items())) + "\n")
     destination = installed_path(profile)
     stage = backup = None
     committed = False
@@ -2808,8 +2897,13 @@ def install(profile, emit=None):
             shutil.copytree(destination, stage, dirs_exist_ok=True)
         _copy_runtime(profile, stage, destination)
         if profile.api == "d3d12":
-            _write_xess_settings(profile, stage, destination)
+            _write_xess_settings(profile, stage, destination, edits)
         placed = _place_game_files(profile, game_architecture(profile.game_exe), stage)
+        if edits:
+            # The installation's copy holds setup's own words, the window's choices among them, so that
+            # the next update still tells a line the player changed.
+            _write_xess_settings(profile, stage, destination,
+                                 {key: value for key, value in edits.items() if key in CHOICE_KEYS})
         _write_proxy_environment(profile, stage, destination)
         # What the game's process writes into: DXVK's logs, and the proxy's launch record,
         # for which it makes no folder.
@@ -2932,6 +3026,8 @@ def set_pacing(profile):
         return {"ok": False, "error": f"Preset {profile.preset}'s weights are not in this release: "
                 "Install NR with nvngx_dlssnr.dll 310.9.16.0 or later to take them out of it",
                 "presets": _presets_ready(profile)}
+    # DirectX 12's own choices may have moved in the game's file, in OptiScaler's NR tab.
+    profile, edits = _follow_game(profile)
     save_profile(profile)
     folder = installed_path(profile)
     owns, _ = _owned_installation(profile)
@@ -2941,7 +3037,7 @@ def set_pacing(profile):
         try:
             _rewrite_pacing_lines(env_file, layer_environment(profile))
             if profile.api == "d3d12":
-                _rewrite_cache_line(profile)
+                _rewrite_choice_lines(profile, edits)
         except OSError as exc:
             # The profile is already saved, so the window is not lying about what it holds; what
             # failed is telling the game. Say so rather than reporting a success that will not
