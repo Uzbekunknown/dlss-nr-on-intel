@@ -6,11 +6,13 @@ the layer for **64-bit and 32-bit games**, DXVK for DirectX 8–11 games, and **
 Python** in `python\` (CPython 3.14 with `numpy` and `safetensors`), so nothing else
 needs installing.
 
-Windows games use the native 64-bit daemon in `work\nr_daemon.exe` by default.
-Setup still uses the bundled Python. If the executable is missing, games fall back to
-the Python daemon. To select Python for one game, close the game, set
-`NR_DAEMON_NATIVE=0` in its `dlss-nr\nr-env.txt` and start the game again.
-Use `1` to switch back. Installing NR again rewrites this file.
+Windows games use the native 64-bit daemon in `work\nr_daemon.exe` by default; in a
+DirectX 12 game the network runs inside the game instead, unless you choose otherwise
+(**Run NR inside the game**, below). Setup still uses the bundled Python. If the executable
+is missing, games fall back to the Python daemon. To select Python for one game, close the
+game, set `NR_DAEMON_NATIVE=0` in its `dlss-nr\nr-env.txt`, turn **Run NR inside the game** off
+for a DirectX 12 one, and start the game again. Use `1` to switch back. Installing NR again
+rewrites this file.
 
 You need a supported Intel Xe2 GPU, a working Vulkan graphics driver and your own
 compatible `nvngx_dlssnr.dll` (Hogwarts Legacy carries one since its DLSS 5 update, in
@@ -59,15 +61,15 @@ upscaler; below).
 For Vulkan and DirectX 8–11 installation puts a `vulkan-1.dll` beside the game, and for
 DirectX 8–11 DXVK 3.1.1 as well (in `dxvk\`, with its zlib licence), for the game's
 architecture. A game file of the same name is set aside. **Remove NR** deletes the game's
-`dlss-nr` folder and these files and puts the set-aside ones back; a file that changed since,
-for example in a game update, is left as it is and named.
+`dlss-nr` folder and these files, NR's own settings among them, and puts the set-aside ones back;
+a DLL that changed since, for example in a game update, is left as it is and named.
 
 **DirectX 12 works through the game's own XeSS.** Installation puts NR's `libxess.dll` in
 front of the game's, in whichever folder the game keeps it (an Unreal plug-in's too), and
 the game's own stays beside it as `libxess_nr_orig.dll`. In the game, choose **XeSS** as
 the upscaler: NR then runs on XeSS's output, the upscaled scene before the game draws its
 interface, so the interface stays as the game drew it. The first frame through XeSS starts
-NR's daemon, which takes a few seconds to load the network; **Enable NR** and **Disable NR**
+NR, which takes a few seconds to load the network; **Enable NR** and **Disable NR**
 work while the game runs. NR has run in Hogwarts Legacy (XeSS 2.0.2, before and after the game's
 DLSS 5 update): at 1280×720 with network B about 26 frames a second at render scale 0.4 and 21
 at 0.5 on the Arc 140V, by 2026-11-06; with the game's frame generation the screen shows twice
@@ -216,6 +218,32 @@ answered on every frame. In Hogwarts Legacy at 1920×1080, render scale 0.4 and 
 Arc 140V the game went from 16.2 frames a second to 18.8 (2026-11-20). Fine detail may pulse
 faintly. **Smooth in each new answer of the network**, under it, fades each answer in over the
 frames until the next: it pulses less, and costs most of the gain (16.7).
+
+**Async, low latency (DirectX 12)**, off unless chosen, is for DirectX 12 games alone and takes
+effect at once too. The game does not wait for NR on every frame: NR's newest finished answer is
+carried along the game's motion onto the frames until the next one. The game runs faster (one run
+of each in Cyberpunk 2077's benchmark, 1920×1080 on the Arc 140V, 2026-12-30: 49 frames a second
+against 43), and while the camera moves the effect is weaker: over a moving scene of Hogwarts
+Legacy 84 % of it was left, and half on the worst frame. **Async max lag** is how many frames NR
+may fall behind before the game waits for it once: the fewer, the fresher the effect. It does not
+go together with the network on every other frame. With OptiScaler v10's plugin the **NR** tab has
+the same two controls; what you choose there stays through **Update NR**, and setup shows it.
+
+**Run NR inside the game (DirectX 12)**, on unless turned off, keeps the network in the game's own
+process, from the next game start; off, it runs in `work\nr_daemon.exe` beside the game, as in
+0.0.9. The picture is the same to the byte and the speed about the same: three runs of each in
+Cyberpunk 2077's benchmark on the Arc 140V gave 33 and 34 frames a second (2026-12-31). Inside, NR
+starts a little sooner, and its 600–800 MB of memory count as the game's. If the driver resets the
+GPU under NR there, NR goes on through `nr_daemon.exe` a few seconds later.
+
+**If a DirectX 12 game closes or freezes as NR comes on**, turn **Run NR inside the game** the other
+way first. If it still does, open `nr-xess.txt` beside NR's DLL in the game's folder (with
+OptiScaler v10's plugin, in `plugins\dlss-nr\`), change `mode=after` to `mode=before` and start the
+game again: NR then runs on the smaller picture XeSS is about to upscale. That costs less, and
+leaves halos and trails around moving edges, the more the further XeSS upscales. A player's Shadow
+of the Tomb Raider needed it on 0.0.9 (issue #66). A change you make in that file stays through
+**Update NR** and goes with **Remove NR**. Either way, please open an issue with the file **Save
+report** writes.
 
 **Compute backend** chooses what runs the neural network, from the next game start. It is in
 **NR controls** and in the in-game panel:

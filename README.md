@@ -143,7 +143,8 @@ NR runs a large neural network on every frame, on the same GPU as the game.
 - **In a DirectX 12 game**, setup's "Faster, experimental" runs the network on every other frame
   and carries its change along the game's motion onto the frame between: about 16 % more frames
   in Hogwarts Legacy on an Arc 140V. Fine detail may pulse faintly; "Smooth in each new answer"
-  softens that and takes most of the speed-up back.
+  softens that and takes most of the speed-up back. "Async, low latency" does not make the game
+  wait for NR at all: faster still, with a weaker effect while the camera moves.
 - The picture is held steady from frame to frame; a little shimmer can remain where things move.
 
 Every setting, and NR's frame times on each GPU: [docs/SETTINGS.md](docs/SETTINGS.md).
@@ -166,6 +167,7 @@ date; a later release can do better or worse.
 | Hogwarts Legacy through OptiScaler 0.9.4 | Arc 140V | Windows, DirectX 12, OptiScaler's XeSS taking the game's XeSS or its FSR 3, network B | about 28 fps of NR's at 1280x720 and render scale 0.4 | 2026-11-05 |
 | Dead or Alive 6 Last Round | Arc 140V | Windows, DirectX 12, OptiScaler 0.9.4's XeSS taking the game's DLSS, network B, OpenCL `exact` | about 34 fps at 1920x1080 and render scale 0.3, in fights: the menus have no DLSS, so no NR. The change is subtle there; a higher intensity in the panel shows more of it. OptiScaler goes in as `d3d12.dll`: as `dxgi.dll` it made the game close itself | 2026-12-22 |
 | Mortal Kombat Komplete Edition | Arc 140V | Windows, DirectX 9 (32-bit) through DXVK, network A | about 22 fps at 1920x1200 and render scale 0.4 | 2026-12-03 |
+| Shadow of the Tomb Raider | Arc B580, a player's report ([#66](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/66)) | Windows, DirectX 12 through the game's XeSS 1.1, network A | runs at 2560x1440 with XeSS at Performance and `mode=before` in `nr-xess.txt` ([how](docs/RELEASE-QUICKSTART.md)); with the default it closed itself on 0.0.9 | 2026-12-31 |
 | Silent Hill f | Arc B580, a player's report ([#64](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/64)) | Windows, DirectX 12, the game's FSR at Quality, network B | 45-50 fps at 2560x1080 without frame generation; FSR leaves ghosting there, which NR draws on too, and profiles `hogwarts` and `cinematic` looked best | 2026-12-20 |
 | A.I.L.A | Arc B580, a player's report ([#60](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/60)) | Windows, DirectX 12, OptiScaler's XeSS taking the game's FSR, network B | about 40 fps at 2560x1080 and render scale 0.45, and about 110 on screen with XeFG frame generation on top | 2026-12-08 |
 | Tomb Raider (2013) | Arc B580, a player's report ([#49](https://github.com/Uzbekunknown/dlss-nr-on-intel/issues/49)) | Windows, DirectX 11 (32-bit) through DXVK | about 70 fps with network B on 0.0.8, at 1080p Ultra and render scale 0.45, from 52-57 before it; 37-40 with network A in November | 2026-12-05 |
@@ -199,6 +201,8 @@ Tried another game? Tell us how it went, with the file **Save report** writes:
   `.exe` you chose; **Check** names the one that draws with Vulkan (DOOM 2016: `DOOMx64vk.exe`).
 - **It is very slow.** Lower the game's resolution first, then the render scale, and use network B.
 - **It stopped after a game update.** **Remove NR**, then **Install NR** again.
+- **A DirectX 12 game closes or freezes as NR comes on.** Turn **Run NR inside the game** in setup's
+  **NR controls** the other way; [the guide](docs/RELEASE-QUICKSTART.md) has a second thing to try.
 - **The game closes while loading.** The GPU shares the PC's memory: close other programs and
   lower the render scale.
 - **Still stuck?** Press **Save report** in the setup window and attach the file to an
