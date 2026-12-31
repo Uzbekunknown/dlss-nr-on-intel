@@ -603,6 +603,19 @@ static cl_program build_or_load_program(const char *const *srcs, cl_uint nsrcs, 
 	return p;
 }
 
+/* A path timed on Windows alone is on there and waits elsewhere for its variable set to 1, until it
+ * has been timed there too: the same source has come out faster on one system and slower on the other.
+ * Set to 0, it is off anywhere. */
+static int on_where_timed(const char *name)
+{
+	const char *set = getenv(name);
+#ifdef _WIN32
+	return !(set && !strcmp(set, "0"));
+#else
+	return set && !strcmp(set, "1");
+#endif
+}
+
 int nr_cl_init(void)
 {
 	if (cl.initialized) return cl.active ? 1 : 0;
@@ -767,8 +780,7 @@ int nr_cl_init(void)
 		fprintf(stderr, "libxmx: clCreateContext failed (%d); using Vulkan\n", err);
 		return 0;
 	}
-	const char *img_env = getenv("XMX_CL_IMAGE");
-	int want_img = !(img_env && !strcmp(img_env, "0")) && cl.EnqueueMarkerWithWaitList != NULL;
+	int want_img = on_where_timed("XMX_CL_IMAGE") && cl.EnqueueMarkerWithWaitList != NULL;
 	int dev_fp64 = 0;
 	if (want_img) {
 		size_t esz2 = 0;
@@ -854,10 +866,16 @@ int nr_cl_init(void)
 	int hit_256 = 0, hit_auto = 0;
 	const char *const srcs[2] = { NR_OPENCL_XE2_SRC, NR_OPENCL_XE2_FAST_SRC };
 	cl_uint nsrcs = cl.no_e4m3 ? 2u : 1u;
-	cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256_m8, cl.no_e4m3 ? "256fm" : "256m", &hit_256);
+	/* The same kernels with inline vISA in their stores and rounding; the plain ones where the driver
+	 * refuses it. */
+	int visa = on_where_timed("XMX_CL_VISA");
+	if (visa) {
+		cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256_m8, cl.no_e4m3 ? "256fm" : "256m", &hit_256);
+		cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto_m8, cl.no_e4m3 ? "autofm" : "autom", &hit_auto);
+		visa = cl.prog_256 && cl.prog_auto;
+	}
 	if (!cl.prog_256)
 		cl.prog_256 = build_or_load_program(srcs, nsrcs, opts_256, cl.no_e4m3 ? "256f" : "256", &hit_256);
-	cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto_m8, cl.no_e4m3 ? "autofm" : "autom", &hit_auto);
 	if (!cl.prog_auto)
 		cl.prog_auto = build_or_load_program(srcs, nsrcs, opts_auto, cl.no_e4m3 ? "autof" : "auto", &hit_auto);
 	if (!cl.prog_256 || !cl.prog_auto) {
@@ -865,14 +883,8 @@ int nr_cl_init(void)
 		return 0;
 	}
 
-	/* Inline vISA is the driver's to accept: without this program the older fast kernels stay.
-	 * It has been timed on Windows alone, so elsewhere it waits for XMX_CL_FAST_XVE=1. */
-	const char *xve_env = getenv("XMX_CL_FAST_XVE");
-#ifdef _WIN32
-	int want_xve = !(xve_env && !strcmp(xve_env, "0"));
-#else
-	int want_xve = xve_env && !strcmp(xve_env, "1");
-#endif
+	/* Inline vISA is the driver's to accept: without this program the older fast kernels stay. */
+	int want_xve = on_where_timed("XMX_CL_FAST_XVE");
 	int hit_xve = 1;
 	if (cl.no_e4m3 && want_xve) {
 		const char *const xve_src[1] = { NR_OPENCL_XE2_XVE_SRC };
@@ -935,11 +947,11 @@ int nr_cl_init(void)
 #else
 		(cl.ext_mem_mode == 1) ? "dma-buf" : "host-shadow";
 #endif
-	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, interop=%s, cache=%s%s%s)\n",
+	fprintf(stderr, "libxmx: OpenCL Xe2 backend active (%s, %s, interop=%s, cache=%s%s%s%s)\n",
 		cl.dev_name, cl.no_e4m3 ? "fast/no-e4m3" : "exact/e4m3",
 		interop_tag, (hit_256 && hit_auto && hit_xve && hit_img) ? "hit" : "compiled",
 		!cl.no_e4m3 ? "" : (cl.prog_xve ? ", xve=on" : ", xve=off"),
-		cl.img_active ? ", img=on" : "");
+		cl.img_active ? ", img=on" : "", visa ? "" : ", visa=off");
 	return 1;
 }
 
