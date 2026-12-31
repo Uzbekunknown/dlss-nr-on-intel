@@ -663,6 +663,103 @@ static HANDLE daemon_process;    /* the daemon this started, until it is seen to
 static int daemon_starts;
 static ULONGLONG daemon_started;
 
+/* What a daemon starts with: the game's environment without NR's names, the Vulkan layer's or a
+ * Python of its own; then nr-env.txt's, but for the game's side of a Vulkan install; then what a
+ * D3D12 game's daemon needs: its frames on the GPU (protocol 3), and the game's process, which it
+ * ends with. To be freed; NULL when there is no memory for it. */
+static wchar_t *daemon_environment(void)
+{
+	static const wchar_t *const game_side[] = { L"NR_GAME_EXE", L"NR_LAUNCH_STATE", L"NR_REAL_VULKAN",
+		L"NR_GPU_IMAGE", L"NR_GPU_TRANSPORT", L"NR_LAYER_SPAWNED", L"ENABLE_NR_LAYER" };
+	wchar_t added[4][48];
+	int added_count = 3;
+	swprintf(added[0], 48, L"NR_GPU_IMAGE=1");
+	swprintf(added[1], 48, L"NR_GPU_TRANSPORT=1");
+	swprintf(added[2], 48, L"NR_LAYER_SPAWNED=%lu", GetCurrentProcessId());
+	if (config.async_cadence > 0 && !env_value(L"XMX_QUEUE_PRIORITY"))
+		swprintf(added[added_count++], 48, L"XMX_QUEUE_PRIORITY=high");
+	wchar_t *current = GetEnvironmentStringsW();
+	size_t need = 1;
+	for (wchar_t *e = current; e && *e; e += wcslen(e) + 1) need += wcslen(e) + 1;
+	for (int i = 0; i < env_count; i++) need += wcslen(env_lines[i].name) + wcslen(env_lines[i].value) + 2;
+	for (int i = 0; i < added_count; i++) need += wcslen(added[i]) + 1;
+	wchar_t *block = malloc(need * sizeof *block);
+	size_t used = 0;
+	for (wchar_t *e = current; block && e && *e; e += wcslen(e) + 1) {
+		if (!_wcsnicmp(e, L"NR_", 3) || !_wcsnicmp(e, L"VK_", 3) || !_wcsnicmp(e, L"XMX_", 4)
+		    || !_wcsnicmp(e, L"ENABLE_NR_LAYER=", 16)
+		    || !_wcsnicmp(e, L"DISABLE_NR_LAYER=", 17) || !_wcsnicmp(e, L"PYTHONHOME=", 11)
+		    || !_wcsnicmp(e, L"PYTHONPATH=", 11))
+			continue;
+		size_t size = wcslen(e) + 1;
+		memcpy(block + used, e, size * sizeof *block);
+		used += size;
+	}
+	if (current) FreeEnvironmentStringsW(current);
+	if (!block) return NULL;
+	for (int i = 0; i < env_count; i++) {
+		int skip = !_wcsnicmp(env_lines[i].name, L"VK_", 3);
+		for (size_t k = 0; k < sizeof game_side / sizeof *game_side; k++)
+			skip |= !_wcsicmp(env_lines[i].name, game_side[k]);
+		if (!skip)
+			used += (size_t)swprintf(block + used, need - used, L"%ls=%ls", env_lines[i].name,
+						 env_lines[i].value) + 1;
+	}
+	for (int i = 0; i < added_count; i++) used += (size_t)swprintf(block + used, need - used, L"%ls", added[i]) + 1;
+	block[used] = L'\0';
+	return block;
+}
+
+/* `command` with that environment, stdin NUL and its output into the daemon's log, as the layer does:
+ * inheritable, or the child's streams are invalid and its log stays empty. Only these two are
+ * inherited, not whatever else the game holds open that way. The process, or NULL and why in `error`. */
+static HANDLE run_with_log(wchar_t *command, DWORD *process_id, DWORD *error)
+{
+	const wchar_t *log = env_value(L"NR_LAYER_LOG");
+	wchar_t *block = daemon_environment();
+	if (!block) {
+		*error = ERROR_NOT_ENOUGH_MEMORY;
+		return NULL;
+	}
+	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+	HANDLE in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	HANDLE out = log ? CreateFileW(log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+				       OPEN_ALWAYS, 0, NULL) : INVALID_HANDLE_VALUE;
+	if (out == INVALID_HANDLE_VALUE)
+		out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	STARTUPINFOEXW si;
+	memset(&si, 0, sizeof si);
+	si.StartupInfo.cb = sizeof si;
+	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	si.StartupInfo.hStdInput = in;
+	si.StartupInfo.hStdOutput = out;
+	si.StartupInfo.hStdError = out;
+	HANDLE inherited[2] = { in, out };
+	SIZE_T size = 0;
+	InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+	si.lpAttributeList = in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE ? malloc(size) : NULL;
+	int listed = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
+	PROCESS_INFORMATION pi;
+	memset(&pi, 0, sizeof pi);
+	/* A console without a window, as the layer's: a venv's python.exe starts the interpreter as
+	 * its own child, which would otherwise get a visible console over the game. */
+	BOOL ok = listed
+		&& UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+					     sizeof inherited, NULL, NULL)
+		&& CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
+				  | EXTENDED_STARTUPINFO_PRESENT, block, NULL, &si.StartupInfo, &pi);
+	*error = ok ? 0 : GetLastError();
+	if (listed) DeleteProcThreadAttributeList(si.lpAttributeList);
+	free(si.lpAttributeList);
+	free(block);
+	if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+	if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+	if (!ok) return NULL;
+	CloseHandle(pi.hThread);
+	*process_id = pi.dwProcessId;
+	return pi.hProcess;
+}
+
 /* No daemon answered at the pipe: start one with nr-env.txt's environment, when env= names it. Not
  * while one this started is alive, since a daemon listens only once its network is loaded, some
  * seconds on; and three times a game at most, 30 s apart: one that ends at once says why in its
@@ -681,7 +778,6 @@ static void start_daemon(void)
 	if (daemon_starts >= 3 || (daemon_starts && GetTickCount64() - daemon_started < 30000)) return;
 	const wchar_t *python = env_value(L"NR_PYTHON"), *script = env_value(L"NR_DAEMON");
 	const wchar_t *root = env_value(L"NR_ROOT"), *settings = env_value(L"NR_SETTINGS");
-	const wchar_t *log = env_value(L"NR_LAYER_LOG");
 	/* Setup writes NR_DAEMON_NATIVE=1 in nr-env.txt and keeps NR_DAEMON as the Python
 	 * fallback. Take NR_ROOT's work\nr_daemon.exe or an explicit executable. Never one beside
 	 * this DLL: that is the game's folder. */
@@ -722,97 +818,17 @@ static void start_daemon(void)
 		say("the daemon's command line is longer than 4096 characters; none is started\n");
 		return;
 	}
-	/* The game's environment without NR's names, the Vulkan layer's or a Python of its own; then
-	 * nr-env.txt's, but for the game's side of a Vulkan install; then what a D3D12 game's daemon
-	 * needs: its frames on the GPU (protocol 3), and the game's process, which it ends with. */
-	static const wchar_t *const game_side[] = { L"NR_GAME_EXE", L"NR_LAUNCH_STATE", L"NR_REAL_VULKAN",
-		L"NR_GPU_IMAGE", L"NR_GPU_TRANSPORT", L"NR_LAYER_SPAWNED", L"ENABLE_NR_LAYER" };
-	wchar_t added[4][48];
-	int added_count = 3;
-	swprintf(added[0], 48, L"NR_GPU_IMAGE=1");
-	swprintf(added[1], 48, L"NR_GPU_TRANSPORT=1");
-	swprintf(added[2], 48, L"NR_LAYER_SPAWNED=%lu", GetCurrentProcessId());
-	if (config.async_cadence > 0 && !env_value(L"XMX_QUEUE_PRIORITY")) {
-		swprintf(added[added_count++], 48, L"XMX_QUEUE_PRIORITY=high");
+	if (config.async_cadence > 0 && !env_value(L"XMX_QUEUE_PRIORITY"))
 		say("async mode active: starting daemon with XMX_QUEUE_PRIORITY=high\n");
-	}
-	wchar_t *current = GetEnvironmentStringsW();
-	size_t need = 1;
-	for (wchar_t *e = current; e && *e; e += wcslen(e) + 1) need += wcslen(e) + 1;
-	for (int i = 0; i < env_count; i++) need += wcslen(env_lines[i].name) + wcslen(env_lines[i].value) + 2;
-	for (int i = 0; i < added_count; i++) need += wcslen(added[i]) + 1;
-	wchar_t *block = malloc(need * sizeof *block);
-	if (!block) {
-		if (current) FreeEnvironmentStringsW(current);
-		say("out of memory for the daemon's environment; none is started\n");
-		return;
-	}
-	size_t used = 0;
-	for (wchar_t *e = current; e && *e; e += wcslen(e) + 1) {
-		if (!_wcsnicmp(e, L"NR_", 3) || !_wcsnicmp(e, L"VK_", 3) || !_wcsnicmp(e, L"XMX_", 4)
-		    || !_wcsnicmp(e, L"ENABLE_NR_LAYER=", 16)
-		    || !_wcsnicmp(e, L"DISABLE_NR_LAYER=", 17) || !_wcsnicmp(e, L"PYTHONHOME=", 11)
-		    || !_wcsnicmp(e, L"PYTHONPATH=", 11))
-			continue;
-		size_t size = wcslen(e) + 1;
-		memcpy(block + used, e, size * sizeof *block);
-		used += size;
-	}
-	if (current) FreeEnvironmentStringsW(current);
-	for (int i = 0; i < env_count; i++) {
-		int skip = !_wcsnicmp(env_lines[i].name, L"VK_", 3);
-		for (size_t k = 0; k < sizeof game_side / sizeof *game_side; k++)
-			skip |= !_wcsicmp(env_lines[i].name, game_side[k]);
-		if (!skip)
-			used += (size_t)swprintf(block + used, need - used, L"%ls=%ls", env_lines[i].name,
-						 env_lines[i].value) + 1;
-	}
-	for (int i = 0; i < added_count; i++) used += (size_t)swprintf(block + used, need - used, L"%ls", added[i]) + 1;
-	block[used] = L'\0';
-	/* stdin NUL and the output into the daemon's log, as the layer does: inheritable, or the
-	 * child's streams are invalid and its log stays empty. Only these two are inherited, not
-	 * whatever else the game holds open that way. */
-	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-	HANDLE in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-	HANDLE out = log ? CreateFileW(log, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-				       OPEN_ALWAYS, 0, NULL) : INVALID_HANDLE_VALUE;
-	if (out == INVALID_HANDLE_VALUE)
-		out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-	STARTUPINFOEXW si;
-	memset(&si, 0, sizeof si);
-	si.StartupInfo.cb = sizeof si;
-	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-	si.StartupInfo.hStdInput = in;
-	si.StartupInfo.hStdOutput = out;
-	si.StartupInfo.hStdError = out;
-	HANDLE inherited[2] = { in, out };
-	SIZE_T size = 0;
-	InitializeProcThreadAttributeList(NULL, 1, 0, &size);
-	si.lpAttributeList = in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE ? malloc(size) : NULL;
-	int listed = si.lpAttributeList && InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size);
-	PROCESS_INFORMATION pi;
-	memset(&pi, 0, sizeof pi);
-	/* A console without a window, as the layer's: a venv's python.exe starts the interpreter as
-	 * its own child, which would otherwise get a visible console over the game. */
-	BOOL ok = listed
-		&& UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
-					     sizeof inherited, NULL, NULL)
-		&& CreateProcessW(NULL, command, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT
-				  | EXTENDED_STARTUPINFO_PRESENT, block, NULL, &si.StartupInfo, &pi);
-	DWORD error = ok ? 0 : GetLastError();
-	if (listed) DeleteProcThreadAttributeList(si.lpAttributeList);
-	free(si.lpAttributeList);
-	free(block);
-	if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
-	if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
-	if (!ok) {
+	DWORD id = 0, error = 0;
+	HANDLE process = run_with_log(command, &id, &error);
+	if (!process) {
 		say("could not start the daemon (error %lu): %ls\n", error, command);
 		return;
 	}
-	CloseHandle(pi.hThread);
-	daemon_process = pi.hProcess;
+	daemon_process = process;
 	say("no daemon answered at %s, so this started one (process %lu); it answers once its network "
-	    "is loaded\n", config.pipe, pi.dwProcessId);
+	    "is loaded\n", config.pipe, id);
 }
 
 /* The panel's frame counter (nr_xess_panel.h): the frames the daemon answered, on the GPU through
@@ -2723,6 +2739,7 @@ static struct {
 	nr_inproc_device_fn device;
 	int tried;
 	int failed;
+	uint64_t session;            /* the last session it was asked to take */
 	char device_name[256];
 } inproc;
 
@@ -2732,18 +2749,22 @@ static void inproc_log_cb(const char *line, void *user)
 	if (line && line[0]) say("inproc: %s\n", line);
 }
 
+/* nr-env.txt's lines the engine reads itself: every XMX_ and NR_ name, as the daemon's environment
+ * has them, but those that say where things are (its config does) or are the daemon's own, the
+ * layer's or the launcher's, which have no place in the game's environment. Listed the other way, the
+ * engine's names left out went unheard: Setup's "Measure how much NR changes each frame", and the
+ * NR_WIDE_E4M3 a B580's owner was told to add (#62). */
 static int inproc_env_allowed(const wchar_t *name)
 {
-	if (!_wcsnicmp(name, L"XMX_", 4)) return 1;
-	if (!_wcsnicmp(name, L"NR_FUSE_", 8)) return 1;
-	if (!_wcsnicmp(name, L"NR_SKIP_", 8)) return 1;
-	static const wchar_t *const allowed[] = {
-		L"NR_FRAME_MODE", L"NR_INPUT_FP16", L"NR_COMPACT_HEAD",
-		L"NR_SCRATCH_ARENA", L"NR_DX12_CUT_TEST", L"NR_PRESET",
+	static const wchar_t *const others[] = {   /* by how they begin */
+		L"NR_ROOT", L"NR_SETTINGS", L"NR_PYTHON", L"NR_DAEMON", L"NR_INPROC", L"NR_KEEP_BLOCKS",
+		L"NR_LAYER_", L"NR_GPU_", L"NR_GAME_EXE", L"NR_LAUNCH_STATE", L"NR_REAL_VULKAN",
 	};
-	for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++)
-		if (!_wcsicmp(name, allowed[i])) return 1;
-	return 0;
+	if (!_wcsnicmp(name, L"XMX_", 4)) return 1;
+	if (_wcsnicmp(name, L"NR_", 3)) return 0;
+	for (size_t i = 0; i < sizeof others / sizeof others[0]; i++)
+		if (!_wcsnicmp(name, others[i], wcslen(others[i]))) return 0;
+	return 1;
 }
 
 /* Applied BEFORE LoadLibraryExW(nr_inproc.dll) so nr_inproc.dll and libxmx.dll capture
@@ -2765,6 +2786,36 @@ static int file_exists_w(const wchar_t *path)
 {
 	DWORD a = GetFileAttributesW(path);
 	return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* The check of the GPU a daemon makes before it loads the network (nr_check_device): the half
+ * rounding and the matrix shape, which a driver may get wrong, and the network then draws a wrong
+ * picture (#48). The daemon's executable makes it for the engine too, in a process of its own, 0.1 s;
+ * its lines go to the daemon's log. 0 where the GPU does not pass. */
+static int inproc_gpu_passes(const wchar_t *work_dir)
+{
+	const wchar_t *half = env_value(L"NR_SKIP_HALF_CHECK"), *shape = env_value(L"NR_SKIP_SHAPE_CHECK");
+	if (half && !wcscmp(half, L"1") && shape && !wcscmp(shape, L"1")) return 1;
+	wchar_t exe[1100], command[2400];
+	_snwprintf_s(exe, 1100, _TRUNCATE, L"%ls\\nr_daemon.exe", work_dir);
+	if (!file_exists_w(exe)) {
+		say("there is no nr_daemon.exe beside nr_inproc.dll to check the GPU with; it goes unchecked\n");
+		return 1;
+	}
+	_snwprintf_s(command, 2400, _TRUNCATE, L"\"%ls\" --device-probe \"%ls\"", exe, work_dir);
+	DWORD id = 0, error = 0, code = 1;
+	HANDLE process = run_with_log(command, &id, &error);
+	if (!process) {
+		say("the check of the GPU could not be started (error %lu); it goes unchecked\n", error);
+		return 1;
+	}
+	int ended = WaitForSingleObject(process, 30000) == WAIT_OBJECT_0;
+	if (!ended) TerminateProcess(process, 1);
+	else GetExitCodeProcess(process, &code);
+	CloseHandle(process);
+	if (code)
+		say("the GPU did not pass NR's check (%s)\n", ended ? "the daemon's log says which part" : "no end in 30 s");
+	return code == 0;
 }
 
 static int inproc_ensure(void)
@@ -2804,6 +2855,11 @@ static int inproc_ensure(void)
 		}
 	}
 
+	if (!inproc_gpu_passes(work_dir)) {
+		say("no in-process engine on this GPU; falling back to nr_daemon, which makes the check too\n");
+		inproc.failed = 1;
+		return 0;
+	}
 	inproc_apply_env();
 	/* Prevent an active Vulkan layer from wrapping libxmx's own Vulkan instance. */
 	wchar_t prev_disable[64] = L"";
@@ -2897,6 +2953,18 @@ static void inproc_shutdown(void)
 	inproc.device = NULL;
 }
 
+/* The engine's GPU context is gone, by a hang or a driver's reset, and every frame it is given would
+ * fail until the game is closed: its library makes no second one in a process. A daemon that loses
+ * the GPU ends, and the next one starts afresh, so from here on NR goes through a daemon. The dead
+ * engine stays as it is: letting it go would call into a driver that has just lost its device, in the
+ * game's own process. */
+static void inproc_lost(void)
+{
+	say("the in-process engine lost the GPU; NR goes on through nr_daemon\n");
+	inproc.engine = NULL;
+	inproc.failed = 1;
+}
+
 /* The daemon's side of a control exchange (nr_gpu_rpc.h); test_nr_xess puts its own in. */
 static int exchange_rpc(const struct nr_gpu_packet *packet, struct nr_gpu_reply *reply)
 {
@@ -2905,8 +2973,16 @@ static int exchange_rpc(const struct nr_gpu_packet *packet, struct nr_gpu_reply 
 			memset(reply, 0, sizeof *reply);
 			return 0;
 		}
-		if (inproc_ensure())
-			return inproc.exchange(inproc.engine, packet, reply);
+		if (inproc_ensure()) {
+			if (packet->action == NR_GPU_HELLO) inproc.session = packet->session;
+			if (inproc.exchange(inproc.engine, packet, reply)) return 1;
+			inproc_lost();
+			return 0;
+		}
+	}
+	if (packet->action == NR_GPU_RELEASE && packet->session == inproc.session) {
+		memset(reply, 0, sizeof *reply);   /* the lost engine's: no daemon knows of it */
+		return 0;
 	}
 	/* With a local launcher we may be the only process that can create the pipe.
 	 * Don't spend the RPC's entire 10 s deadline waiting for ourselves. A busy
@@ -3007,9 +3083,13 @@ static void say_hello(void)
 	cut.retry = now_tick + (warming ? 500 : 5000);
 	InterlockedExchange(&cut.hello, 0);
 	char why[sizeof cut.said];
-	snprintf(why, sizeof why, "no daemon at %s took a D3D12 session (%s); asked again every %s",
-		 config.pipe, ok ? "it declined, and its log says why" : "no answer",
-		 warming ? "0.5 s while starting" : "5 s");
+	if (inproc.engine)
+		snprintf(why, sizeof why, "the in-process engine took no D3D12 session, and its log says why; "
+			 "asked again every 5 s");
+	else
+		snprintf(why, sizeof why, "no daemon at %s took a D3D12 session (%s); asked again every %s",
+			 config.pipe, ok ? "it declined, and its log says why" : "no answer",
+			 warming ? "0.5 s while starting" : "5 s");
 	cut_said(why);
 }
 

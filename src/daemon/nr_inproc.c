@@ -1,6 +1,7 @@
 /* nr_inproc.c — in-process D3D12 protocol-3 inference engine (work\nr_inproc.dll).
- * Mirrors src/daemon/nr_daemon.c's D3D12 GPU transport path without named-pipe IPC,
- * without spawning a --device-probe subprocess, and without writing to stdout/stderr. */
+ * Mirrors src/daemon/nr_daemon.c's D3D12 GPU transport path without named-pipe IPC and
+ * without writing to stdout/stderr. The GPU is checked before this is loaded, by
+ * nr_daemon.exe --device-probe (nr_xess.c, inproc_gpu_passes). */
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -622,6 +623,7 @@ NR_INPROC_API nr_inproc_engine *nr_inproc_create(const struct nr_inproc_config *
 		wchar_t wlog[1024];
 		if (MultiByteToWideChar(CP_UTF8, 0, cfg->log_path, -1, wlog, 1024))
 			eng->log_fp = _wfopen(wlog, L"ab");
+		(void)xmx_log_to(cfg->log_path);   /* libxmx's own lines, as a daemon's stderr has them */
 	}
 
 	double load_started = now_seconds();

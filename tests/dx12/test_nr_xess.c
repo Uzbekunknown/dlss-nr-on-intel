@@ -3899,6 +3899,79 @@ static int test_missing_pipe(void)
 	return failed;
 }
 
+/* nr-env.txt's lines that reach the engine inside the game's process: all of its own flags, and none
+ * that say where things are or are another's. Setup's "Measure how much NR changes each frame" was
+ * among those it did not hear. */
+static int run_inproc_env(void)
+{
+	static const wchar_t *const heard[] = {
+		L"NR_CHANGE_METRIC", L"NR_WIDE_E4M3", L"NR_C32_BY_COLUMN", L"NR_BATCH_FFN", L"NR_QKV_EPILOGUE",
+		L"NR_WINDOW_MERGED", L"NR_RAW_PREVIOUS", L"NR_HISTORY_SWAP", L"NR_FOLLOW_IN_COMPOSE", L"NR_ONE_SUBMIT",
+		L"NR_FRAME_C", L"NR_FUSE_FFN", L"NR_FRAME_MODE", L"NR_SKIP_SHAPE_CHECK", L"NR_DX12_CUT_TEST",
+		L"NR_PRESET", L"NR_SCRATCH_ARENA", L"XMX_OPENCL", L"XMX_PREFER_TILED", L"XMX_CL_IMAGE",
+	};
+	static const wchar_t *const kept_out[] = {
+		L"NR_ROOT", L"NR_SETTINGS", L"NR_PYTHON", L"NR_DAEMON", L"NR_DAEMON_NATIVE", L"NR_LAYER_LOG",
+		L"NR_LAYER_SPAWN", L"NR_GPU_IMAGE", L"NR_GAME_EXE", L"NR_REAL_VULKAN", L"VK_LAYER_PATH", L"PATH",
+	};
+	int failures = 0;
+	for (size_t i = 0; i < sizeof heard / sizeof *heard; i++)
+		if (!inproc_env_allowed(heard[i]) && ++failures) printf("FAIL in-process: %ls does not reach the engine\n", heard[i]);
+	for (size_t i = 0; i < sizeof kept_out / sizeof *kept_out; i++)
+		if (inproc_env_allowed(kept_out[i]) && ++failures) printf("FAIL in-process: %ls is put into the game's environment\n", kept_out[i]);
+	printf("%s in-process: the engine's own lines of nr-env.txt reach it, and no others\n", failures ? "FAIL" : "ok  ");
+	return failures != 0;
+}
+
+/* An in-process engine that answers so many requests and then has no GPU any more. */
+static int engine_left;
+
+static int engine_until_lost(nr_inproc_engine *engine, const struct nr_gpu_packet *packet, struct nr_gpu_reply *reply)
+{
+	(void)engine;
+	memset(reply, 0, sizeof *reply);
+	reply->session_low = (uint32_t)packet->session;
+	reply->status = engine_left > 0 ? NR_GPU_SUCCESS : NR_GPU_FAILURE;
+	return engine_left-- > 0;
+}
+
+/* The engine loses the GPU: it is asked nothing more, its session's RELEASE is no daemon's business,
+ * and the next HELLO goes to the daemon's pipe, where the proxy starts one. Kept, it took a session
+ * every 5 s and failed its first frame, until the game was closed. */
+static int run_inproc_lost(void)
+{
+	char pipe[sizeof config.pipe];
+	int lines = env_count;
+	memcpy(pipe, config.pipe, sizeof pipe);
+	snprintf(config.pipe, sizeof config.pipe, "\\\\.\\pipe\\nr-test-lost-%lu", GetCurrentProcessId());
+	env_count = 1;          /* a launcher's: a HELLO at a pipe nobody has is answered at once */
+	config.inproc = 1;
+	inproc.engine = (nr_inproc_engine *)&engine_left;
+	inproc.exchange = engine_until_lost;
+	engine_left = 2;
+	struct nr_gpu_packet packet = { .action = NR_GPU_HELLO, .session = 77 };
+	struct nr_gpu_reply reply;
+	int hello = exchange_rpc(&packet, &reply) && reply.status == NR_GPU_SUCCESS;
+	packet.action = NR_GPU_FRAME;
+	int frame = exchange_rpc(&packet, &reply) && reply.status == NR_GPU_SUCCESS;
+	int lost = !exchange_rpc(&packet, &reply), dropped = !inproc.engine && inproc.failed;
+	ULONGLONG started = GetTickCount64();
+	packet.action = NR_GPU_RELEASE;
+	int release = !exchange_rpc(&packet, &reply);
+	packet.action = NR_GPU_HELLO;
+	packet.session = 78;
+	int next = !exchange_rpc(&packet, &reply) && engine_left == -1;
+	ULONGLONG took = GetTickCount64() - started;
+	memset(&inproc, 0, sizeof inproc);
+	config.inproc = 0;
+	env_count = lines;
+	memcpy(config.pipe, pipe, sizeof pipe);
+	int failed = !hello || !frame || !lost || !dropped || !release || !next || took > 1000;
+	printf("%s in-process: after the GPU is lost the engine is asked nothing more, and a daemon is (%d%d%d%d%d%d, %llu ms)\n",
+	       failed ? "FAIL" : "ok  ", hello, frame, lost, dropped, release, next, took);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	config.prime = 0;   /* every case but run_prime's waits for its first frame, as each case expects */
@@ -3938,6 +4011,15 @@ int main(int argc, char **argv)
 	if (argc >= 3 && !strcmp(argv[1], "--inproc")) {
 		config.inproc = 1;
 		snprintf(config.inproc_root, sizeof config.inproc_root, "%s", argv[2]);
+		/* as nr-env.txt has them: a flag of the engine's own, and its log */
+		wchar_t engine_log[MAX_PATH];
+		GetFullPathNameW(L"test_nr_xess_inproc.log", MAX_PATH, engine_log, NULL);
+		DeleteFileW(engine_log);
+		wcscpy(env_lines[0].name, L"NR_CHANGE_METRIC");
+		wcscpy(env_lines[0].value, L"1");
+		wcscpy(env_lines[1].name, L"NR_LAYER_LOG");
+		wcscpy(env_lines[1].value, engine_log);
+		env_count = 2;
 		nr.device = gpu.device;
 		struct nr_gpu_d3d12 s;
 		HRESULT hr = nr_gpu_d3d12_open(&s, gpu.device, 384, 256, 37, new_session(), 1);
@@ -3990,6 +4072,20 @@ int main(int argc, char **argv)
 			printf("FAIL inproc: stamped=%d rel_ok=%d\n", stamped, rel_ok);
 			return 1;
 		}
+		static char text[65536];
+		FILE *file = _wfopen(engine_log, L"rb");
+		size_t length = file ? fread(text, 1, sizeof text - 1, file) : 0;
+		if (file) fclose(file);
+		text[length] = '\0';
+		int measured = strstr(text, "change ") && !strstr(text, "change off"), checked = strstr(text, "matrix shape: ") != NULL;
+		const char *backend = getenv("XMX_OPENCL");
+		int told = !backend || !strcmp(backend, "0") || strstr(text, "libxmx: ");
+		if (!measured || !checked || !told) {
+			printf("FAIL inproc: %s%s%s\n", measured ? "" : "NR_CHANGE_METRIC did not reach the engine; ",
+			       checked ? "" : "the GPU was not checked before the engine was made; ",
+			       told ? "" : "libxmx's own lines are not in the log");
+			return 1;
+		}
 		printf("ok   in-process D3D12 HELLO/FRAME/RELEASE round-trip (%s)\n", inproc.device_name);
 		printf("all passed\n");
 		return 0;
@@ -4003,6 +4099,8 @@ int main(int argc, char **argv)
 	printf("%s the edit cache before the cut has made its marker: an interval of %u\n",
 	       first_interval == 2 ? "ok  " : "FAIL", first_interval);
 	int failed = first_interval != 2;
+	failed += run_inproc_env();
+	failed += run_inproc_lost();
 	failed += run(DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT", 1, 0, 0, NULL, NULL,
 		      NULL, NULL, NULL, NULL, NULL);
 	failed += run(DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10_FLOAT", 1, 0, 0, NULL, NULL, NULL, NULL, NULL,

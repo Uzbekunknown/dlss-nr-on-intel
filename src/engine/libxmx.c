@@ -1016,6 +1016,23 @@ int xmx_prefer_tiled(void) { return g.prefer_tiled; }
 int xmx_opencl_mode(void) { return g.cl_active ? (nr_cl_fast() ? 2 : 1) : 0; }
 int xmx_opencl_image(void) { return (g.cl_active && nr_cl_img_active()) ? 1 : 0; }
 
+/* This library's own messages, its stderr, appended to a file: in a game's process nobody reads them,
+ * and why OpenCL gave way to Vulkan is said there alone. Windows only, where the DLL has a C runtime
+ * and so a stderr of its own; elsewhere it would be the whole process's. */
+int xmx_log_to(const char *path)
+{
+#ifdef _WIN32
+	wchar_t wide[1024];
+	if (!path || !MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 1024)) FAIL("log path", 0);
+	if (!_wfreopen(wide, L"ab", stderr)) FAIL("log file", 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+	return 0;
+#else
+	(void)path;
+	FAIL("the library shares its process's stderr here", 0);
+#endif
+}
+
 /* Whether the device runs the network's float16 8x16x16 without offering it: every Arc A-series
  * card (Xe-HPG), which offers 8x8x16 only (xmx_init). */
 int xmx_shape_unoffered(void) { return g.shape_unoffered; }
