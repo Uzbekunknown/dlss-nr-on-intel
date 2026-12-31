@@ -1665,8 +1665,8 @@ function Select-Dx12Mode([string]$Which) {
 # ---- a pacing field the user did NOT touch takes the file's value ----
 #
 # `Profile-FromWindow` reads this window's controls, and those hold the values the profile had
-# when the window started: `Apply-Profile` runs after discover/dependencies/install and never on
-# the `status` poll. The in-game panel writes both `nr-env.txt` and `windows-profile.json` while
+# when they were filled: `Apply-Profile` runs after discover, dependencies, install and a saved
+# pacing, and never on the `status` poll. The in-game panel writes both `nr-env.txt` and `windows-profile.json` while
 # the window sits open. So sending every control's current value would write a stale pacing over
 # the panel's - the exact regression that made this file stop writing `nr-env.txt` in the first
 # place.
@@ -1888,6 +1888,11 @@ function Finish-Bridge($Job,[bool]$Quiet) {
                 if($notes.Count) { $script:Ui.Progress.Text=$script:Ui.Progress.Text+' '+($notes -join ' ') }
             }
             if($value.profile -and $Job.Action -in @('discover','dependencies','install')) { Apply-Profile $value.profile }
+            # What was saved is what the next change is measured against, and what the controls show:
+            # against the profile the window opened with, a control moved back (OpenCL, then Vulkan
+            # again) looked untouched and took the file's value, and the change back was lost. A
+            # change made while this one was saved is newer, and goes out next.
+            if($value.profile -and $Job.Action -in @('pacing','preset') -and -not $script:PacingDue) { Apply-Profile $value.profile }
             if($Job.Action -eq 'discover' -and -not $value.profile -and $value.candidates.Count) { $script:Ui.PythonPath.Text=[string]$value.candidates[0] }
             if($Job.Action -eq 'discover' -and $script:GameMode -eq 'library' -and -not $script:GameResult) { Start-Games $false }
             if($Job.Action -eq 'install') { $script:Installed=$true }
@@ -2576,6 +2581,29 @@ if($SelfTest) {
         $noPreset=[ordered]@{nr_async=$false; nr_every=1; gpu_image_path=$false}
         $merged=Merge-PacingFromProfile $noPreset $last $fresh
         if($merged.preset -ne 'B') { throw 'A key the window does not carry was not taken from the file' }
+        # A control moved and moved back in one sitting: both are changes. The save between them is
+        # finished here as the timer finishes one, by `Finish-Bridge`.
+        $start=[pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_async=$false;nr_every=1;gpu_image_path=$true;compute_backend='vulkan';nr_dx12_async=$false;nr_dx12_async_lag=2;nr_dx12_inproc=$true}
+        Apply-Profile $start
+        $script:ApplyingProfile=$true
+        $script:Ui.BackendChoice.SelectedItem=$script:Ui.BackendOpencl; $script:Ui.Dx12Inproc.IsChecked=$false
+        $script:ApplyingProfile=$false
+        $sent=Merge-PacingFromProfile (Profile-FromWindow) $script:LastProfile $start
+        if($sent.compute_backend -ne 'opencl' -or $sent.nr_dx12_inproc) { throw 'A moved control did not go out' }
+        $sent.nr_dx12_async=$true   # and meanwhile OptiScaler's NR tab turned async mode on
+        $output=Join-Path ([IO.Path]::GetTempPath()) ('nr-selftest-'+[Guid]::NewGuid().ToString('N')+'.json')
+        try {
+            Write-Json $output ([ordered]@{ok=$true;applied=$true;profile=$sent})
+            $process=[pscustomobject]@{ExitCode=0}; $process | Add-Member ScriptMethod WaitForExit { }
+            Finish-Bridge ([pscustomobject]@{Process=$process;Action='pacing';Output=$output;Request='';Stdout='';Stderr=''}) $false
+        } finally { Remove-Item -LiteralPath $output,($output+'.exit.txt') -ErrorAction SilentlyContinue }
+        if(-not $script:Ui.Dx12Async.IsChecked) { throw 'The window did not take over what the save brought back' }
+        $script:ApplyingProfile=$true
+        $script:Ui.BackendChoice.SelectedItem=$script:Ui.BackendVulkan; $script:Ui.Dx12Inproc.IsChecked=$true
+        $script:ApplyingProfile=$false
+        $back=Merge-PacingFromProfile (Profile-FromWindow) $script:LastProfile ([pscustomobject]$sent)
+        if($back.compute_backend -ne 'vulkan' -or -not $back.nr_dx12_inproc) { throw 'A control moved back in the same sitting was taken for untouched' }
+        if(-not $back.nr_dx12_async) { throw 'A choice made in the game was sent back as it was before' }
     }
     # A registered Python's key: ExecutablePath first, else the folder's python.exe, a folder on a
     # drive that is gone included; with neither, or an empty folder, none, and nothing thrown (#55).
