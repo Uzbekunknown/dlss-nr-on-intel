@@ -320,24 +320,42 @@ template <class F> F fwd_fn(void* self, unsigned slot) {
 }
 
 // ---- the state a list has been given since its last Reset ---------------------------------------
+// The descriptor heaps bound to a list, by type. D3D12 has a SetDescriptorHeaps that names one heap
+// unbind the other type's, and has tables set under other heaps set again; drivers do neither, and
+// games go by what works: an engine may set its tables once a list, and after an upscaler, which binds
+// a heap of its own, bind only its resource heap again. So a heap stays here until another of its type
+// takes its place, and a table keeps the heaps it was set under.
+struct Heaps {
+    ID3D12DescriptorHeap* of[2]{};   // CBV_SRV_UAV, SAMPLER
+    bool operator==(const Heaps& o) const { return of[0] == o.of[0] && of[1] == o.of[1]; }
+    void bind(UINT n, ID3D12DescriptorHeap* const* heaps) {
+        for (UINT i = 0; heaps && i < n; ++i)
+            if (heaps[i] && heaps[i] != of[0] && heaps[i] != of[1])
+                of[heaps[i]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = heaps[i];
+    }
+};
 struct RootArgs {
     ID3D12RootSignature* rs{};
     bool rs_set{};
+    Heaps rs_heaps;       // bound when it was set: one that indexes the heaps directly takes them from there
     uint64_t mask{};
     uint8_t kind[64]{};   // 1 table, 2 CBV, 3 SRV, 4 UAV
     uint64_t value[64]{};
+    Heaps table_heaps[64];   // a table's: bound when it was set
     std::vector<std::pair<uint32_t, uint32_t>> constants;   // (parameter << 16 | offset, value)
-    void set_rs(ID3D12RootSignature* r) {
+    void set_rs(ID3D12RootSignature* r, const Heaps& heaps) {
         // A different root signature invalidates every argument; the same one keeps them.
         if (!rs_set || r != rs) { mask = 0; constants.clear(); }
         rs = r;
         rs_set = true;
+        rs_heaps = heaps;
     }
-    void set(UINT index, uint8_t k, uint64_t v) {
+    void set(UINT index, uint8_t k, uint64_t v, const Heaps& heaps) {
         if (index >= 64) return;
         mask |= 1ull << index;
         kind[index] = k;
         value[index] = v;
+        if (k == 1) table_heaps[index] = heaps;
     }
     void constant(UINT index, UINT offset, uint32_t v) {
         const uint32_t key = (index << 16) | (offset & 0xFFFF);
@@ -348,8 +366,7 @@ struct RootArgs {
 
 struct ListState {
     bool valid{};
-    UINT heap_count{};
-    ID3D12DescriptorHeap* heaps[2]{};
+    Heaps heaps;
     RootArgs root[2];   // 0 compute, 1 graphics
     ID3D12PipelineState* pso{};
     bool pso_set{};
@@ -751,32 +768,22 @@ void STDMETHODCALLTYPE hk_SetPipelineState(List* self, ID3D12PipelineState* pso)
 }
 
 void STDMETHODCALLTYPE hk_SetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorHeap* const* heaps) {
-    ListState* s = state_of(self);
-    const UINT count = n > 2 ? 2 : n;
-    bool same = count == s->heap_count;
-    for (UINT i = 0; same && i < count; ++i) same = s->heaps[i] == (heaps ? heaps[i] : nullptr);
-    if (!same) {
-        // Other heaps: descriptor tables set against the old ones are no longer valid and are not replayed
-        // (the game sets the ones it uses again). Root views and constants are not tied to a heap.
-        for (auto& r : s->root)
-            for (UINT i = 0; i < 64; ++i)
-                if ((r.mask & (1ull << i)) && r.kind[i] == 1) r.mask &= ~(1ull << i);
-    }
-    s->heap_count = count;
-    for (UINT i = 0; i < s->heap_count; ++i) s->heaps[i] = heaps ? heaps[i] : nullptr;
+    state_of(self)->heaps.bind(n, heaps);
     fwd_fn<void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*)>(self, kSetDescriptorHeaps)(
         NR_TARGET(self), n, heaps);
 }
 
 template <unsigned kSlot, int kBind>
 void STDMETHODCALLTYPE hk_SetRootSignature(List* self, ID3D12RootSignature* rs) {
-    state_of(self)->root[kBind].set_rs(rs);
+    ListState* s = state_of(self);
+    s->root[kBind].set_rs(rs, s->heaps);
     fwd_fn<void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*)>(self, kSlot)(NR_TARGET(self), rs);
 }
 
 template <unsigned kSlot, int kBind>
 void STDMETHODCALLTYPE hk_SetRootDescriptorTable(List* self, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE h) {
-    state_of(self)->root[kBind].set(index, 1, h.ptr);
+    ListState* s = state_of(self);
+    s->root[kBind].set(index, 1, h.ptr, s->heaps);
     fwd_fn<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE)>(self, kSlot)(NR_TARGET(self), index, h);
 }
 
@@ -797,7 +804,8 @@ void STDMETHODCALLTYPE hk_SetRoot32BitConstants(List* self, UINT index, UINT cou
 
 template <unsigned kSlot, int kBind, uint8_t kKind>
 void STDMETHODCALLTYPE hk_SetRootView(List* self, UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
-    state_of(self)->root[kBind].set(index, kKind, va);
+    ListState* s = state_of(self);
+    s->root[kBind].set(index, kKind, va, s->heaps);
     fwd_fn<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(self, kSlot)(NR_TARGET(self), index, va);
 }
 
@@ -921,9 +929,9 @@ void STDMETHODCALLTYPE hk_ExecuteBundle(List* self, ID3D12GraphicsCommandList* b
     } else {
         for (int k = 0; k < 2; ++k) {
             const RootArgs& r = b.root[k];
-            if (r.rs_set) s->root[k].set_rs(r.rs);
+            if (r.rs_set) s->root[k].set_rs(r.rs, s->heaps);
             for (UINT i = 0; i < 64; ++i)
-                if (r.mask & (1ull << i)) s->root[k].set(i, r.kind[i], r.value[i]);
+                if (r.mask & (1ull << i)) s->root[k].set(i, r.kind[i], r.value[i], s->heaps);
             for (const auto& c : r.constants) s->root[k].constant(c.first >> 16, c.first & 0xFFFF, c.second);
         }
         if (b.pso_set) { s->pso = b.pso; s->pso_set = true; s->so_last = false; }
@@ -1003,28 +1011,57 @@ void STDMETHODCALLTYPE hk_IASetIndexBufferStripCutValue(List* self, StripCut v) 
 void apply(const ListState& s, List* c) {
     auto fn = [c](unsigned slot) { return own_fn(c, slot); };
     const unsigned slots = cont_slots(c);
-    if (s.heap_count)
-        reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*)>(fn(kSetDescriptorHeaps))(
-            c, s.heap_count, s.heaps);
-    for (int b = 0; b < 2; ++b) {
-        const RootArgs& r = s.root[b];
-        if (!r.rs_set) continue;
+    Heaps bound;
+    auto bind = [&](const Heaps& h) {
+        if (h == bound) return;
+        ID3D12DescriptorHeap* named[2];
+        UINT n = 0;
+        for (ID3D12DescriptorHeap* heap : h.of) if (heap) named[n++] = heap;
+        if (n)
+            reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*)>(
+                fn(kSetDescriptorHeaps))(c, n, named);
+        bound = h;
+    };
+    bool rs_given[2] = {};
+    auto give_rs = [&](int b) {
         const unsigned set_rs = b ? kSetGraphicsRootSignature : kSetComputeRootSignature;
-        reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*)>(fn(set_rs))(c, r.rs);
-        if (!r.rs) continue;
-        for (UINT i = 0; i < 64; ++i) {
-            if (!(r.mask & (1ull << i))) continue;
-            if (r.kind[i] == 1) {
+        reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*)>(fn(set_rs))(c, s.root[b].rs);
+        rs_given[b] = true;
+    };
+    // Root signatures and tables, each with the heaps bound that it was set under: first those of heaps
+    // bound earlier, then those of the heaps bound last, which stay.
+    unsigned earlier = 0;
+    for (const bool last : {false, true}) {
+        if (last) bind(s.heaps);
+        for (int b = 0; b < 2; ++b) {
+            const RootArgs& r = s.root[b];
+            if (!r.rs_set) continue;
+            if ((r.rs_heaps == s.heaps) == last) { bind(r.rs_heaps); give_rs(b); }
+            if (!r.rs) continue;
+            for (UINT i = 0; i < 64; ++i) {
+                if (!(r.mask & (1ull << i)) || r.kind[i] != 1 || (r.table_heaps[i] == s.heaps) != last) continue;
+                if (!rs_given[b]) give_rs(b);   // set again under the heaps bound last: that keeps the tables
+                bind(r.table_heaps[i]);
                 const unsigned slot = b ? kSetGraphicsRootDescriptorTable : kSetComputeRootDescriptorTable;
                 reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE)>(fn(slot))(
                     c, i, D3D12_GPU_DESCRIPTOR_HANDLE{r.value[i]});
-            } else {
-                const unsigned base = r.kind[i] == 2 ? kSetComputeRootConstantBufferView
-                                    : r.kind[i] == 3 ? kSetComputeRootShaderResourceView
-                                                     : kSetComputeRootUnorderedAccessView;
-                reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(fn(base + b))(
-                    c, i, r.value[i]);
+                earlier += !last;
             }
+        }
+    }
+    static std::atomic<bool> said_earlier{false};
+    if (earlier && !said_earlier.exchange(true))
+        note("the list has %u descriptor tables set before the heaps it has now: the continuation gets them too", earlier);
+    for (int b = 0; b < 2; ++b) {
+        const RootArgs& r = s.root[b];
+        if (!r.rs_set || !r.rs) continue;
+        for (UINT i = 0; i < 64; ++i) {
+            if (!(r.mask & (1ull << i)) || r.kind[i] == 1) continue;
+            const unsigned base = r.kind[i] == 2 ? kSetComputeRootConstantBufferView
+                                : r.kind[i] == 3 ? kSetComputeRootShaderResourceView
+                                                 : kSetComputeRootUnorderedAccessView;
+            reinterpret_cast<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(fn(base + b))(
+                c, i, r.value[i]);
         }
         const unsigned set_const = b ? kSetGraphicsRoot32BitConstant : kSetComputeRoot32BitConstant;
         for (const auto& k : r.constants)

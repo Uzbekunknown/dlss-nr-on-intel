@@ -1186,6 +1186,109 @@ static int run_split(void)
 	return failures != 0;
 }
 
+static void nothing_between(void *user, ID3D12CommandQueue *queue)
+{
+	(void)queue;
+	++*(int *)user;
+}
+
+/* An upscaler binds a descriptor heap of its own, and after it a game may bind its heap again and
+ * nothing else, its tables taken to be where it set them, as drivers leave them. A list cut after the
+ * upscaler has to keep them too: left out, the game drew with no tables, black here and a crash in
+ * Shadow of the Tomb Raider (#66). The same dispatch three times: its table set last; set before
+ * another heap was bound for a while; and that again with the list cut under the other heap. */
+static int run_split_heaps(void)
+{
+	enum { SIDE = 16, BYTES = SIDE * SIDE * 4, SLOTS = 8, SLOT = 5 };
+	UINT texel;
+	int kind = kind_of(DXGI_FORMAT_R16G16B16A16_FLOAT, &texel), ran = 0;
+	struct colour_how how = { kind, 0, 0 };
+	if (!texture_pipelines()) {
+		printf("skip cut under another heap: no typed UAV loads here\n");
+		return 0;
+	}
+	ID3D12Resource *tex = texture_as(DXGI_FORMAT_R16G16B16A16_FLOAT, W, H, texel, fill_colour, &how,
+					 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+					 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	ID3D12Resource *out = make_buffer(D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+					  D3D12_RESOURCE_STATE_COMMON);
+	ID3D12Resource *readback = make_buffer(D3D12_HEAP_TYPE_READBACK, 3 * BYTES, D3D12_RESOURCE_FLAG_NONE,
+					       D3D12_RESOURCE_STATE_COPY_DEST);
+	/* the game's heap and the upscaler's; every slot but the game's view is a view of nothing */
+	ID3D12DescriptorHeap *heap[2] = { NULL, NULL };
+	D3D12_DESCRIPTOR_HEAP_DESC hd = { .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, .NumDescriptors = SLOTS,
+		.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE };
+	UINT step = ID3D12Device_GetDescriptorHandleIncrementSize(gpu.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	D3D12_UNORDERED_ACCESS_VIEW_DESC uav = { .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+		.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D };
+	for (int h = 0; h < 2; h++) {
+		if (FAILED(ID3D12Device_CreateDescriptorHeap(gpu.device, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap[h]))) break;
+		for (UINT i = 0; i < SLOTS; i++) {
+			D3D12_CPU_DESCRIPTOR_HANDLE at;
+			ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap[h], &at);
+			at.ptr += (SIZE_T)i * step;
+			ID3D12Device_CreateUnorderedAccessView(gpu.device, h == 0 && i == SLOT ? tex : NULL, NULL, &uav, at);
+		}
+	}
+	if (!tex || !out || !readback || !heap[1]) {
+		printf("FAIL cut under another heap: no texture, buffers or heaps\n");
+		return 1;
+	}
+	D3D12_GPU_DESCRIPTOR_HANDLE table;
+	ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap[0], &table);
+	table.ptr += (UINT64)SLOT * step;
+	struct cut_constants k = { .width = SIDE, .height = SIDE, .kind = KIND_RGBA16F, .white = 1,
+		.other_size = { IN_W, IN_H }, .other_scale = { (float)IN_W / SIDE, (float)IN_H / SIDE },
+		.output_base = { BASE_X, BASE_Y } };
+	for (int way = 0; way < 3; way++) {
+		ID3D12GraphicsCommandList *l = gpu.list;
+		ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &heap[0]);
+		ID3D12GraphicsCommandList_SetComputeRootSignature(l, texture_pair.root[0]);
+		ID3D12GraphicsCommandList_SetPipelineState(l, texture_pair.pipeline[0]);
+		ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(l, 0, sizeof k / 4, &k, 0);
+		ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(l, 1, table);
+		ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(l, 2, ID3D12Resource_GetGPUVirtualAddress(out));
+		if (way) ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &heap[1]);
+		if (way == 2) {
+			char why[160] = "no snapshot";
+			nr_split_snapshot *state = nr_split_prepare(l, why, sizeof why) ? nr_split_snapshot_take(l) : NULL;
+			if (!state || !nr_split_cut(l, nothing_between, NULL, &ran, state, why, sizeof why)) {
+				printf("FAIL cut under another heap: %s\n", why);
+				return 1;
+			}
+			nr_split_snapshot_free(state);
+		}
+		if (way) ID3D12GraphicsCommandList_SetDescriptorHeaps(l, 1, &heap[0]);
+		D3D12_RESOURCE_BARRIER b = transition(out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &b);
+		ID3D12GraphicsCommandList_Dispatch(l, SIDE / 8, SIDE / 8, 1);
+		b = transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &b);
+		ID3D12GraphicsCommandList_CopyBufferRegion(l, readback, (UINT64)way * BYTES, out, 0, BYTES);
+		b = transition(out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+		ID3D12GraphicsCommandList_ResourceBarrier(l, 1, &b);
+		if (submit()) return 1;
+	}
+	const uint8_t *got;
+	ID3D12Resource_Map(readback, 0, NULL, (void **)&got);
+	int lit = 0, kept = memcmp(got, got + BYTES, BYTES) == 0, carried = memcmp(got, got + 2 * BYTES, BYTES) == 0;
+	for (int i = 0; i < BYTES; i++) lit += i % 4 != 3 && got[i] != 0;
+	ID3D12Resource_Unmap(readback, 0, NULL);
+	int failed = lit < BYTES / 2 || ran != 1 || (kept && !carried);
+	if (!failed && !kept)
+		printf("skip cut under another heap: this driver drops the tables of a heap no longer bound\n");
+	else
+		printf("%s cut under another heap: a table set before it is there when the game's heap is back%s\n",
+		       failed ? "FAIL" : "ok  ", ran != 1 ? " (the list was not cut)" : lit < BYTES / 2 ? " (no picture)"
+		       : !carried ? " (it is not)" : "");
+	ID3D12DescriptorHeap_Release(heap[0]);
+	ID3D12DescriptorHeap_Release(heap[1]);
+	ID3D12Resource_Release(readback);
+	ID3D12Resource_Release(out);
+	ID3D12Resource_Release(tex);
+	return failed;
+}
+
 /* A stand-in for the daemon's protocol 3, on its own queue: it waits there for a frame's V,
  * puts `answer` and the stamp naming V into the shared output â€” nothing when declining â€” and
  * signals V + 1. A frame of a session it has not taken fails, as the daemon's does, with the
@@ -3964,6 +4067,7 @@ int main(int argc, char **argv)
 	stand.upload = make_buffer(D3D12_HEAP_TYPE_UPLOAD, sizeof stand.answer + 16, D3D12_RESOURCE_FLAG_NONE,
 				   D3D12_RESOURCE_STATE_GENERIC_READ);
 	failed += run_split();
+	failed += run_split_heaps();
 	failed += run_cut(DXGI_FORMAT_R16G16B16A16_FLOAT, "cut, R16G16B16A16_FLOAT", 1, 0);
 	failed += run_cut(DXGI_FORMAT_R11G11B10_FLOAT, "cut, R11G11B10_FLOAT", 1, 0);
 	failed += run_cut(DXGI_FORMAT_R16G16B16A16_FLOAT, "cut, strength 0", 0, 0);
