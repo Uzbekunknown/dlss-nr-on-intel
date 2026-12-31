@@ -238,6 +238,10 @@ def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unuse
         offsets = np.zeros((96, 160, 2), np.float32)
         offsets[..., 0] = -2.0
         offsets[:, :2] = np.nan
+        # A scene change as some games' vectors tell it: every pixel's surface was off the screen.
+        # The motion is then known nowhere, which only the reduction at the active extent decides,
+        # and the history goes; the frame is answered all the same (#66).
+        nowhere = np.full((96, 160, 2), np.nan, np.float32)
 
         for mode_name, extra_env in (
             ("default_seq", {}),
@@ -276,18 +280,22 @@ def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unuse
                         spec_lines.append("RESET")
                         pipe_py.reset_history()
 
-                    mf = t / "mot.bin"
-                    offsets.tofile(mf)
-                    mot_b = backend.runtime.buffer(offsets.size, np.float32, kind=xmxres.DEVICE).upload(offsets)
+                    motions = {}
+                    for name, field in (("mot", offsets), ("nowhere", nowhere)):
+                        field.tofile(t / f"{name}.bin")
+                        motions[name] = (t / f"{name}.bin", backend.runtime.buffer(
+                            field.size, np.float32, kind=xmxres.DEVICE).upload(field))
                     try:
                         live_m = settings(render_scale=0.5)
                         schedule = (
-                            (True, False),
-                            (True, False),
-                            (True, mode_name != "change_on"),
-                            (False, False),
-                            (False, mode_name != "change_on"),
-                            (True, False),
+                            ("mot", False),
+                            ("mot", False),
+                            ("mot", mode_name != "change_on"),
+                            (None, False),
+                            (None, mode_name != "change_on"),
+                            ("mot", False),
+                            ("nowhere", False),
+                            ("mot", False),
                         )
                         kept = backend.runtime.buffer(96 * 160 * 4, np.uint8, kind=xmxres.DEVICE)
                         try:
@@ -297,7 +305,7 @@ def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unuse
                                 kept.upload(raw)
                                 ans = pipe_py.process_device(
                                     kept, 160, 96, 44, live_m,
-                                    motion=mot_b.address if moving else None,
+                                    motion=motions[moving][1].address if moving else None,
                                     motion_session=True, own=G.LocalSubmits(),
                                 )
                                 exp_b = ans.download(np.uint8).tobytes()
@@ -310,13 +318,15 @@ def _run_pipeline_parity(exe: pathlib.Path, st_path: pathlib.Path, G, _cpu_unuse
                                     f"{prefix}160 96 44 {live_m.profile} {live_m.intensity} {live_m.temporal} "
                                     f"{live_m.hold} {live_m.release} {live_m.render_scale} {live_m.min_extent} "
                                     f"{live_m.detail_strength} {live_m.colour_strength} {live_m.cut_limit} "
-                                    f"-1 1 {1 if moving else 0} 1 1 {rf} {mf if moving else '-'}"
+                                    f"-1 1 {1 if moving else 0} 1 1 {rf} {motions[moving][0] if moving else '-'}"
                                 )
+                                assert moving != "nowhere" or not exp_meta["history"]
                                 expected_list.append((exp_b, exp_n, exp_meta))
                         finally:
                             kept.free()
                     finally:
-                        mot_b.free()
+                        for _, field_b in motions.values():
+                            field_b.free()
 
                     spec_p = t / "spec.txt"
                     spec_p.write_text("\n".join(spec_lines) + "\n", encoding="utf-8")

@@ -1748,7 +1748,8 @@ int nr_img_follow_init(struct nr_img_follow *fl, const struct nr_rt *rt,
 	fl->inner_buf = xmx_buf_create_kind(inner3, XMX_BUF_DEVICE);
 	fl->moved_buf = xmx_buf_create_kind(inner3, XMX_BUF_DEVICE);
 	fl->known_inner_buf = xmx_buf_create_kind(inner1, XMX_BUF_DEVICE);
-	fl->zeros_buf = xmx_buf_create_kind(inner1, XMX_BUF_DEVICE);
+	/* What `known` is held against too, at the active extent (nr_img_follow_eval_cut). */
+	fl->zeros_buf = xmx_buf_create_kind(active1 > inner1 ? active1 : inner1, XMX_BUF_DEVICE);
 	if (fl->full_buf < 0 || fl->pixels_buf < 0 || fl->known_buf < 0 ||
 	    fl->resampled_buf < 0 || fl->inner_buf < 0 || fl->moved_buf < 0 ||
 	    fl->known_inner_buf < 0 || fl->zeros_buf < 0) {
