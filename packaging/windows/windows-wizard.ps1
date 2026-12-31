@@ -465,6 +465,7 @@ $script:SettingsStateKey = 'SettingsLoading'
          <ComboBox x:Name="Dx12AsyncLag" Grid.Column="1" Margin="8,0,0,0" SelectedIndex="1" ToolTip=""><ComboBoxItem x:Name="Dx12AsyncLag1" Tag="1" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag2" Tag="2" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag3" Tag="3" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag4" Tag="4" Content=""/><ComboBoxItem x:Name="Dx12AsyncLag0" Tag="0" Content=""/></ComboBox>
         </Grid>
         <TextBlock x:Name="Dx12AsyncNote" Style="{StaticResource Note}" Margin="0,4,0,0"/>
+        <CheckBox x:Name="Dx12Inproc" Content="" ToolTip="" Margin="0,8,0,0" IsChecked="True"/>
         <TextBlock x:Name="PacingNote" Style="{StaticResource Note}" Margin="0,8,0,0"/>
         <Grid Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
          <TextBlock x:Name="CounterLabel" VerticalAlignment="Center" ToolTip=""/>
@@ -534,7 +535,7 @@ foreach($name in @('DllPath','GamePath','PythonPath','BrowseDll','BrowseGame','B
 # knob, which names the model file directly and hot-swaps). A second chooser here
 # answered the same question with a second value and the two disagreed; NR_PRESET
 # stays what the profile says (A) and the saved settings decide the rest.
-foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','BackendLabel','BackendChoice','BackendVulkan','BackendOpencl','BackendOpenclFast','EditCache','EditCacheFade','EditCacheNote','Dx12Async','Dx12AsyncLagLabel','Dx12AsyncLag','Dx12AsyncLag1','Dx12AsyncLag2','Dx12AsyncLag3','Dx12AsyncLag4','Dx12AsyncLag0','Dx12AsyncNote','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
+foreach($name in @('Pages','SetupTab','ControlsTab','ControlsHeading','ControlsToggle','ControlsLaunch','ResetSettings','ControlsEffectState','ControlsRuntimeState','FrameReadout','SettingsState','KnobRows','MoreSettings','MoreKnobRows','PacingHeading','AsyncMode','GpuImagePath','GpuImageNote','EveryLabel','EveryFrame','Every1','Every2','Every3','Every4','ChangeMetric','BackendLabel','BackendChoice','BackendVulkan','BackendOpencl','BackendOpenclFast','EditCache','EditCacheFade','EditCacheNote','Dx12Async','Dx12AsyncLagLabel','Dx12AsyncLag','Dx12AsyncLag1','Dx12AsyncLag2','Dx12AsyncLag3','Dx12AsyncLag4','Dx12AsyncLag0','Dx12AsyncNote','Dx12Inproc','PacingNote','GraphsLabel','GraphsCheck','CounterLabel','CounterCheck','CounterCorner','CounterTL','CounterTR','CounterBL','CounterBR','CounterNote','GraphsNote','PresetHeading','PresetChoice','PresetA','PresetB','PresetNote','AboutTab','AboutVersion','AboutText','OpenRepository','OpenReleases','OpenIssues','UpdatesHeading','UpdateState','CheckUpdates','OpenUpdate','UpdateAtStart','UpdateNote','CreditsHeading','CreditsText','UpdateBanner','GameHeading','LibraryMode','ManualMode','LibraryPanel','RefreshGames','GameSource','GameSearch','SearchHint','GameList','OnlyNr','LibraryNote','ApiNote')) {
     $script:Ui[$name]=$script:Window.FindName($name)
     if($null -eq $script:Ui[$name]) { throw "Missing control $name" }
 }
@@ -733,6 +734,8 @@ $script:Strings=@{
   Dx12AsyncLagTip='Maximum frames in flight before waiting once for the daemon reply. Lower values keep NR fresher; Unbounded may starve NR on a busy GPU.'
   Dx12AsyncLag1='1 frame (freshest)'; Dx12AsyncLag2='2 frames (balanced)'; Dx12AsyncLag3='3 frames (faster)'; Dx12AsyncLag4='4 frames'; Dx12AsyncLag0='Unbounded (0)'
   Dx12AsyncNote='For DirectX 12 games only. Automatically raises daemon queue priority while active.'
+  Dx12Inproc='Run NR inside the game (DirectX 12)'
+  Dx12InprocTip='The network runs in the game''s own process; with this off, in nr_daemon.exe beside it. The picture is the same and the speed about the same. Inside, NR starts a little sooner, and its 600-800 MB of memory count as the game''s. If a game crashes or loses NR, try it the other way.'
   EveryLabel='Network on'; EveryTip='The frames between repeat the last result: the game runs faster, and the picture changes only on the network''s frames.'
   Every1='every frame'; Every2='every 2nd frame'; Every3='every 3rd frame'; Every4='every 4th frame'
   'Loading.pacing'='Saving frame pacing…'; 'Done.pacing'='Frame pacing saved; it takes effect when the game starts next.'
@@ -901,11 +904,13 @@ $script:Strings=@{
   EditCacheFade='Плавно вводить каждый новый ответ сети (плавнее, но медленнее)'
   EditCacheFadeTip='Когда сеть работает через кадр, каждый её новый ответ вводится плавно за кадры до следующего, а не сменяет прежний сразу. Мелкие детали пульсируют меньше, но большая часть ускорения теряется.'
   Dx12Async='Асинхронный режим, низкая задержка (DirectX 12)'
-  Dx12AsyncTip='Запускает NR без блокировки очереди GPU игры на каждом кадре, перенося последний готовый ответ по векторам движения с учётом разокклюзии. Выше FPS и ниже задержка; взаимоисключает режим «сеть через кадр».'
-  Dx12AsyncLagLabel='Макс. лаг async'
-  Dx12AsyncLagTip='Максимум кадров в полёте до одного ожидания ответа демона. Меньше — свежее NR; «Без ограничения» может приводить к голоданию NR при полной загрузке GPU.'
+  Dx12AsyncTip='Игра не ждёт ответа NR на каждом кадре: последний готовый ответ переносится на новые кадры по движению в игре. FPS выше, задержка ниже, но при движении камеры эффект слабее. Вместе с режимом «сеть через кадр» не работает.'
+  Dx12AsyncLagLabel='Отставание NR, макс.'
+  Dx12AsyncLagTip='На сколько кадров NR может отстать, прежде чем игра один раз его подождёт. Чем меньше, тем свежее эффект. Без ограничения ответы NR при полной загрузке GPU могут приходить очень редко.'
   Dx12AsyncLag1='1 кадр (макс. свежесть)'; Dx12AsyncLag2='2 кадра (баланс)'; Dx12AsyncLag3='3 кадра (быстрее)'; Dx12AsyncLag4='4 кадра'; Dx12AsyncLag0='Без ограничения (0)'
-  Dx12AsyncNote='Только для игр на DirectX 12. Автоматически повышает приоритет очереди демона.'
+  Dx12AsyncNote='Только для игр на DirectX 12. Пока режим включён, приоритет NR на GPU повышен.'
+  Dx12Inproc='NR внутри игры (DirectX 12)'
+  Dx12InprocTip='Сеть работает в процессе самой игры, а если выключить — в отдельном nr_daemon.exe рядом. Картинка одинаковая, скорость почти одинаковая. Внутри игры NR запускается чуть быстрее, а его 600–800 МБ памяти числятся за игрой. Если игра вылетает или NR пропадает, попробуйте другой вариант.'
   EveryLabel='Сеть на'; EveryTip='Кадры между ними повторяют последний результат: игра идёт быстрее, а картинка меняется только на кадрах сети.'
   Every1='каждом кадре'; Every2='каждом 2-м кадре'; Every3='каждом 3-м кадре'; Every4='каждом 4-м кадре'
   'Loading.pacing'='Сохраняем подачу кадров…'; 'Done.pacing'='Подача кадров сохранена и применится при следующем запуске игры.'
@@ -1079,6 +1084,8 @@ $script:Strings=@{
   Dx12AsyncLagTip='Máximo de fotogramas en vuelo antes de esperar una vez la respuesta del demonio. Valores bajos mantienen NR más reciente; Sin límite puede dejar sin turnos a NR en GPU saturadas.'
   Dx12AsyncLag1='1 fotograma (más fresco)'; Dx12AsyncLag2='2 fotogramas (equilibrado)'; Dx12AsyncLag3='3 fotogramas (más rápido)'; Dx12AsyncLag4='4 fotogramas'; Dx12AsyncLag0='Sin límite (0)'
   Dx12AsyncNote='Solo para juegos DirectX 12. Eleva automáticamente la prioridad de cola del demonio.'
+  Dx12Inproc='Ejecutar NR dentro del juego (DirectX 12)'
+  Dx12InprocTip='La red se ejecuta en el propio proceso del juego; si se desactiva, en nr_daemon.exe junto a él. La imagen es la misma y la velocidad, casi igual. Dentro del juego, NR arranca un poco antes, y sus 600-800 MB de memoria cuentan como del juego. Si un juego se cierra solo o pierde NR, prueba la otra opción.'
   EveryLabel='Red en'; EveryTip='Los fotogramas intermedios repiten el último resultado: el juego va más rápido, y la imagen cambia solo en los fotogramas de la red.'
   Every1='cada fotograma'; Every2='uno de cada 2 fotogramas'; Every3='uno de cada 3 fotogramas'; Every4='uno de cada 4 fotogramas'
   'Loading.pacing'='Guardando el ritmo de fotogramas…'; 'Done.pacing'='Ritmo de fotogramas guardado; se aplica la próxima vez que se inicie el juego.'
@@ -1252,6 +1259,8 @@ $script:Strings=@{
    Dx12AsyncLagTip='等待一次守护进程响应前的最大在途帧数。值越小结果越新；“不限制”在 GPU 满载时可能导致 NR 饥饿。'
    Dx12AsyncLag1='1 帧（最新）'; Dx12AsyncLag2='2 帧（均衡）'; Dx12AsyncLag3='3 帧（更快）'; Dx12AsyncLag4='4 帧'; Dx12AsyncLag0='不限制（0）'
    Dx12AsyncNote='仅适用于 DirectX 12 游戏。启用时会自动提高守护进程队列优先级。'
+   Dx12Inproc='在游戏进程内运行 NR（DirectX 12）'
+   Dx12InprocTip='网络在游戏自身的进程中运行；关闭后，则在旁边的 nr_daemon.exe 中运行。画面相同，速度也基本相同。在游戏进程内，NR 启动稍快，其 600–800 MB 内存计入游戏。如果游戏崩溃或 NR 失效，请换另一种方式试试。'
    PresetHeading='网络'; PresetA='A：NR 一直运行的模型'; PresetB='B：nvngx_dlssnr.dll 310.9.16 中的更快模型'
    PresetTip='nvngx_dlssnr.dll 310.9.16 携带两个网络：A，NR 一直运行的模型；B，NVIDIA 后来加入的更小网络，在这块 GPU 上耗时约为 A 的一半。「安装 NR」会把 B 从该 DLL 中提取出来，与 A 并存。'
    PresetNote='B 需要 310.9.16 或更新版的 nvngx_dlssnr.dll，在「安装」页选择，按「安装 NR」时生效。在游戏下次启动时生效；正在运行的 DirectX 12 游戏会立即生效。'
@@ -1305,7 +1314,7 @@ $script:ContentBindings=@{
  AsyncMode='AsyncMode'; GpuImagePath='GpuImagePath'; ChangeMetric='ChangeMetric'; BackendVulkan='BackendVulkan'; BackendOpencl='BackendOpencl'; BackendOpenclFast='BackendOpenclFast'; Every1='Every1'; Every2='Every2'; Every3='Every3'; Every4='Every4'
  CounterCheck='CounterCheck'; GraphsCheck='GraphsCheck'; CounterTL='CounterTL'; CounterTR='CounterTR'; CounterBL='CounterBL'; CounterBR='CounterBR'
  EditCache='EditCache'; EditCacheFade='EditCacheFade'
- Dx12Async='Dx12Async'; Dx12AsyncLag1='Dx12AsyncLag1'; Dx12AsyncLag2='Dx12AsyncLag2'; Dx12AsyncLag3='Dx12AsyncLag3'; Dx12AsyncLag4='Dx12AsyncLag4'; Dx12AsyncLag0='Dx12AsyncLag0'
+ Dx12Inproc='Dx12Inproc'; Dx12Async='Dx12Async'; Dx12AsyncLag1='Dx12AsyncLag1'; Dx12AsyncLag2='Dx12AsyncLag2'; Dx12AsyncLag3='Dx12AsyncLag3'; Dx12AsyncLag4='Dx12AsyncLag4'; Dx12AsyncLag0='Dx12AsyncLag0'
  PresetA='PresetA'; PresetB='PresetB'
  OpenRepository='OpenRepository'; OpenReleases='OpenReleases'; OpenIssues='OpenIssues'; CheckUpdates='CheckUpdates'
  OpenUpdate='OpenUpdate'; UpdateAtStart='UpdateAtStart'
@@ -1315,7 +1324,7 @@ $script:TipBindings=@{RefreshGames='RefreshGamesTip'; OnlyNr='OnlyNrTip'; DllPat
  PythonLabel='PythonHint'; ControlsHeading='ControlsHint'; Theme='ThemeTip'; SpeedTest='SpeedTestTip'
  AsyncMode='AsyncModeTip'; GpuImagePath='GpuImagePathTip'; ChangeMetric='ChangeMetricTip'; BackendLabel='BackendTip'; BackendChoice='BackendTip'; EveryLabel='EveryTip'; EveryFrame='EveryTip'
  EditCache='EditCacheTip'; EditCacheFade='EditCacheFadeTip'
- Dx12Async='Dx12AsyncTip'; Dx12AsyncLagLabel='Dx12AsyncLagTip'; Dx12AsyncLag='Dx12AsyncLagTip'
+ Dx12Inproc='Dx12InprocTip'; Dx12Async='Dx12AsyncTip'; Dx12AsyncLagLabel='Dx12AsyncLagTip'; Dx12AsyncLag='Dx12AsyncLagTip'
  PresetChoice='PresetTip'}
 function T([string]$Key) {
     if(-not $script:Strings[$script:Language].ContainsKey($Key)) { throw "Missing translation: $Key" }
@@ -1569,7 +1578,8 @@ function Profile-FromWindow {
         change_metric=[bool]$script:Ui.ChangeMetric.IsChecked; compute_backend=[string]$script:Ui.BackendChoice.SelectedItem.Tag;
         menu_graphs=$(if($script:Ui.GraphsCheck.IsChecked){1}else{0}); menu_counter=$(if($script:Ui.CounterCheck.IsChecked){[int]$script:Ui.CounterCorner.SelectedItem.Tag}else{0}); nr_cache=[bool]$script:Ui.EditCache.IsChecked;
         nr_cache_fade=[bool]$script:Ui.EditCacheFade.IsChecked;
-        nr_dx12_async=[bool]$script:Ui.Dx12Async.IsChecked; nr_dx12_async_lag=[int]$script:Ui.Dx12AsyncLag.SelectedItem.Tag}
+        nr_dx12_async=[bool]$script:Ui.Dx12Async.IsChecked; nr_dx12_async_lag=[int]$script:Ui.Dx12AsyncLag.SelectedItem.Tag;
+        nr_dx12_inproc=[bool]$script:Ui.Dx12Inproc.IsChecked}
 }
 function Apply-Profile($Profile) {
     if($null -eq $Profile) { return }
@@ -1604,6 +1614,8 @@ function Apply-Profile($Profile) {
         $script:Ui.Dx12Async.IsChecked=[bool]$Profile.nr_dx12_async
         $lag=$(if($Profile.PSObject.Properties.Name -contains 'nr_dx12_async_lag' -and $null -ne $Profile.nr_dx12_async_lag){[int]$Profile.nr_dx12_async_lag}else{2})
         $script:Ui.Dx12AsyncLag.SelectedItem=$(switch($lag){ 1 {$script:Ui.Dx12AsyncLag1} 3 {$script:Ui.Dx12AsyncLag3} 4 {$script:Ui.Dx12AsyncLag4} 0 {$script:Ui.Dx12AsyncLag0} default {$script:Ui.Dx12AsyncLag2} })
+        # One from before the choice runs NR inside the game, as Install NR did then.
+        $script:Ui.Dx12Inproc.IsChecked=$(if($Profile.PSObject.Properties.Name -contains 'nr_dx12_inproc'){[bool]$Profile.nr_dx12_inproc}else{$true})
         $every=[int]$Profile.nr_every
         $script:Ui.EveryFrame.SelectedIndex=$(if($every -ge 1 -and $every -le $script:Ui.EveryFrame.Items.Count){$every-1}else{0})
         # A profile from before the presets ran A, the only network there was.
@@ -1631,6 +1643,7 @@ function Update-PacingState([bool]$Busy=[bool]$script:Busy) {
     # Its fade (`cache_fade=`) is a choice of its own, and one only with the speed-up on.
     $script:Ui.EditCacheFade.IsEnabled=[bool]$script:Ui.EditCache.IsEnabled -and [bool]$script:Ui.EditCache.IsChecked
     $script:Ui.Dx12Async.IsEnabled=-not $Busy -and $script:Ui.Api.SelectedIndex -eq 2
+    $script:Ui.Dx12Inproc.IsEnabled=-not $Busy -and $script:Ui.Api.SelectedIndex -eq 2
     $lagOn=[bool]$script:Ui.Dx12Async.IsEnabled -and [bool]$script:Ui.Dx12Async.IsChecked
     $script:Ui.Dx12AsyncLagLabel.IsEnabled=$lagOn
     $script:Ui.Dx12AsyncLag.IsEnabled=$lagOn
@@ -1674,7 +1687,7 @@ function Select-Dx12Mode([string]$Which) {
 function Merge-PacingFromProfile($RequestValues, $LastProfile, $Fresh) {
     if(-not $Fresh) { return $RequestValues }
     # The upscaler NR stands in front of in a DirectX 12 game has no control here either.
-    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','compute_backend','menu_graphs','menu_counter','nr_cache','nr_cache_fade','nr_dx12_async','nr_dx12_async_lag')) {
+    foreach($key in @('nr_async','nr_every','gpu_image_path','preset','upscaler','change_metric','compute_backend','menu_graphs','menu_counter','nr_cache','nr_cache_fade','nr_dx12_async','nr_dx12_async_lag','nr_dx12_inproc')) {
         if(-not ($Fresh.PSObject.Properties.Name -contains $key)) { continue }
         $was=$null
         if($LastProfile -and ($LastProfile.PSObject.Properties.Name -contains $key)) {
@@ -2488,6 +2501,14 @@ if($SelfTest) {
         if($script:Ui.Dx12Async.IsEnabled -or $script:Ui.Dx12AsyncLag.IsEnabled) { throw 'A Vulkan game was offered DX12 async' }
         if(-not $script:Ui.Dx12Async.Content -or -not $script:Ui.Dx12AsyncNote.Text -or -not $script:Ui.Dx12AsyncLagLabel.Text) { throw 'Untranslated DX12 async' }
         foreach($item in $script:Ui.Dx12AsyncLag.Items) { if(-not $item.Content) { throw 'Untranslated DX12 async lag choice' } }
+        # Where the network runs: inside the game for a profile that does not say, and a DirectX 12 choice.
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true})
+        if(-not (Profile-FromWindow).nr_dx12_inproc -or -not $script:Ui.Dx12Inproc.IsEnabled) { throw 'An older DX12 profile did not run NR inside the game, or the choice was not offered' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_dx12_inproc=$false})
+        if((Profile-FromWindow).nr_dx12_inproc -or $script:PacingDue) { throw 'NR in a process of its own did not reach the profile' }
+        if(-not $script:Ui.Dx12Inproc.Content -or -not $script:Ui.Dx12Inproc.ToolTip) { throw 'Untranslated in-process choice' }
+        Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='vulkan';disable_fossilize=$true})
+        if($script:Ui.Dx12Inproc.IsEnabled) { throw 'A Vulkan game was offered the in-process choice' }
         # Mutual exclusion: checking DX12 async clears EditCache and vice versa.
         Apply-Profile ([pscustomobject]@{python='fixture';game_exe='fixture.exe';api='d3d12';disable_fossilize=$true;nr_cache=$true;nr_dx12_async=$false})
         $script:Ui.Dx12Async.IsChecked=$true
@@ -2740,6 +2761,8 @@ $script:Ui.EditCacheFade.Add_Checked({ Request-Pacing })
 $script:Ui.EditCacheFade.Add_Unchecked({ Request-Pacing })
 $script:Ui.Dx12Async.Add_Checked({ Select-Dx12Mode 'async' })
 $script:Ui.Dx12Async.Add_Unchecked({ Update-PacingState; Request-Pacing })
+$script:Ui.Dx12Inproc.Add_Checked({ Request-Pacing })
+$script:Ui.Dx12Inproc.Add_Unchecked({ Request-Pacing })
 $script:Ui.Dx12AsyncLag.Add_SelectionChanged({ if(-not $script:ApplyingProfile) { Request-Pacing } })
 $script:Ui.Api.Add_SelectionChanged({ Update-PacingState; if(-not $script:FillingGame) { Follow-ApiChoice } })
 $script:Ui.PresetChoice.Add_SelectionChanged({ Request-Pacing 'preset' })
