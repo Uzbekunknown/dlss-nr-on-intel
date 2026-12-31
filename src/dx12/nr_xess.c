@@ -6115,14 +6115,19 @@ static void after_upscale(ID3D12GraphicsCommandList *list, const xess_d3d12_exec
 	record_cut(list, p, 1, frame_at, vectors_at, NULL, config.shrink ? CUT_SHRINK : CUT_PLAIN);
 }
 
-/* The setup window's Enable NR, looked at once a second: a file's attributes, on the calling thread */
+#include "nr_xess_watch.h"
+
+/* The setup window's Enable NR, looked at once a second: a file's attributes, on the calling thread.
+ * Every call of the upscaler comes through here, which is what the watch over the game counts. */
 static void look_at_trigger(void)
 {
-	if (!trigger[0] || GetTickCount64() - trigger_checked < 1000) return;
-	trigger_checked = GetTickCount64();
-	LONG on = GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES;
-	if (InterlockedExchange(&trigger_on, on) != on)
-		say("NR %s by the setup window\n", on ? "turned on" : "turned off");
+	if (trigger[0] && GetTickCount64() - trigger_checked >= 1000) {
+		trigger_checked = GetTickCount64();
+		LONG on = GetFileAttributesW(trigger) != INVALID_FILE_ATTRIBUTES;
+		if (InterlockedExchange(&trigger_on, on) != on)
+			say("NR %s by the setup window\n", on ? "turned on" : "turned off");
+	}
+	watch_beat(config.enabled && trigger_on, nr.device);
 }
 
 xess_result_t xessD3D12Execute(xess_context_handle_t context, ID3D12GraphicsCommandList *list,

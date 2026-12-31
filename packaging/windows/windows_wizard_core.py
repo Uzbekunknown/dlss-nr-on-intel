@@ -2153,6 +2153,8 @@ def _dxvk_logs(profile):
 
 
 DXVK_LOG_PART = 8 * 1024
+# NR's DirectX 12 log may end in the stacks of a frozen game's threads (nr_xess_watch.h).
+XESS_LOG_PART = 48 * 1024
 
 
 def _dxvk_log_report(profile):
@@ -2184,16 +2186,16 @@ def _dxvk_log_report(profile):
     return logs
 
 
-def _log_part(path):
-    """A log for Save report: whole, or its first and last DXVK_LOG_PART."""
+def _log_part(path, part=DXVK_LOG_PART):
+    """A log for Save report: whole, or its first and last `part` bytes."""
     stat = path.stat()
     with path.open("rb") as handle:
-        if stat.st_size <= 2 * DXVK_LOG_PART:
-            text = handle.read(2 * DXVK_LOG_PART)
+        if stat.st_size <= 2 * part:
+            text = handle.read(2 * part)
         else:
-            text = handle.read(DXVK_LOG_PART)
-            handle.seek(stat.st_size - DXVK_LOG_PART)
-            text += b"\n[...]\n" + handle.read(DXVK_LOG_PART)
+            text = handle.read(part)
+            handle.seek(stat.st_size - part)
+            text += b"\n[...]\n" + handle.read(part)
     return {"path": str(path), "size": stat.st_size,
             "modified_utc": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
             "text": text.decode("utf-8", errors="replace")}
@@ -2202,8 +2204,9 @@ def _log_part(path):
 def _xess_log_report(profile):
     """NR's DirectX 12 log, for Save report: the `nr-xess.log` NR's libxess.dll, FidelityFX DLL or
     OptiScaler plugin writes beside itself. Whether the game's upscaler reached NR at all, and why
-    a frame was turned down, is there and nowhere else (issue #58). Whole, or its start and end as
-    a DXVK log's; None without an installation."""
+    a frame was turned down, is there and nowhere else (issue #58); and where a game's threads stood
+    when it froze as NR came on (#63). Whole, or its first and last XESS_LOG_PART; None without an
+    installation."""
     if profile.api != "d3d12":
         return None
     try:
@@ -2216,7 +2219,7 @@ def _xess_log_report(profile):
             path = placed[0] / XESS_LOG if placed else None
         if path is None or path.is_symlink() or not path.is_file():
             return None
-        return _log_part(path)
+        return _log_part(path, XESS_LOG_PART)
     except (OSError, ValueError, AttributeError, TypeError):
         return None
 

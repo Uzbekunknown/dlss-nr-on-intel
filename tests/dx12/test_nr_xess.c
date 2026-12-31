@@ -3972,6 +3972,8 @@ static int run_inproc_lost(void)
 	return failed;
 }
 
+#include "test_xess_watch.h"
+
 int main(int argc, char **argv)
 {
 	config.prime = 0;   /* every case but run_prime's waits for its first frame, as each case expects */
@@ -4101,6 +4103,7 @@ int main(int argc, char **argv)
 	int failed = first_interval != 2;
 	failed += run_inproc_env();
 	failed += run_inproc_lost();
+	failed += run_watch();
 	failed += run(DXGI_FORMAT_R16G16B16A16_FLOAT, "R16G16B16A16_FLOAT", 1, 0, 0, NULL, NULL,
 		      NULL, NULL, NULL, NULL, NULL);
 	failed += run(DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10_FLOAT", 1, 0, 0, NULL, NULL, NULL, NULL, NULL,

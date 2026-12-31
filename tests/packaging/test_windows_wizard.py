@@ -2727,7 +2727,7 @@ class WizardFixture(unittest.TestCase):
         self.assertIsNone(saved(profile))   # NR not installed
         self.assertTrue(core.install(profile)["ok"])
         self.assertIsNone(saved(profile))   # installed, the game not started yet
-        log = b"NR in front of XeSS 2.0.2.68\n" + b"x" * (3 * core.DXVK_LOG_PART) + b"\ndeclined: format 28\n"
+        log = b"NR in front of XeSS 2.0.2.68\n" + b"x" * (3 * core.XESS_LOG_PART) + b"\ndeclined: format 28\n"
         (xess / core.XESS_LOG).write_bytes(log)
         carried = saved(profile)
         self.assertEqual(Path(carried["path"]), xess / core.XESS_LOG)
@@ -2735,7 +2735,7 @@ class WizardFixture(unittest.TestCase):
         # A long log as its start, which names the upscaler, and its end, the latest declines.
         self.assertTrue(carried["text"].startswith("NR in front of XeSS 2.0.2.68\n"))
         self.assertTrue(carried["text"].endswith("declined: format 28\n"))
-        self.assertLess(len(carried["text"]), 2 * core.DXVK_LOG_PART + 16)
+        self.assertLess(len(carried["text"]), 2 * core.XESS_LOG_PART + 16)
         # Another way into the game carries none: the log belongs to the DirectX 12 one.
         self.assertIsNone(saved(replace(profile, api="dxvk")))
         self.assertTrue(core.uninstall(profile)["ok"])

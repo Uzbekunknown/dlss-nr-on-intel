@@ -243,7 +243,8 @@ game again: NR then runs on the smaller picture XeSS is about to upscale. That c
 leaves halos and trails around moving edges, the more the further XeSS upscales. A player's Shadow
 of the Tomb Raider needed it on 0.0.9 (issue #66). A change you make in that file stays through
 **Update NR** and goes with **Remove NR**. Either way, please open an issue with the file **Save
-report** writes.
+report** writes, saved right after: NR's log in it says what closed the game,
+and, if you leave a frozen one alone for half a minute, what each of its threads was waiting for.
 
 **Compute backend** chooses what runs the neural network, from the next game start. It is in
 **NR controls** and in the in-game panel:
